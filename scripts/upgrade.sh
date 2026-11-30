@@ -135,9 +135,29 @@ if ! ${skip_subtrees}; then
   # The subtrees and where they come from (see `make subtrees-pull`).
   while read -r prefix repo ref; do
     log "Pulling subtree ${prefix} from ${repo} ${ref}"
-    git subtree pull --prefix "${prefix}" "${repo}" "${ref}" --squash \
-      -m "Update subtree ${prefix} from ${repo} ${ref}" ||
-      die "git subtree pull of ${prefix} failed (conflicts must be resolved by hand)"
+    pull_err=$(mktemp)
+    if git subtree pull --prefix "${prefix}" "${repo}" "${ref}" --squash \
+      -m "Update subtree ${prefix} from ${repo} ${ref}" 2> >(tee "${pull_err}" >&2); then
+      rm -f "${pull_err}"
+      continue
+    fi
+    # A squashed subtree records the upstream commit it was last pulled at; if
+    # upstream has since rewritten its history, that commit is gone and pull
+    # cannot merge. Re-adding gives the same tree (squash keeps no upstream
+    # history anyway). Anything else, e.g. a merge conflict, needs a person.
+    if grep -qE 'could not rev-parse split hash|not our ref' "${pull_err}" &&
+      [[ -z "$(git status --porcelain)" ]]; then
+      echo "WARNING: ${repo} no longer has the commit ${prefix} was last pulled at; re-adding the subtree" >&2
+      rm -f "${pull_err}"
+      git rm -rq "${prefix}"
+      git commit -qm "Remove subtree ${prefix} to re-add it from ${repo} ${ref}"
+      git subtree add --prefix "${prefix}" "${repo}" "${ref}" --squash \
+        -m "Re-add subtree ${prefix} from ${repo} ${ref}" ||
+        die "git subtree add of ${prefix} failed"
+      continue
+    fi
+    rm -f "${pull_err}"
+    die "git subtree pull of ${prefix} failed; resolve it by hand (see above)"
   done <<EOF
 dataset-go https://github.com/scalyr/dataset-go.git main
 opentelemetry-collector-contrib https://github.com/${UPSTREAM_CONTRIB}.git main

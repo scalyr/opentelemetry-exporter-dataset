@@ -49,7 +49,16 @@ echo "go $*" >>"${CALLS}"
 EOF
 cat >"${bin}/git" <<EOF
 #!/usr/bin/env bash
-if [[ "\$1" == subtree ]]; then echo "git \$*" >>"\${CALLS}"; exit 0; fi
+if [[ "\$1" == subtree ]]; then
+  echo "git \$*" >>"\${CALLS}"
+  if [[ "\$2" == pull && " \${FAKE_SPLIT_MISSING:-} " == *" \$4 "* ]]; then
+    echo "fatal: could not rev-parse split hash 5f4d19 from commit 9ddbd0" >&2; exit 1
+  fi
+  if [[ "\$2" == pull && " \${FAKE_CONFLICT:-} " == *" \$4 "* ]]; then
+    echo "CONFLICT (content): Merge conflict in \$4/a.txt" >&2; exit 1
+  fi
+  exit 0
+fi
 exec "${real_git}" "\$@"
 EOF
 chmod +x "${bin}/gh" "${bin}/go" "${bin}/git"
@@ -85,6 +94,7 @@ EOF
   printf 'FROM golang:1.26 AS builder\nRUN go install go.opentelemetry.io/collector/cmd/builder@v0.106.1\n' >"${dir}/Dockerfile"
   cp "${dir}/Dockerfile" "${dir}/Dockerfile.contrib_datasetexporter_latest"
   touch "${dir}/otelcol-builder.datasetexporter-latest.yaml"
+  mkdir -p "${dir}/dataset-go" && echo old >"${dir}/dataset-go/a.txt"
   (cd "${dir}" && "${real_git}" init -q && "${real_git}" add -A &&
     "${real_git}" -c user.name=t -c user.email=t@t commit -qm init)
   echo "${dir}"
@@ -165,7 +175,28 @@ else
   fail "--sync-fork syncs the fork, fast-forwards its branch and pulls from it" "rc=${rc}; $(cat "${CALLS}")"
 fi
 
+repo=$(new_repo split-missing)
+FAKE_SPLIT_MISSING=dataset-go run "${repo}"
+if [[ "${rc}" == 0 ]] && grep -q 'no longer has the commit dataset-go was last pulled at' <<<"${out}" &&
+  grep -q '^git subtree add --prefix dataset-go https://github.com/scalyr/dataset-go.git main --squash' "${CALLS}" &&
+  [[ ! -e "${repo}/dataset-go/a.txt" ]] &&
+  [[ "$(cd "${repo}" && git log -1 --format=%s HEAD)" == "Remove subtree dataset-go to re-add it from https://github.com/scalyr/dataset-go.git main" ]] &&
+  [[ "$(grep -c '^git subtree pull' "${CALLS}")" == 4 ]]; then
+  pass "a subtree whose upstream rewrote its history is re-added, and the others still pulled"
+else
+  fail "a subtree whose upstream rewrote its history is re-added, and the others still pulled" "rc=${rc}; ${out}; $(cat "${CALLS}")"
+fi
+
 # --- Sad path ----------------------------------------------------------------
+
+repo=$(new_repo conflict)
+FAKE_CONFLICT=opentelemetry-collector-contrib run "${repo}"
+if [[ "${rc}" != 0 ]] && grep -q 'git subtree pull of opentelemetry-collector-contrib failed; resolve it by hand' <<<"${out}" &&
+  ! grep -q 'subtree add' "${CALLS}" && [[ -e "${repo}/dataset-go/a.txt" ]]; then
+  pass "a subtree merge conflict stops the upgrade without re-adding anything"
+else
+  fail "a subtree merge conflict stops the upgrade without re-adding anything" "rc=${rc}; ${out}"
+fi
 
 repo=$(new_repo sync-fork-ahead)
 FAKE_AHEAD=2 run "${repo}" --sync-fork
