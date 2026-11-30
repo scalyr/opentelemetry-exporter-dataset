@@ -4,7 +4,6 @@
 package statsreader
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -18,7 +17,7 @@ import (
 
 func TestIntervalStatsReader_Name(t *testing.T) {
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, "")
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	metricsMetadata := &metadata.MetricsMetadata{
@@ -38,7 +37,7 @@ func TestIntervalStatsReader_Name(t *testing.T) {
 
 func TestNewIntervalStatsReader(t *testing.T) {
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, "")
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	metricsMetadata := &metadata.MetricsMetadata{
@@ -49,6 +48,7 @@ func TestNewIntervalStatsReader(t *testing.T) {
 		TopMetricsQueryMaxRows:            topMetricsQueryMaxRows,
 		BackfillEnabled:                   true,
 		HideTopnLockstatsRowrangestartkey: true,
+		HideSplitStatsKeys:                true,
 		TruncateText:                      true,
 	}
 
@@ -61,6 +61,7 @@ func TestNewIntervalStatsReader(t *testing.T) {
 	assert.NotNil(t, reader.timestampsGenerator)
 	assert.True(t, reader.timestampsGenerator.backfillEnabled)
 	assert.True(t, reader.hideTopnLockstatsRowrangestartkey)
+	assert.True(t, reader.hideSplitStatsKeys)
 	assert.True(t, reader.truncateText)
 }
 
@@ -72,9 +73,10 @@ func TestIntervalStatsReader_NewPullStatement(t *testing.T) {
 		TopMetricsQueryMaxRows:            topMetricsQueryMaxRows,
 		BackfillEnabled:                   false,
 		HideTopnLockstatsRowrangestartkey: true,
+		HideSplitStatsKeys:                true,
 		TruncateText:                      true,
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, "")
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	metricsMetadata := &metadata.MetricsMetadata{

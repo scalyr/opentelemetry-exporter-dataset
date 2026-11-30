@@ -8,7 +8,6 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1" // #nosec
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -19,7 +18,12 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // oidcServer is an overly simplified OIDC mock server, good enough to sign the tokens required by the test
@@ -69,20 +73,35 @@ func newOIDCServer() (*oidcServer, error) {
 	binary.BigEndian.PutUint64(eBytes, uint64(privateKey.E))
 	eBytes = bytes.TrimLeft(eBytes, "\x00")
 
-	// #nosec
-	sum := sha1.Sum(x509Cert)
+	// No x5c: go-jose hashes the certificate with SHA-1 when it is present,
+	// which GODEBUG=fips140=only refuses. The verifier only needs n and e.
+	sum := sha256.Sum256(x509Cert)
 	jwks["keys"] = []map[string]any{{
 		"alg": "RS256",
 		"kty": "RSA",
 		"use": "sig",
-		"x5c": []string{base64.StdEncoding.EncodeToString(x509Cert)},
 		"n":   base64.RawURLEncoding.EncodeToString(privateKey.N.Bytes()),
 		"e":   base64.RawURLEncoding.EncodeToString(eBytes),
 		"kid": base64.RawURLEncoding.EncodeToString(sum[:]),
-		"x5t": base64.RawURLEncoding.EncodeToString(sum[:]),
 	}}
 
 	return &oidcServer{server, x509Cert, privateKey}, nil
+}
+
+func newReverseProxy(t *testing.T, dst string) *httptest.Server {
+	remote, err := url.Parse(dst)
+	require.NoError(t, err)
+
+	handler := func(p *httputil.ReverseProxy) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			r.Host = remote.Host
+			p.ServeHTTP(w, r)
+		}
+	}
+	proxy := httputil.NewSingleHostReverseProxy(remote)
+
+	server := httptest.NewServer(http.HandlerFunc(handler(proxy)))
+	return server
 }
 
 func (s *oidcServer) token(jsonPayload []byte) (string, error) {
@@ -96,7 +115,7 @@ func (s *oidcServer) token(jsonPayload []byte) (string, error) {
 
 	header := base64.RawURLEncoding.EncodeToString(jsonHeader)
 	payload := base64.RawURLEncoding.EncodeToString(jsonPayload)
-	digest := sha256.Sum256([]byte(fmt.Sprintf("%s.%s", header, payload)))
+	digest := sha256.Sum256(fmt.Appendf(nil, "%s.%s", header, payload))
 
 	signature, err := rsa.SignPKCS1v15(rand.Reader, s.privateKey, crypto.SHA256, digest[:])
 	if err != nil {

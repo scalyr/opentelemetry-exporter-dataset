@@ -1,5 +1,5 @@
+display_name: Logs Transform Processor
 type: logstransform
-scope_name: otelcol/logstransform
 
 status:
   class: processor
@@ -7,9 +7,10 @@ status:
     development: [logs]
   distributions: []
   codeowners:
-    active: [djaglowski, dehaansa]
+    active: [dehaansa]
 
 tests:
+  skip_context_propagation: true
   config:
     operators:
       - type: regex_parser

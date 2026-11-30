@@ -4,6 +4,7 @@
 package fileconsumer
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"fmt"
@@ -20,10 +21,12 @@ import (
 	"go.opentelemetry.io/collector/featuregate"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/attrs"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/emit"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/emittest"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/filetest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/reader"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/matcher"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/internal/filetest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator/helper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/testutil"
 )
@@ -141,7 +144,6 @@ func TestReadUsingNopEncoding(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.testName, func(t *testing.T) {
-
 			tempDir := t.TempDir()
 			cfg := NewConfig().includeDir(tempDir)
 			cfg.StartAt = "beginning"
@@ -152,7 +154,7 @@ func TestReadUsingNopEncoding(t *testing.T) {
 			// Create a file, then start
 			temp := filetest.OpenTemp(t, tempDir)
 			bytesWritten, err := temp.Write(tc.input)
-			require.Greater(t, bytesWritten, 0)
+			require.Positive(t, bytesWritten)
 			require.NoError(t, err)
 			require.NoError(t, operator.Start(testutil.NewUnscopedMockPersister()))
 			defer func() {
@@ -225,7 +227,6 @@ func TestNopEncodingDifferentLogSizes(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.testName, func(t *testing.T) {
-
 			tempDir := t.TempDir()
 			cfg := NewConfig().includeDir(tempDir)
 			cfg.StartAt = "beginning"
@@ -236,7 +237,7 @@ func TestNopEncodingDifferentLogSizes(t *testing.T) {
 			// Create a file, then start
 			temp := filetest.OpenTemp(t, tempDir)
 			bytesWritten, err := temp.Write(tc.input)
-			require.Greater(t, bytesWritten, 0)
+			require.Positive(t, bytesWritten)
 			require.NoError(t, err)
 			require.NoError(t, operator.Start(testutil.NewUnscopedMockPersister()))
 			defer func() {
@@ -260,14 +261,14 @@ func TestReadNewLogs(t *testing.T) {
 	operator.persister = testutil.NewUnscopedMockPersister()
 
 	// Poll once so we know this isn't a new file
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	// Create a new file
 	temp := filetest.OpenTemp(t, tempDir)
 	filetest.WriteString(t, temp, "testlog\n")
 
 	// Poll a second time after the file has been created
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	// Expect the message to come through
 	sink.ExpectToken(t, []byte("testlog"))
@@ -288,13 +289,13 @@ func TestReadExistingAndNewLogs(t *testing.T) {
 	// to come through when we poll for the first time
 	temp := filetest.OpenTemp(t, tempDir)
 	filetest.WriteString(t, temp, "testlog1\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog1"))
 
 	// Write a second entry, and expect that entry to come through
 	// as well
 	filetest.WriteString(t, temp, "testlog2\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog2"))
 }
 
@@ -312,12 +313,12 @@ func TestStartAtEnd(t *testing.T) {
 	filetest.WriteString(t, temp, "testlog1\n")
 
 	// Expect no entries on the first poll
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectNoCalls(t)
 
 	// Expect any new entries after the first poll
 	filetest.WriteString(t, temp, "testlog2\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog2"))
 }
 
@@ -325,22 +326,30 @@ func TestStartAtEnd(t *testing.T) {
 // to another file, while the symlink target is changed frequently, reads all
 // the logs from all the files ever targeted by that symlink.
 func TestSymlinkedFiles(t *testing.T) {
+	if runtime.GOARCH == "arm64" {
+		t.Skip("Failing consistently on ARM64. See https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/34494")
+	}
+
 	if runtime.GOOS == "windows" {
 		t.Skip("Time sensitive tests disabled for now on Windows. See https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/32715#issuecomment-2107737828")
 	}
 
 	t.Parallel()
 
+	// tokenBatch is a slice of file lines in []byte.
+	type tokenBatch [][]byte
+
 	// Create 30 files with a predictable naming scheme, each containing
 	// 100 log lines.
 	const numFiles = 30
 	const logLinesPerFile = 100
 	const pollInterval = 10 * time.Millisecond
+	const testTickInterval = pollInterval + 1*time.Millisecond
 	tempDir := t.TempDir()
-	expectedTokens := [][]byte{}
+	expectedTokenMap := map[string]tokenBatch{}
 	for i := 1; i <= numFiles; i++ {
-		expectedTokensBatch := symlinkTestCreateLogFile(t, tempDir, i, logLinesPerFile)
-		expectedTokens = append(expectedTokens, expectedTokensBatch...)
+		filePath, expectedTokensBatch := symlinkTestCreateLogFile(t, tempDir, i, logLinesPerFile)
+		expectedTokenMap[filePath] = expectedTokensBatch
 	}
 
 	targetTempDir := t.TempDir()
@@ -359,14 +368,16 @@ func TestSymlinkedFiles(t *testing.T) {
 	sink.ExpectNoCalls(t)
 
 	// Create and update symlink to each of the files over time.
-	for i := 1; i <= numFiles; i++ {
-		targetLogFilePath := filepath.Join(tempDir, fmt.Sprintf("%d.log", i))
+	for targetLogFilePath, expectedTokens := range expectedTokenMap {
 		require.NoError(t, os.Symlink(targetLogFilePath, symlinkFilePath))
-		// The sleep time here must be larger than the poll_interval value
-		time.Sleep(pollInterval + 1*time.Millisecond)
+
+		require.Eventually(t, func() bool {
+			sink.ExpectTokens(t, expectedTokens...)
+			return true
+		}, 3*testTickInterval, testTickInterval)
+
 		require.NoError(t, os.Remove(symlinkFilePath))
 	}
-	sink.ExpectTokens(t, expectedTokens...)
 }
 
 // StartAtEndNewFile tests that when `start_at` is configured to `end`,
@@ -384,11 +395,11 @@ func TestStartAtEndNewFile(t *testing.T) {
 	operator, sink := testManager(t, cfg)
 	operator.persister = testutil.NewUnscopedMockPersister()
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	temp := filetest.OpenTemp(t, tempDir)
 	filetest.WriteString(t, temp, "testlog1\ntestlog2\n")
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog1"))
 	sink.ExpectToken(t, []byte("testlog2"))
 }
@@ -465,7 +476,7 @@ func TestMultipleEmpty(t *testing.T) {
 	sink.ExpectNoCallsUntil(t, time.Second)
 }
 
-// TestLeadingEmpty tests that the the operator handles a leading
+// TestLeadingEmpty tests that the operator handles a leading
 // newline, and does not read the file multiple times
 func TestLeadingEmpty(t *testing.T) {
 	t.Parallel()
@@ -503,11 +514,11 @@ func TestSplitWrite(t *testing.T) {
 	temp := filetest.OpenTemp(t, tempDir)
 	filetest.WriteString(t, temp, "testlog1")
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	filetest.WriteString(t, temp, "testlog2\n")
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog1testlog2"))
 }
 
@@ -527,13 +538,13 @@ func TestIgnoreEmptyFiles(t *testing.T) {
 
 	filetest.WriteString(t, temp, "testlog1\n")
 	filetest.WriteString(t, temp3, "testlog2\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	sink.ExpectTokens(t, []byte("testlog1"), []byte("testlog2"))
 
 	filetest.WriteString(t, temp2, "testlog3\n")
 	filetest.WriteString(t, temp4, "testlog4\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	sink.ExpectTokens(t, []byte("testlog3"), []byte("testlog4"))
 }
@@ -586,8 +597,10 @@ func TestMultiFileSort(t *testing.T) {
 	tempDir := t.TempDir()
 	cfg := NewConfig().includeDir(tempDir)
 	cfg.StartAt = "beginning"
+	topN := 1
 	cfg.OrderingCriteria = matcher.OrderingCriteria{
 		Regex: `.*(?P<value>\d)`,
+		TopN:  &topN,
 		SortBy: []matcher.Sort{
 			{
 				SortType: "numeric",
@@ -619,8 +632,10 @@ func TestMultiFileSortTimestamp(t *testing.T) {
 	tempDir := t.TempDir()
 	cfg := NewConfig().includeDir(tempDir)
 	cfg.StartAt = "beginning"
+	topN := 1
 	cfg.OrderingCriteria = matcher.OrderingCriteria{
 		Regex: `.(?P<value>\d{10})\.log`,
+		TopN:  &topN,
 		SortBy: []matcher.Sort{
 			{
 				SortType: "timestamp",
@@ -661,19 +676,19 @@ func TestMultiFileParallel_PreloadedFiles(t *testing.T) {
 	numMessages := 100
 
 	expected := make([][]byte, 0, numFiles*numMessages)
-	for i := 0; i < numFiles; i++ {
-		for j := 0; j < numMessages; j++ {
+	for i := range numFiles {
+		for j := range numMessages {
 			expected = append(expected, []byte(getMessage(i, j)))
 		}
 	}
 
 	var wg sync.WaitGroup
-	for i := 0; i < numFiles; i++ {
+	for i := range numFiles {
 		temp := filetest.OpenTemp(t, tempDir)
 		wg.Add(1)
 		go func(tf *os.File, f int) {
 			defer wg.Done()
-			for j := 0; j < numMessages; j++ {
+			for j := range numMessages {
 				filetest.WriteString(t, tf, getMessage(f, j)+"\n")
 			}
 		}(temp, i)
@@ -702,8 +717,8 @@ func TestMultiFileParallel_LiveFiles(t *testing.T) {
 	numMessages := 100
 
 	expected := make([][]byte, 0, numFiles*numMessages)
-	for i := 0; i < numFiles; i++ {
-		for j := 0; j < numMessages; j++ {
+	for i := range numFiles {
+		for j := range numMessages {
 			expected = append(expected, []byte(getMessage(i, j)))
 		}
 	}
@@ -714,7 +729,7 @@ func TestMultiFileParallel_LiveFiles(t *testing.T) {
 	}()
 
 	temps := make([]*os.File, 0, numFiles)
-	for i := 0; i < numFiles; i++ {
+	for range numFiles {
 		temps = append(temps, filetest.OpenTemp(t, tempDir))
 	}
 
@@ -723,7 +738,7 @@ func TestMultiFileParallel_LiveFiles(t *testing.T) {
 		wg.Add(1)
 		go func(tf *os.File, f int) {
 			defer wg.Done()
-			for j := 0; j < numMessages; j++ {
+			for j := range numMessages {
 				filetest.WriteString(t, tf, getMessage(f, j)+"\n")
 			}
 		}(temp, i)
@@ -742,11 +757,10 @@ func TestRestartOffsets(t *testing.T) {
 		{"start_at_beginning_short", "beginning", 20},
 		{"start_at_end_short", "end", 20},
 		{"start_at_beginning_long", "beginning", 2000},
-		{"start_at_end_short", "end", 2000},
+		{"start_at_end_long", "end", 2000},
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -764,14 +778,16 @@ func TestRestartOffsets(t *testing.T) {
 			during2ndRun := filetest.TokenWithLength(tc.lineLength)
 
 			operatorOne, sink1 := testManager(t, cfg)
+			operatorOne.persister = persister
 			filetest.WriteString(t, logFile, string(before1stRun)+"\n")
-			require.NoError(t, operatorOne.Start(persister))
+			operatorOne.poll(t.Context())
 			if tc.startAt == "beginning" {
 				sink1.ExpectToken(t, before1stRun)
 			} else {
-				sink1.ExpectNoCallsUntil(t, 500*time.Millisecond)
+				sink1.ExpectNoCalls(t)
 			}
 			filetest.WriteString(t, logFile, string(during1stRun)+"\n")
+			operatorOne.poll(t.Context())
 			sink1.ExpectToken(t, during1stRun)
 			require.NoError(t, operatorOne.Stop())
 
@@ -797,7 +813,7 @@ func TestManyLogsDelivered(t *testing.T) {
 
 	count := 1000
 	expectedTokens := make([]string, 0, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		expectedTokens = append(expectedTokens, strconv.Itoa(i))
 	}
 
@@ -840,14 +856,14 @@ func TestFileBatching(t *testing.T) {
 	operator.persister = testutil.NewUnscopedMockPersister()
 
 	temps := make([]*os.File, 0, files)
-	for i := 0; i < files; i++ {
+	for range files {
 		temps = append(temps, filetest.OpenTemp(t, tempDir))
 	}
 
 	// Write logs to each file
 	expectedTokens := make([][]byte, 0, files*linesPerFile)
 	for i, temp := range temps {
-		for j := 0; j < linesPerFile; j++ {
+		for j := range linesPerFile {
 			message := fmt.Sprintf("%s %d %d", filetest.TokenWithLength(100), i, j)
 			_, err := temp.WriteString(message + "\n")
 			require.NoError(t, err)
@@ -856,7 +872,7 @@ func TestFileBatching(t *testing.T) {
 	}
 
 	// Poll and wait for all lines
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	actualTokens := make([][]byte, 0, files*linesPerFile)
 	actualTokens = append(actualTokens, sink.NextTokens(t, len(expectedTokens))...)
 	require.ElementsMatch(t, expectedTokens, actualTokens)
@@ -864,7 +880,7 @@ func TestFileBatching(t *testing.T) {
 	// Write more logs to each file so we can validate that all files are still known
 	expectedTokens = make([][]byte, 0, files*linesPerFile)
 	for i, temp := range temps {
-		for j := 0; j < linesPerFile; j++ {
+		for j := range linesPerFile {
 			message := fmt.Sprintf("%s %d %d", filetest.TokenWithLength(20), i, j)
 			_, err := temp.WriteString(message + "\n")
 			require.NoError(t, err)
@@ -873,10 +889,30 @@ func TestFileBatching(t *testing.T) {
 	}
 
 	// Poll again and wait for all new lines
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	actualTokens = make([][]byte, 0, files*linesPerFile)
 	actualTokens = append(actualTokens, sink.NextTokens(t, len(expectedTokens))...)
 	require.ElementsMatch(t, expectedTokens, actualTokens)
+}
+
+func TestMaxConcurrentFilesOne(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+
+	temp1 := filetest.OpenTemp(t, tempDir)
+	_, err := temp1.WriteString("file 0: written before start\n")
+	require.NoError(t, err)
+
+	cfg := NewConfig().includeDir(tempDir)
+	cfg.StartAt = "beginning"
+	cfg.MaxConcurrentFiles = 1
+
+	sink := emittest.NewSink()
+	operator := testManagerWithSink(t, cfg, sink)
+	operator.persister = testutil.NewUnscopedMockPersister()
+	operator.poll(t.Context())
+	sink.ExpectTokens(t, []byte("file 0: written before start"))
 }
 
 func TestFileBatchingRespectsStartAtEnd(t *testing.T) {
@@ -895,7 +931,7 @@ func TestFileBatchingRespectsStartAtEnd(t *testing.T) {
 	operator.persister = testutil.NewUnscopedMockPersister()
 
 	temps := make([]*os.File, 0, initFiles+moreFiles)
-	for i := 0; i < initFiles; i++ {
+	for range initFiles {
 		temps = append(temps, filetest.OpenTemp(t, tempDir))
 	}
 
@@ -907,11 +943,11 @@ func TestFileBatchingRespectsStartAtEnd(t *testing.T) {
 	}
 
 	// Poll and expect no logs
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectNoCalls(t)
 
 	// Create some more files
-	for i := 0; i < moreFiles; i++ {
+	for range moreFiles {
 		temps = append(temps, filetest.OpenTemp(t, tempDir))
 	}
 
@@ -925,7 +961,7 @@ func TestFileBatchingRespectsStartAtEnd(t *testing.T) {
 	}
 
 	// Poll again and expect one line from each file.
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectTokens(t, expectedTokens...)
 }
 
@@ -948,6 +984,12 @@ func TestEncodings(t *testing.T) {
 			[]byte{0xc5, '\n'},
 			"utf8",
 			[][]byte{{0xef, 0xbf, 0xbd}},
+		},
+		{
+			"InvalidUTFWithoutReplacement",
+			[]byte{0xc5, '\n'},
+			"utf8-raw",
+			[][]byte{{0xc5}},
 		},
 		{
 			"ValidUTF8",
@@ -988,7 +1030,6 @@ func TestEncodings(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -1022,14 +1063,14 @@ func TestDeleteAfterRead(t *testing.T) {
 
 	tempDir := t.TempDir()
 	temps := make([]*os.File, 0, files)
-	for i := 0; i < files; i++ {
+	for range files {
 		temps = append(temps, filetest.OpenTemp(t, tempDir))
 	}
 
 	expectedTokens := make([][]byte, 0, totalLines)
 	actualTokens := make([][]byte, 0, totalLines)
 	for i, temp := range temps {
-		for j := 0; j < linesPerFile; j++ {
+		for j := range linesPerFile {
 			line := filetest.TokenWithLength(100)
 			message := fmt.Sprintf("%s %d %d", line, i, j)
 			_, err := temp.WriteString(message + "\n")
@@ -1039,7 +1080,7 @@ func TestDeleteAfterRead(t *testing.T) {
 		require.NoError(t, temp.Close())
 	}
 
-	require.NoError(t, featuregate.GlobalRegistry().Set(allowFileDeletion.ID(), true))
+	require.NoError(t, featuregate.GlobalRegistry().Set(metadata.FilelogAllowFileDeletionFeatureGate.ID(), true))
 
 	cfg := NewConfig().includeDir(tempDir)
 	cfg.StartAt = "beginning"
@@ -1047,7 +1088,7 @@ func TestDeleteAfterRead(t *testing.T) {
 	sink := emittest.NewSink(emittest.WithCallBuffer(totalLines))
 	operator := testManagerWithSink(t, cfg, sink)
 	operator.persister = testutil.NewUnscopedMockPersister()
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	actualTokens = append(actualTokens, sink.NextTokens(t, totalLines)...)
 
 	require.ElementsMatch(t, expectedTokens, actualTokens)
@@ -1059,14 +1100,14 @@ func TestDeleteAfterRead(t *testing.T) {
 
 	// Make more files to ensure deleted files do not cause problems on next poll
 	temps = make([]*os.File, 0, files)
-	for i := 0; i < files; i++ {
+	for range files {
 		temps = append(temps, filetest.OpenTemp(t, tempDir))
 	}
 
 	expectedTokens = make([][]byte, 0, totalLines)
 	actualTokens = make([][]byte, 0, totalLines)
 	for i, temp := range temps {
-		for j := 0; j < linesPerFile; j++ {
+		for j := range linesPerFile {
 			line := filetest.TokenWithLength(200)
 			message := fmt.Sprintf("%s %d %d", line, i, j)
 			_, err := temp.WriteString(message + "\n")
@@ -1076,7 +1117,7 @@ func TestDeleteAfterRead(t *testing.T) {
 		require.NoError(t, temp.Close())
 	}
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	actualTokens = append(actualTokens, sink.NextTokens(t, totalLines)...)
 
 	require.ElementsMatch(t, expectedTokens, actualTokens)
@@ -1108,14 +1149,14 @@ func TestMaxBatching(t *testing.T) {
 	operator.persister = testutil.NewUnscopedMockPersister()
 
 	temps := make([]*os.File, 0, files)
-	for i := 0; i < files; i++ {
+	for range files {
 		temps = append(temps, filetest.OpenTemp(t, tempDir))
 	}
 
 	// Write logs to each file
 	numExpectedTokens := expectedMaxFilesPerPoll * linesPerFile
 	for i, temp := range temps {
-		for j := 0; j < linesPerFile; j++ {
+		for j := range linesPerFile {
 			message := fmt.Sprintf("%s %d %d", filetest.TokenWithLength(100), i, j)
 			_, err := temp.WriteString(message + "\n")
 			require.NoError(t, err)
@@ -1123,14 +1164,14 @@ func TestMaxBatching(t *testing.T) {
 	}
 
 	// Poll and wait for all lines
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	actualTokens := make([][]byte, 0, numExpectedTokens)
 	actualTokens = append(actualTokens, sink.NextTokens(t, numExpectedTokens)...)
 	require.Len(t, actualTokens, numExpectedTokens)
 
 	// Write more logs to each file so we can validate that all files are still known
 	for i, temp := range temps {
-		for j := 0; j < linesPerFile; j++ {
+		for j := range linesPerFile {
 			message := fmt.Sprintf("%s %d %d", filetest.TokenWithLength(20), i, j)
 			_, err := temp.WriteString(message + "\n")
 			require.NoError(t, err)
@@ -1138,7 +1179,7 @@ func TestMaxBatching(t *testing.T) {
 	}
 
 	// Poll again and wait for all new lines
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	actualTokens = make([][]byte, 0, numExpectedTokens)
 	actualTokens = append(actualTokens, sink.NextTokens(t, numExpectedTokens)...)
 	require.Len(t, actualTokens, numExpectedTokens)
@@ -1147,11 +1188,6 @@ func TestMaxBatching(t *testing.T) {
 // TestReadExistingLogsWithHeader tests that, when starting from beginning, we
 // read all the lines that are already there, and parses the headers
 func TestReadExistingLogsWithHeader(t *testing.T) {
-	require.NoError(t, featuregate.GlobalRegistry().Set(AllowHeaderMetadataParsing.ID(), true))
-	t.Cleanup(func() {
-		require.NoError(t, featuregate.GlobalRegistry().Set(AllowHeaderMetadataParsing.ID(), false))
-	})
-
 	tempDir := t.TempDir()
 	cfg := NewConfig().includeDir(tempDir)
 	cfg.StartAt = "beginning"
@@ -1179,18 +1215,15 @@ func TestDeleteAfterRead_SkipPartials(t *testing.T) {
 	shortFileLine := "short file line"
 	longFileLines := 100000
 
-	require.NoError(t, featuregate.GlobalRegistry().Set(allowFileDeletion.ID(), true))
+	require.NoError(t, featuregate.GlobalRegistry().Set(metadata.FilelogAllowFileDeletionFeatureGate.ID(), true))
 	defer func() {
-		require.NoError(t, featuregate.GlobalRegistry().Set(allowFileDeletion.ID(), false))
+		require.NoError(t, featuregate.GlobalRegistry().Set(metadata.FilelogAllowFileDeletionFeatureGate.ID(), false))
 	}()
 
 	tempDir := t.TempDir()
 	cfg := NewConfig().includeDir(tempDir)
 	cfg.StartAt = "beginning"
 	cfg.DeleteAfterRead = true
-	sink := emittest.NewSink(emittest.WithCallBuffer(longFileLines + 1))
-	operator := testManagerWithSink(t, cfg, sink)
-	operator.persister = testutil.NewUnscopedMockPersister()
 
 	shortFile := filetest.OpenTemp(t, tempDir)
 	_, err := shortFile.WriteString(shortFileLine + "\n")
@@ -1198,56 +1231,72 @@ func TestDeleteAfterRead_SkipPartials(t *testing.T) {
 	require.NoError(t, shortFile.Close())
 
 	longFile := filetest.OpenTemp(t, tempDir)
-	for line := 0; line < longFileLines; line++ {
+	for range longFileLines {
 		_, err := longFile.WriteString(string(filetest.TokenWithLength(100)) + "\n")
 		require.NoError(t, err)
 	}
 	require.NoError(t, longFile.Close())
 
+	// Route emits per file so the assertions do not depend on Go's scheduling.
+	// The short file emits its single line and its reader reaches EOF, which
+	// deletes the file. The long file's reader signals once and then blocks on
+	// ctx.Done(), so it can never reach EOF and its file is never deleted, no
+	// matter how the reader goroutines are scheduled (e.g. on a single CPU).
+	shortEmitted := make(chan struct{})
+	longEmitted := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	callback := func(ctx context.Context, tokens [][]byte, attributes map[string]any, _ int64, _ []int64) error {
+		switch attributes[attrs.LogFileName] {
+		case filepath.Base(shortFile.Name()):
+			assert.Len(t, tokens, 1)
+			assert.Equal(t, shortFileLine, string(tokens[0]))
+			close(shortEmitted)
+		case filepath.Base(longFile.Name()):
+			// Signal once, then block until the test cancels so the long file's
+			// reader never reaches EOF and the file is never deleted.
+			select {
+			case longEmitted <- struct{}{}:
+			case <-ctx.Done():
+			}
+			<-ctx.Done()
+		}
+		return ctx.Err()
+	}
+
+	operator := testManagerWithEmit(t, cfg, callback)
+	operator.persister = testutil.NewUnscopedMockPersister()
+
 	// Verify we have no checkpointed files
 	require.Equal(t, 0, operator.tracker.TotalReaders())
 
-	// Wait until the only line in the short file and
-	// at least one line from the long file have been consumed
-	var shortOne, longOne bool
-	ctx, cancel := context.WithCancel(context.Background())
-
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		operator.poll(ctx)
-	}()
+	})
 
-	for !shortOne || !longOne {
-		if token := sink.NextToken(t); string(token) == shortFileLine {
-			shortOne = true
-		} else {
-			longOne = true
+	// Wait until both readers enter their emit callbacks.
+	for _, ch := range []chan struct{}{shortEmitted, longEmitted} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for emit")
 		}
 	}
 
-	// Short file was fully consumed and should eventually be deleted.
-	// Enforce assertion before canceling because EOF is not necessarily detected
-	// immediately when the token is emitted. An additional scan may be necessary.
+	// The short file is deleted only after its emit callback returns.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.NoFileExists(c, shortFile.Name())
-	}, 100*time.Millisecond, time.Millisecond)
+	}, 5*time.Second, 10*time.Millisecond)
 
 	// Stop consuming before long file has been fully consumed
 	cancel()
 	wg.Wait()
 
-	// Long file was partially consumed and should NOT have been deleted.
+	// Long file was only partially consumed and should NOT have been deleted.
 	require.FileExists(t, longFile.Name())
 }
 
-func TestHeaderPersistance(t *testing.T) {
-	require.NoError(t, featuregate.GlobalRegistry().Set(AllowHeaderMetadataParsing.ID(), true))
-	t.Cleanup(func() {
-		require.NoError(t, featuregate.GlobalRegistry().Set(AllowHeaderMetadataParsing.ID(), false))
-	})
-
+func TestHeaderPersistence(t *testing.T) {
 	tempDir := t.TempDir()
 	cfg := NewConfig().includeDir(tempDir)
 	cfg.StartAt = "beginning"
@@ -1260,8 +1309,8 @@ func TestHeaderPersistance(t *testing.T) {
 	filetest.WriteString(t, temp, "#headerField: headerValue\nlog line\n")
 
 	persister := testutil.NewUnscopedMockPersister()
-
-	require.NoError(t, op1.Start(persister))
+	op1.persister = persister
+	op1.poll(t.Context())
 	sink1.ExpectCall(t, []byte("log line"), map[string]any{
 		"header_key":      "headerField",
 		"header_value":    "headerValue",
@@ -1282,12 +1331,7 @@ func TestHeaderPersistance(t *testing.T) {
 	require.NoError(t, op2.Stop())
 }
 
-func TestHeaderPersistanceInHeader(t *testing.T) {
-	require.NoError(t, featuregate.GlobalRegistry().Set(AllowHeaderMetadataParsing.ID(), true))
-	t.Cleanup(func() {
-		require.NoError(t, featuregate.GlobalRegistry().Set(AllowHeaderMetadataParsing.ID(), false))
-	})
-
+func TestHeaderPersistenceInHeader(t *testing.T) {
 	tempDir := t.TempDir()
 	cfg1 := NewConfig().includeDir(tempDir)
 	cfg1.StartAt = "beginning"
@@ -1300,10 +1344,8 @@ func TestHeaderPersistanceInHeader(t *testing.T) {
 	filetest.WriteString(t, temp, "|headerField1: headerValue1\n")
 
 	persister := testutil.NewUnscopedMockPersister()
-
-	// Start and stop the operator, ensuring that at least one poll cycle occurs in between
-	require.NoError(t, op1.Start(persister))
-	time.Sleep(2 * cfg1.PollInterval)
+	op1.persister = persister
+	op1.poll(t.Context())
 	require.NoError(t, op1.Stop())
 
 	filetest.WriteString(t, temp, "|headerField2: headerValue2\nlog line\n")
@@ -1336,18 +1378,18 @@ func TestStalePartialFingerprintDiscarded(t *testing.T) {
 	file1 := filetest.OpenTempWithPattern(t, tempDir, "*.log1")
 	file2 := filetest.OpenTempWithPattern(t, tempDir, "*.log2")
 
-	// Two same fingerprint file , and smaller than  config size
+	// Two same fingerprint file , and smaller than config size
 	content := "aaaaaaaaaaa"
 	filetest.WriteString(t, file1, content+"\n")
 	filetest.WriteString(t, file2, content+"\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	// one file will be exclude, ingest only one content
 	sink.ExpectToken(t, []byte(content))
 	sink.ExpectNoCalls(t)
 	operator.wg.Wait()
 	if runtime.GOOS != "windows" {
 		// On windows, we never keep files in previousPollFiles, so we don't expect to see them here
-		require.Equal(t, len(operator.tracker.PreviousPollFiles()), 1)
+		require.Len(t, operator.tracker.PreviousPollFiles(), 1)
 	}
 
 	// keep append data to file1 and file2
@@ -1355,7 +1397,7 @@ func TestStalePartialFingerprintDiscarded(t *testing.T) {
 	newContent1 := "ddd"
 	filetest.WriteString(t, file1, newContent1+"\n")
 	filetest.WriteString(t, file2, newContent+"\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	// We should have updated the offset for one of the files, so the second file should now
 	// be ingested from the beginning
 	sink.ExpectTokens(t, []byte(content), []byte(newContent1), []byte(newContent))
@@ -1374,7 +1416,7 @@ func TestWindowsFilesClosedImmediately(t *testing.T) {
 	filetest.WriteString(t, temp, "testlog\n")
 	require.NoError(t, temp.Close())
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog"))
 
 	// On Windows, poll should close the file after reading it. We can test this by trying to move it.
@@ -1397,7 +1439,7 @@ func TestDelayedDisambiguation(t *testing.T) {
 	sameContent := "aaaaaaaaaaa"
 	filetest.WriteString(t, file1, sameContent+"\n")
 	filetest.WriteString(t, file2, sameContent+"\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	token, attributes := sink.NextCall(t)
 	require.Equal(t, []byte(sameContent), token)
@@ -1409,17 +1451,17 @@ func TestDelayedDisambiguation(t *testing.T) {
 	newContent2 := "different content in file 2"
 	filetest.WriteString(t, file1, newContent1+"\n")
 	filetest.WriteString(t, file2, newContent2+"\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
-	var sameTokenOtherFile emittest.Call
+	var sameTokenOtherFile emit.Token
 	if attributes[attrs.LogFileName].(string) == filepath.Base(file1.Name()) {
-		sameTokenOtherFile = emittest.Call{Token: []byte(sameContent), Attrs: map[string]any{attrs.LogFileName: filepath.Base(file2.Name())}}
+		sameTokenOtherFile = emit.Token{Body: []byte(sameContent), Attributes: map[string]any{attrs.LogFileName: filepath.Base(file2.Name())}}
 	} else {
-		sameTokenOtherFile = emittest.Call{Token: []byte(sameContent), Attrs: map[string]any{attrs.LogFileName: filepath.Base(file1.Name())}}
+		sameTokenOtherFile = emit.Token{Body: []byte(sameContent), Attributes: map[string]any{attrs.LogFileName: filepath.Base(file1.Name())}}
 	}
-	newFromFile1 := emittest.Call{Token: []byte(newContent1), Attrs: map[string]any{attrs.LogFileName: filepath.Base(file1.Name())}}
-	newFromFile2 := emittest.Call{Token: []byte(newContent2), Attrs: map[string]any{attrs.LogFileName: filepath.Base(file2.Name())}}
-	sink.ExpectCalls(t, &sameTokenOtherFile, &newFromFile1, &newFromFile2)
+	newFromFile1 := emit.Token{Body: []byte(newContent1), Attributes: map[string]any{attrs.LogFileName: filepath.Base(file1.Name())}}
+	newFromFile2 := emit.Token{Body: []byte(newContent2), Attributes: map[string]any{attrs.LogFileName: filepath.Base(file2.Name())}}
+	sink.ExpectCalls(t, sameTokenOtherFile, newFromFile1, newFromFile2)
 }
 
 func TestNoLostPartial(t *testing.T) {
@@ -1431,14 +1473,14 @@ func TestNoLostPartial(t *testing.T) {
 	operator, sink := testManager(t, cfg)
 	operator.persister = testutil.NewMockPersister("test")
 
-	// Two same fingerprint file , and smaller than  config size
+	// Two same fingerprint file , and smaller than config size
 	file1 := filetest.OpenTempWithPattern(t, tempDir, "*.log1")
 	file2 := filetest.OpenTempWithPattern(t, tempDir, "*.log2")
 
 	sameContent := "aaaaaaaaaaa"
 	filetest.WriteString(t, file1, sameContent+"\n")
 	filetest.WriteString(t, file2, sameContent+"\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	token, attributes := sink.NextCall(t)
 	require.Equal(t, []byte(sameContent), token)
@@ -1457,7 +1499,7 @@ func TestNoLostPartial(t *testing.T) {
 
 	var foundSameFromOtherFile, foundNewFromFileOne bool
 	require.Eventually(t, func() bool {
-		operator.poll(context.Background())
+		operator.poll(t.Context())
 		defer operator.wg.Wait()
 
 		token, attributes = sink.NextCall(t)
@@ -1504,11 +1546,11 @@ func TestNoTracking(t *testing.T) {
 				require.NoError(t, operator.Stop())
 			}()
 
-			operator.poll(context.Background())
+			operator.poll(t.Context())
 			sink.ExpectToken(t, []byte("testlog1"))
 
 			// Poll again and see if the file is replayed.
-			operator.poll(context.Background())
+			operator.poll(t.Context())
 			if tc.expectReplay {
 				sink.ExpectToken(t, []byte("testlog1"))
 			} else {
@@ -1518,16 +1560,16 @@ func TestNoTracking(t *testing.T) {
 	}
 }
 
-func symlinkTestCreateLogFile(t *testing.T, tempDir string, fileIdx, numLogLines int) (tokens [][]byte) {
+func symlinkTestCreateLogFile(t *testing.T, tempDir string, fileIdx, numLogLines int) (path string, tokens [][]byte) {
 	logFilePath := fmt.Sprintf("%s/%d.log", tempDir, fileIdx)
 	temp1 := filetest.OpenFile(t, logFilePath)
-	for i := 0; i < numLogLines; i++ {
+	for i := range numLogLines {
 		msg := fmt.Sprintf("[fileIdx %2d] This is a simple log line with the number %3d", fileIdx, i)
 		filetest.WriteString(t, temp1, msg+"\n")
 		tokens = append(tokens, []byte(msg))
 	}
 	temp1.Close()
-	return tokens
+	return logFilePath, tokens
 }
 
 // TestReadGzipCompressedLogsFromBeginning tests that, when starting from beginning of a gzip compressed file, we
@@ -1582,15 +1624,307 @@ func TestReadGzipCompressedLogsFromEnd(t *testing.T) {
 
 	// poll for the first time - this should not lead to emitted
 	// logs as those were already in the existing file
-	operator.poll(context.TODO())
+	operator.poll(t.Context())
 
 	// append new content to the log and poll again - this should be picked up
 	appendToLog(t, "testlog3\n")
-	operator.poll(context.TODO())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog3"))
 
 	// do another iteration to verify correct setting of compressed reader offset
 	appendToLog(t, "testlog4\n")
-	operator.poll(context.TODO())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog4"))
+}
+
+func TestArchive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Time sensitive tests disabled for now on Windows. See https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/32715#issuecomment-2107737828")
+	}
+
+	t.Parallel()
+	persister := testutil.NewUnscopedMockPersister()
+
+	tempDir := t.TempDir()
+	cfg := NewConfig().includeDir(tempDir)
+	cfg.StartAt = "beginning"
+	// store metadata of last 50 poll cycles
+	cfg.PollsToArchive = 50
+	cfg.PollInterval = 50 * time.Millisecond
+
+	temp := filetest.OpenTempWithPattern(t, tempDir, "file.log")
+	filetest.WriteString(t, temp, "testlog1\n")
+
+	operator, sink := testManager(t, cfg)
+	require.NoError(t, operator.Start(persister))
+	defer func() {
+		require.NoError(t, operator.Stop())
+	}()
+
+	sink.ExpectCall(t, []byte("testlog1"), map[string]any{
+		attrs.LogFileName: filepath.Base(temp.Name()),
+	})
+
+	os.Remove(temp.Name())
+
+	// this will let the fileconsumer run for ~10 poll cycles (because poll interval is 50ms and we're waiting 500ms)
+	time.Sleep(500 * time.Millisecond)
+
+	temp = filetest.OpenTempWithPattern(t, tempDir, "file.log")
+	filetest.WriteString(t, temp, "testlog1\n")
+	filetest.WriteString(t, temp, "testlog2\n")
+
+	sink.ExpectCall(t, []byte("testlog2"), map[string]any{
+		attrs.LogFileName: filepath.Base(temp.Name()),
+	})
+
+	os.Remove(temp.Name())
+
+	// this will let the fileconsumer run for ~10 poll cycles (because poll interval is 50ms and we're waiting 500ms)
+	time.Sleep(500 * time.Millisecond)
+
+	temp = filetest.OpenTempWithPattern(t, tempDir, "file.log")
+	filetest.WriteString(t, temp, "testlog1\n")
+	filetest.WriteString(t, temp, "testlog2\n")
+	filetest.WriteString(t, temp, "testlog3\n")
+	filetest.WriteString(t, temp, "testlog4\n")
+
+	log3 := emit.Token{Body: []byte("testlog3"), Attributes: map[string]any{attrs.LogFileName: filepath.Base(temp.Name())}}
+	log4 := emit.Token{Body: []byte("testlog4"), Attributes: map[string]any{attrs.LogFileName: filepath.Base(temp.Name())}}
+
+	sink.ExpectCalls(t, log3, log4)
+}
+
+func TestCopyTruncateResetsOffsetOnRestart_IdenticalFirstKB(t *testing.T) {
+	t.Parallel()
+
+	line := string(bytes.Repeat([]byte("a"), 1024)) // identical 1024B lines
+
+	tempDir := t.TempDir()
+
+	// Create the log file first so we can scope the include to its exact path.
+	log := filetest.OpenTemp(t, tempDir)
+
+	cfg := NewConfig()
+	cfg.Include = append(cfg.Include, log.Name())
+	cfg.StartAt = "beginning"
+	cfg.FingerprintSize = 1000 // identical prefix across rotations
+	cfg.OnTruncate = OnTruncateReadWholeFile
+
+	// Manager #1 (manual polling, no background goroutine)
+	op1, sink1 := testManager(t, cfg)
+	op1.persister = testutil.NewUnscopedMockPersister()
+
+	// Write 20 lines
+	for range 20 {
+		filetest.WriteString(t, log, line+"\n")
+	}
+
+	// First poll: read the existing 20 lines
+	op1.poll(t.Context())
+	for range 20 {
+		sink1.ExpectToken(t, []byte(line))
+	}
+
+	// Grab metadata before truncation -- this captures the stale offset
+	// from reading the original 20 lines.
+	metadata := op1.tracker.GetMetadata()
+	require.NotEmpty(t, metadata)
+
+	// Simulate truncation while op1 is "down" (no more polls)
+	require.NoError(t, log.Truncate(0))
+	_, err := log.Seek(0, 0)
+	require.NoError(t, err)
+	for range 10 {
+		filetest.WriteString(t, log, line+"\n")
+	}
+
+	// Manager #2 (manual polling) resumes from persisted metadata
+	op2, sink2 := testManager(t, cfg)
+	op2.persister = testutil.NewUnscopedMockPersister()
+
+	// Load stale metadata so op2 sees the old (large) offset
+	op2.tracker.LoadMetadata(metadata)
+
+	// On poll, stored offset > current file size is detected.
+	// With read_whole_file, offset resets to 0, so all 10 lines are read.
+	op2.poll(t.Context())
+	for range 10 {
+		sink2.ExpectToken(t, []byte(line))
+	}
+	sink2.ExpectNoCalls(t)
+}
+
+// TestTopNZeroNoDuplication verifies end-to-end that when top_n is explicitly
+// set to 0, ordering_criteria.sort_by=mtime tracks all matching files without
+// duplication. Before this fix, the zero value silently meant "default to 1",
+// which caused massive duplication with multiple actively-written files (the
+// 3-generation knownFiles window could not sustain all files, readers were
+// discarded, and files were re-read from offset 0 when rediscovered).
+// Regression test for #47444.
+func TestTopNZeroNoDuplication(t *testing.T) {
+	// NOT parallel — modifies the global mtime sort feature gate
+	require.NoError(t, featuregate.GlobalRegistry().Set(metadata.FilelogMtimeSortTypeFeatureGate.ID(), true))
+	t.Cleanup(func() {
+		require.NoError(t, featuregate.GlobalRegistry().Set(metadata.FilelogMtimeSortTypeFeatureGate.ID(), false))
+	})
+
+	tempDir := t.TempDir()
+	cfg := NewConfig()
+	cfg.Include = []string{filepath.Join(tempDir, "*.log")}
+	cfg.PollInterval = 50 * time.Millisecond
+	cfg.StartAt = "beginning"
+	topN := 0
+	cfg.OrderingCriteria = matcher.OrderingCriteria{
+		SortBy: []matcher.Sort{
+			{SortType: "mtime"},
+		},
+		TopN: &topN, // Explicit 0 means "match all files"
+	}
+
+	sink := emittest.NewSink(emittest.WithCallBuffer(100000), emittest.WithTimeout(500*time.Millisecond))
+	operator := testManagerWithSink(t, cfg, sink)
+
+	// Create 10 files — more than the 3-generation knownFiles window can sustain
+	// with top_n=1. Each file gets a unique initial line, and we use os.Chtimes
+	// to set deterministically-staggered mtimes instead of relying on filesystem
+	// time resolution and time.Sleep between operations.
+	const numFiles = 10
+	const rounds = 20
+	baseTime := time.Now()
+	files := make([]*os.File, numFiles)
+	for i := range files {
+		name := filepath.Join(tempDir, fmt.Sprintf("host%02d.log", i))
+		f, err := os.Create(name)
+		require.NoError(t, err)
+		_, err = fmt.Fprintf(f, "init-host%02d\n", i)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		mtime := baseTime.Add(time.Duration(i) * time.Second)
+		require.NoError(t, os.Chtimes(name, mtime, mtime))
+		files[i], err = os.OpenFile(name, os.O_APPEND|os.O_WRONLY, 0o600)
+		require.NoError(t, err)
+	}
+	t.Cleanup(func() {
+		for _, f := range files {
+			f.Close()
+		}
+	})
+
+	require.NoError(t, operator.Start(testutil.NewUnscopedMockPersister()))
+	t.Cleanup(func() { require.NoError(t, operator.Stop()) })
+
+	// Write unique lines to each file in round-robin. After each write we chtimes
+	// to a strictly-later mtime than any previous file's mtime, so different
+	// files "win" the mtime competition on different polls without relying on
+	// time.Sleep between writes.
+	for round := 1; round <= rounds; round++ {
+		for i, f := range files {
+			msg := fmt.Sprintf("host%02d-round%02d", i, round)
+			_, err := fmt.Fprintf(f, "%s\n", msg)
+			require.NoError(t, err)
+			require.NoError(t, f.Sync())
+			mtime := baseTime.Add(time.Duration(numFiles+(round-1)*numFiles+i) * time.Second)
+			require.NoError(t, os.Chtimes(f.Name(), mtime, mtime))
+		}
+	}
+
+	// Wait until all unique tokens (init + each round per file) have been
+	// emitted. EventuallyWithT replaces a fixed sleep so the test adapts to
+	// the host's processing speed instead of relying on a brittle wall-clock
+	// guess.
+	const expectedUniqueTokens = numFiles * (1 + rounds)
+	tokenCounts := make(map[string]int)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		for {
+			token := sink.NextTokenWithin(0)
+			if token == nil {
+				break
+			}
+			tokenCounts[string(token)]++
+		}
+		assert.GreaterOrEqualf(c, len(tokenCounts), expectedUniqueTokens,
+			"expected %d unique tokens, have %d", expectedUniqueTokens, len(tokenCounts))
+	}, 30*time.Second, 100*time.Millisecond)
+
+	// Drain a tail window so any duplicate emissions arriving after the last
+	// unique token still get counted.
+	for {
+		token := sink.NextTokenWithin(500 * time.Millisecond)
+		if token == nil {
+			break
+		}
+		tokenCounts[string(token)]++
+	}
+
+	var duplicates []string
+	for token, count := range tokenCounts {
+		if count > 1 {
+			duplicates = append(duplicates, fmt.Sprintf("%s (x%d)", token, count))
+		}
+	}
+
+	assert.Empty(t, duplicates, "Expected no duplicates with top_n=0 (unlimited)")
+}
+
+// TestSkipUnmodifiedFiles verifies that with skip_unmodified_files enabled, a
+// file whose path+mtime is unchanged between polls skips the
+// open/fingerprint/read cycle on the second poll. Exercised by: first poll
+// consumes the file and stamps LastObservedPath/LastObservedMtime; second poll
+// sees the same path+mtime and the tracker's TryReuseByPathMtime handles reuse.
+func TestSkipUnmodifiedFiles(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	cfg := NewConfig()
+	cfg.Include = []string{filepath.Join(tempDir, "*.log")}
+	cfg.StartAt = "beginning"
+	cfg.SkipUnmodifiedFiles = true
+
+	op, sink := testManager(t, cfg)
+	op.persister = testutil.NewUnscopedMockPersister()
+
+	path := filepath.Join(tempDir, "a.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	require.NoError(t, err)
+	filetest.WriteString(t, f, "line1\n")
+	require.NoError(t, f.Close())
+
+	// First poll: file is new, opens and reads. Metadata should be stamped.
+	op.poll(t.Context())
+	sink.ExpectToken(t, []byte("line1"))
+
+	// Inspect tracked metadata — one of the entries (the reader in
+	// previousPollFiles or its closed metadata) should have LastObservedPath
+	// set to our file and a non-zero LastObservedMtime.
+	var stampedMd *reader.Metadata
+	for _, md := range op.tracker.GetMetadata() {
+		if md.LastObservedPath == path {
+			stampedMd = md
+			break
+		}
+	}
+	require.NotNil(t, stampedMd, "expected at least one tracked metadata to carry LastObservedPath for the file")
+	require.False(t, stampedMd.LastObservedMtime.IsZero(), "expected LastObservedMtime to be stamped")
+	firstMtime := stampedMd.LastObservedMtime
+	firstOffset := stampedMd.Offset
+
+	// Second poll: file is unchanged. Because skip_unmodified_files is on and
+	// mtime matches, the tracker should reuse the metadata without opening the
+	// file again. No new tokens should appear.
+	op.poll(t.Context())
+	sink.ExpectNoCalls(t)
+
+	// The metadata should still be tracked (reuse path promotes it into the
+	// fresh generation). Offset and mtime should be unchanged.
+	var postReuseMd *reader.Metadata
+	for _, md := range op.tracker.GetMetadata() {
+		if md.LastObservedPath == path {
+			postReuseMd = md
+			break
+		}
+	}
+	require.NotNil(t, postReuseMd, "metadata should still be tracked after the skip poll")
+	assert.Equal(t, firstMtime, postReuseMd.LastObservedMtime, "mtime should be unchanged since the file was not modified")
+	assert.Equal(t, firstOffset, postReuseMd.Offset, "offset should be unchanged since no read happened")
 }

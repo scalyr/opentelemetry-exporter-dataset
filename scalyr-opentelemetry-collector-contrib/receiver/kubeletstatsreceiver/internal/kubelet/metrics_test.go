@@ -16,14 +16,13 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver/internal/metadata"
 )
 
-type fakeRestClient struct {
-}
+type fakeRestClient struct{}
 
-func (f fakeRestClient) StatsSummary() ([]byte, error) {
+func (fakeRestClient) StatsSummary() ([]byte, error) {
 	return os.ReadFile("../../testdata/stats-summary.json")
 }
 
-func (f fakeRestClient) Pods() ([]byte, error) {
+func (fakeRestClient) Pods() ([]byte, error) {
 	return os.ReadFile("../../testdata/pods.json")
 }
 
@@ -33,19 +32,23 @@ func TestMetricAccumulator(t *testing.T) {
 	summary, _ := statsProvider.StatsSummary()
 	metadataProvider := NewMetadataProvider(rc)
 	podsMetadata, _ := metadataProvider.Pods()
-	k8sMetadata := NewMetadata([]MetadataLabel{MetadataLabelContainerID}, podsMetadata, NodeCapacity{}, nil)
+	k8sMetadata := NewMetadata([]MetadataLabel{MetadataLabelContainerID}, podsMetadata, NodeInfo{}, nil)
 	mbs := &metadata.MetricsBuilders{
-		NodeMetricsBuilder:      metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
-		PodMetricsBuilder:       metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
-		ContainerMetricsBuilder: metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
-		OtherMetricsBuilder:     metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
+		NodeMetricsBuilder:      metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
+		PodMetricsBuilder:       metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
+		ContainerMetricsBuilder: metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
+		OtherMetricsBuilder:     metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
 	}
-	requireMetricsOk(t, MetricsData(zap.NewNop(), summary, k8sMetadata, ValidMetricGroups, mbs))
+	ifaces := map[MetricGroup]bool{
+		NodeMetricGroup: true,
+		PodMetricGroup:  true,
+	}
+	requireMetricsOk(t, MetricsData(zap.NewNop(), summary, k8sMetadata, ValidMetricGroups, ifaces, mbs, NewCPUUsageCalculator()))
 	// Disable all groups
 	mbs.NodeMetricsBuilder.Reset()
 	mbs.PodMetricsBuilder.Reset()
 	mbs.OtherMetricsBuilder.Reset()
-	require.Equal(t, 0, len(MetricsData(zap.NewNop(), summary, k8sMetadata, map[MetricGroup]bool{}, mbs)))
+	require.Empty(t, MetricsData(zap.NewNop(), summary, k8sMetadata, map[MetricGroup]bool{}, map[MetricGroup]bool{}, mbs, NewCPUUsageCalculator()))
 }
 
 func requireMetricsOk(t *testing.T, mds []pmetric.Metrics) {
@@ -55,7 +58,7 @@ func requireMetricsOk(t *testing.T, mds []pmetric.Metrics) {
 			requireResourceOk(t, rm.Resource())
 			for j := 0; j < rm.ScopeMetrics().Len(); j++ {
 				ilm := rm.ScopeMetrics().At(j)
-				require.Equal(t, "otelcol/kubeletstatsreceiver", ilm.Scope().Name())
+				require.Equal(t, "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver", ilm.Scope().Name())
 				for k := 0; k < ilm.Metrics().Len(); k++ {
 					requireMetricOk(t, ilm.Metrics().At(k))
 				}
@@ -65,7 +68,7 @@ func requireMetricsOk(t *testing.T, mds []pmetric.Metrics) {
 }
 
 func requireMetricOk(t *testing.T, m pmetric.Metric) {
-	require.NotZero(t, m.Name())
+	require.NotEmpty(t, m.Name())
 	require.NotEqual(t, pmetric.MetricTypeEmpty, m.Type())
 	switch m.Type() {
 	case pmetric.MetricTypeGauge:
@@ -77,7 +80,6 @@ func requireMetricOk(t *testing.T, m pmetric.Metric) {
 		}
 	case pmetric.MetricTypeSum:
 		sum := m.Sum()
-		require.True(t, sum.IsMonotonic())
 		require.Equal(t, pmetric.AggregationTemporalityCumulative, sum.AggregationTemporality())
 		for i := 0; i < sum.DataPoints().Len(); i++ {
 			dp := sum.DataPoints().At(i)
@@ -143,19 +145,23 @@ func TestUptime(t *testing.T) {
 		PodMetricGroup:       true,
 		NodeMetricGroup:      true,
 	}
+	ifaces := map[MetricGroup]bool{
+		NodeMetricGroup: true,
+		PodMetricGroup:  true,
+	}
 
-	cfg := metadata.DefaultMetricsBuilderConfig()
+	cfg := metadata.NewDefaultMetricsBuilderConfig()
 	cfg.Metrics.K8sNodeUptime.Enabled = true
 	cfg.Metrics.K8sPodUptime.Enabled = true
 	cfg.Metrics.ContainerUptime.Enabled = true
 
 	mbs := &metadata.MetricsBuilders{
-		NodeMetricsBuilder:      metadata.NewMetricsBuilder(cfg, receivertest.NewNopSettings()),
-		PodMetricsBuilder:       metadata.NewMetricsBuilder(cfg, receivertest.NewNopSettings()),
-		ContainerMetricsBuilder: metadata.NewMetricsBuilder(cfg, receivertest.NewNopSettings()),
+		NodeMetricsBuilder:      metadata.NewMetricsBuilder(cfg, receivertest.NewNopSettings(metadata.Type)),
+		PodMetricsBuilder:       metadata.NewMetricsBuilder(cfg, receivertest.NewNopSettings(metadata.Type)),
+		ContainerMetricsBuilder: metadata.NewMetricsBuilder(cfg, receivertest.NewNopSettings(metadata.Type)),
 	}
 
-	metrics := indexedFakeMetrics(MetricsData(zap.NewNop(), summary, Metadata{}, mgs, mbs))
+	metrics := indexedFakeMetrics(MetricsData(zap.NewNop(), summary, Metadata{}, mgs, ifaces, mbs, NewCPUUsageCalculator()))
 
 	requireContains(t, metrics, "k8s.node.uptime")
 	requireContains(t, metrics, "k8s.pod.uptime")
@@ -179,6 +185,40 @@ func TestEmitMetrics(t *testing.T) {
 			require.True(t, found, "expected direction attribute")
 		}
 	}
+}
+
+func TestRlimit(t *testing.T) {
+	rc := &fakeRestClient{}
+	statsProvider := NewStatsProvider(rc)
+	summary, _ := statsProvider.StatsSummary()
+	mgs := map[MetricGroup]bool{
+		NodeMetricGroup: true,
+	}
+	ifaces := map[MetricGroup]bool{}
+
+	cfg := metadata.NewDefaultMetricsBuilderConfig()
+	cfg.Metrics.K8sNodePidUsage.Enabled = true
+	cfg.Metrics.K8sNodePidLimit.Enabled = true
+
+	mbs := &metadata.MetricsBuilders{
+		NodeMetricsBuilder: metadata.NewMetricsBuilder(cfg, receivertest.NewNopSettings(metadata.Type)),
+	}
+
+	mds := MetricsData(zap.NewNop(), summary, Metadata{}, mgs, ifaces, mbs, NewCPUUsageCalculator())
+	requireMetricsOk(t, mds)
+	metrics := indexedFakeMetrics(mds)
+
+	requireContains(t, metrics, "k8s.node.pid.usage")
+	requireContains(t, metrics, "k8s.node.pid.limit")
+
+	usageMetrics := metrics["k8s.node.pid.usage"]
+	require.Len(t, usageMetrics, 1)
+	dp := usageMetrics[0].Sum().DataPoints().At(0)
+	require.Equal(t, int64(438), dp.IntValue())
+
+	limitMetrics := metrics["k8s.node.pid.limit"]
+	require.Len(t, limitMetrics, 1)
+	require.Equal(t, int64(32768), limitMetrics[0].Sum().DataPoints().At(0).IntValue())
 }
 
 func requireContains(t *testing.T, metrics map[string][]pmetric.Metric, metricName string) {
@@ -215,11 +255,15 @@ func fakeMetrics() []pmetric.Metrics {
 		PodMetricGroup:       true,
 		NodeMetricGroup:      true,
 	}
-	mbs := &metadata.MetricsBuilders{
-		NodeMetricsBuilder:      metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
-		PodMetricsBuilder:       metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
-		ContainerMetricsBuilder: metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
-		OtherMetricsBuilder:     metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
+	ifaces := map[MetricGroup]bool{
+		NodeMetricGroup: true,
+		PodMetricGroup:  true,
 	}
-	return MetricsData(zap.NewNop(), summary, Metadata{}, mgs, mbs)
+	mbs := &metadata.MetricsBuilders{
+		NodeMetricsBuilder:      metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
+		PodMetricsBuilder:       metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
+		ContainerMetricsBuilder: metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
+		OtherMetricsBuilder:     metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
+	}
+	return MetricsData(zap.NewNop(), summary, Metadata{}, mgs, ifaces, mbs, NewCPUUsageCalculator())
 }

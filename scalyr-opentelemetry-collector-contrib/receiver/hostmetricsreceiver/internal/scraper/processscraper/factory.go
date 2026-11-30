@@ -6,63 +6,67 @@ package processscraper // import "github.com/open-telemetry/opentelemetry-collec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
+	"slices"
 
-	"go.opentelemetry.io/collector/featuregate"
-	"go.opentelemetry.io/collector/receiver"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/scraper"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/processscraper/internal/metadata"
 )
 
-// This file implements Factory for Process scraper.
-
-const (
-	// TypeStr the value of "type" key in configuration.
-	TypeStr = "process"
-)
-
 var (
-	bootTimeCacheFeaturegateID = "hostmetrics.process.bootTimeCache"
-	bootTimeCacheFeaturegate   = featuregate.GlobalRegistry().MustRegister(
-		bootTimeCacheFeaturegateID,
-		featuregate.StageBeta,
-		featuregate.WithRegisterDescription("When enabled, all process scrapes will use the boot time value that is cached at the start of the process."),
-		featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/28849"),
-		featuregate.WithRegisterFromVersion("v0.98.0"),
-	)
+	// Hardcoded supported-OS list pending mdatagen `supported_os` annotation support.
+	// See https://github.com/open-telemetry/opentelemetry-collector/issues/15020;
+	// migrate to a metadata.yaml declaration and drop the runtime.GOOS check once it lands.
+	supportedPlatforms = []string{
+		"linux",
+		"windows",
+		"darwin",
+		"freebsd",
+		"aix",
+		"android",
+	}
+
+	errUnsupportedPlatform = errors.New("the process scraper is unsupported on this platform")
+
+	ScraperProcessDontEmitV0SystemConventionsFeatureGate = metadata.ScraperProcessDontEmitV0SystemConventionsFeatureGate
+	ScraperProcessEmitV1SystemConventionsFeatureGate     = metadata.ScraperProcessEmitV1SystemConventionsFeatureGate
 )
 
-// Factory is the Factory for scraper.
-type Factory struct {
+// NewFactory for Process scraper.
+func NewFactory() scraper.Factory {
+	return scraper.NewFactory(metadata.Type, createDefaultConfig, scraper.WithMetrics(createMetricsScraper, metadata.MetricsStability))
 }
 
-// CreateDefaultConfig creates the default configuration for the Scraper.
-func (f *Factory) CreateDefaultConfig() internal.Config {
+// createDefaultConfig creates the default configuration for the Scraper.
+func createDefaultConfig() component.Config {
 	return &Config{
-		MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+		MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 	}
 }
 
-// CreateMetricsScraper creates a resource scraper based on provided config.
-func (f *Factory) CreateMetricsScraper(
+// createMetricsScraper creates a resource scraper based on provided config.
+func createMetricsScraper(
 	_ context.Context,
-	settings receiver.Settings,
-	cfg internal.Config,
-) (scraperhelper.Scraper, error) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
-		return nil, errors.New("process scraper only available on Linux, Windows, or MacOS")
+	settings scraper.Settings,
+	cfg component.Config,
+) (scraper.Metrics, error) {
+	if !slices.Contains(supportedPlatforms, runtime.GOOS) {
+		return nil, fmt.Errorf("%w: %s", errUnsupportedPlatform, runtime.GOOS)
 	}
 
-	s, err := newProcessScraper(settings, cfg.(*Config))
+	pCfg := cfg.(*Config)
+	validatePlatformEnabledMetrics(pCfg, settings.Logger)
+
+	s, err := newProcessScraper(settings, pCfg)
 	if err != nil {
 		return nil, err
 	}
 
-	return scraperhelper.NewScraper(
-		TypeStr,
+	return scraper.NewMetrics(
 		s.scrape,
-		scraperhelper.WithStart(s.start),
+		scraper.WithStart(s.start),
 	)
 }

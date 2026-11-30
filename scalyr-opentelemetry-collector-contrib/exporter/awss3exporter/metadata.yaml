@@ -1,4 +1,5 @@
 type: awss3
+display_name: AWS S3 Exporter
 
 status:
   class: exporter
@@ -6,7 +7,19 @@ status:
     alpha: [traces, metrics, logs]
   distributions: [contrib]
   codeowners:
-    active: [atoulme, pdelewski]
+    active: [atoulme, Erog38]
+    emeritus: [pdelewski]
+
+sending_queue:
+  support: default
 
 tests:
+  config:
+    retry_on_failure:
+      enabled: false
   expect_consumer_error: true
+  goleak:
+    ignore:
+      top:
+        - "net/http.(*persistConn).writeLoop"
+        - "internal/poll.runtime_pollWait"

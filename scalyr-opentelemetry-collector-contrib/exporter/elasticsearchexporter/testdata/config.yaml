@@ -14,10 +14,8 @@ elasticsearch/trace:
   api_key: AvFsEiPs==
   discover:
     on_start: true
-  flush:
-    bytes: 10485760
   retry:
-    max_requests: 5
+    max_retries: 5
     retry_on_status:
       - 429
       - 500
@@ -35,15 +33,11 @@ elasticsearch/metric:
   api_key: AvFsEiPs==
   discover:
     on_start: true
-  flush:
-    bytes: 10485760
   retry:
-    max_requests: 5
+    max_retries: 5
     retry_on_status:
       - 429
       - 500
-  sending_queue:
-    enabled: true
 elasticsearch/log:
   tls:
     insecure: false
@@ -58,31 +52,58 @@ elasticsearch/log:
   api_key: AvFsEiPs==
   discover:
     on_start: true
-  flush:
-    bytes: 10485760
   retry:
-    max_requests: 5
+    max_retries: 5
     retry_on_status:
       - 429
       - 500
-  sending_queue:
-    enabled: true
 elasticsearch/logstash_format:
   endpoints: [http://localhost:9200]
   logstash_format:
     enabled: true
-elasticsearch/raw:
-  endpoints: [http://localhost:9200]
-  mapping:
-    mode: raw
 elasticsearch/cloudid:
   cloudid: foo:YmFyLmNsb3VkLmVzLmlvJGFiYzEyMyRkZWY0NTY=
-elasticsearch/deprecated_index:
-  endpoints: [https://elastic.example.com:9200]
-  index: my_log_index
 elasticsearch/confighttp_endpoint:
   endpoint: https://elastic.example.com:9200
-elasticsearch/batcher_disabled:
+elasticsearch/compression_none:
   endpoint: https://elastic.example.com:9200
-  batcher:
+  compression: none
+elasticsearch/compression_gzip:
+  endpoint: https://elastic.example.com:9200
+  compression: gzip
+elasticsearch/include_source_on_error:
+  endpoint: https://elastic.example.com:9200
+  include_source_on_error: true
+elasticsearch/metadata_keys:
+  endpoint: https://elastic.example.com:9200
+  metadata_keys:
+    - x-test-1
+    - x-test-2
+elasticsearch/sendingqueue_disabled:
+  endpoint: https://elastic.example.com:9200
+  sending_queue:
     enabled: false
+elasticsearch/sendingqueue_enabled:
+  endpoint: https://elastic.example.com:9200
+  sending_queue:
+    enabled: true
+    sizer: requests
+    num_consumers: 100
+    batch:
+      flush_timeout: 1s
+      sizer: items
+      min_size: 1000
+      max_size: 5000
+elasticsearch/suppress_conflict_errors:
+  endpoint: https://elastic.example.com:9200
+  suppress_conflict_errors: true
+elasticsearch/retry_on_document_status:
+  endpoint: https://elastic.example.com:9200
+  retry:
+    retry_on_status: [429, 500]
+    retry_on_document_status: [400, 409]
+elasticsearch/retry_on_document_status_empty:
+  endpoint: https://elastic.example.com:9200
+  retry:
+    retry_on_status: [429, 500]
+    retry_on_document_status: []

@@ -5,7 +5,7 @@ package store
 
 import (
 	"encoding/hex"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -30,7 +30,7 @@ func TestStoreUpsertEdge(t *testing.T) {
 		e.ClientService = clientService
 	})
 	require.NoError(t, err)
-	require.Equal(t, true, isNew)
+	require.True(t, isNew)
 	assert.Equal(t, 1, s.Len())
 
 	// Nothing should be evicted as TTL is set to 1h
@@ -44,7 +44,7 @@ func TestStoreUpsertEdge(t *testing.T) {
 		e.ServerService = "server"
 	})
 	require.NoError(t, err)
-	require.Equal(t, false, isNew)
+	require.False(t, isNew)
 	// Edge is complete and should have been removed
 	assert.Equal(t, 0, s.Len())
 
@@ -57,7 +57,7 @@ func TestStoreUpsertEdge(t *testing.T) {
 		e.expiration = time.UnixMicro(0)
 	})
 	require.NoError(t, err)
-	require.Equal(t, true, isNew)
+	require.True(t, isNew)
 	assert.Equal(t, 1, s.Len())
 	assert.Equal(t, 1, onCompletedCount)
 	assert.Equal(t, 0, onExpireCount)
@@ -80,7 +80,7 @@ func TestStoreUpsertEdge_errTooManyItems(t *testing.T) {
 		e.ClientService = clientService
 	})
 	require.NoError(t, err)
-	require.Equal(t, true, isNew)
+	require.True(t, isNew)
 	assert.Equal(t, 1, s.Len())
 
 	_, err = s.UpsertEdge(key2, func(e *Edge) {
@@ -93,7 +93,7 @@ func TestStoreUpsertEdge_errTooManyItems(t *testing.T) {
 		e.ClientService = clientService
 	})
 	require.NoError(t, err)
-	require.Equal(t, false, isNew)
+	require.False(t, isNew)
 	assert.Equal(t, 1, s.Len())
 
 	assert.Equal(t, 0, onCallbackCounter)
@@ -103,7 +103,7 @@ func TestStoreExpire(t *testing.T) {
 	const testSize = 100
 
 	keys := map[Key]struct{}{}
-	for i := 0; i < testSize; i++ {
+	for i := range testSize {
 		keys[NewKey(pcommon.TraceID([16]byte{byte(i)}), pcommon.SpanID([8]byte{1, 2, 3}))] = struct{}{}
 	}
 
@@ -120,7 +120,7 @@ func TestStoreExpire(t *testing.T) {
 	for key := range keys {
 		isNew, err := s.UpsertEdge(key, noopCallback)
 		require.NoError(t, err)
-		require.Equal(t, true, isNew)
+		require.True(t, isNew)
 	}
 
 	s.Expire()
@@ -146,10 +146,10 @@ func TestStoreConcurrency(t *testing.T) {
 	}
 
 	go accessor(func() {
-		key := NewKey(pcommon.TraceID([16]byte{byte(rand.Intn(32))}), pcommon.SpanID([8]byte{1, 2, 3}))
+		key := NewKey(pcommon.TraceID([16]byte{byte(rand.IntN(32))}), pcommon.SpanID([8]byte{1, 2, 3}))
 
 		_, err := s.UpsertEdge(key, func(e *Edge) {
-			e.ClientService = hex.EncodeToString(key.tid[:])
+			e.ClientService = hex.EncodeToString(key.traceID[:])
 		})
 		assert.NoError(t, err)
 	})
@@ -162,10 +162,50 @@ func TestStoreConcurrency(t *testing.T) {
 	close(end)
 }
 
-func noopCallback(_ *Edge) {}
+func noopCallback(*Edge) {}
 
 func countingCallback(counter *int) func(*Edge) {
-	return func(_ *Edge) {
+	return func(*Edge) {
 		*counter++
 	}
+}
+
+func TestStore_ErrTooManyItems_NoPendingLeak(t *testing.T) {
+	s := NewStore(time.Minute, 1, func(*Edge) {}, func(*Edge) {})
+
+	dummyKey := NewKey(pcommon.TraceID([16]byte{1}), pcommon.SpanID([8]byte{1}))
+	_, err := s.UpsertEdge(dummyKey, func(_ *Edge) {})
+	require.NoError(t, err)
+	assert.Equal(t, 1, s.Len())
+
+	consumerKey := NewKey(pcommon.TraceID([16]byte{2}), pcommon.SpanID([8]byte{2}))
+	producerKey := NewKey(pcommon.TraceID([16]byte{2}), pcommon.SpanID([8]byte{3}))
+
+	_, err = s.UpsertEdge(consumerKey, func(e *Edge) {
+		e.ProducerKey = producerKey
+	})
+
+	assert.ErrorIs(t, err, ErrTooManyItems)
+	assert.Empty(t, s.pending, "Pending map should be empty if UpsertEdge returns ErrTooManyItems")
+}
+
+func TestStore_EvictPendingConsumer_Cleanup(t *testing.T) {
+	s := NewStore(time.Minute, 2, func(*Edge) {}, func(*Edge) {})
+
+	consumerKey := NewKey(pcommon.TraceID([16]byte{2}), pcommon.SpanID([8]byte{2}))
+	producerKey := NewKey(pcommon.TraceID([16]byte{2}), pcommon.SpanID([8]byte{3}))
+
+	_, err := s.UpsertEdge(consumerKey, func(e *Edge) {
+		e.ProducerKey = producerKey
+		e.expiration = time.Now().Add(-time.Second) // Set it to be already expired
+	})
+	require.NoError(t, err)
+
+	assert.Len(t, s.pending, 1)
+
+	// Expire should evict the head edge (consumerKey)
+	s.Expire()
+
+	assert.Equal(t, 0, s.Len())
+	assert.Empty(t, s.pending, "Pending map should be empty after the pending consumer is evicted")
 }

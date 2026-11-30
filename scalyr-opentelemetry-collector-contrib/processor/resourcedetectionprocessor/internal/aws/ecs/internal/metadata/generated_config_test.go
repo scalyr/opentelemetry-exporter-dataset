@@ -39,6 +39,10 @@ func TestResourceAttributesConfig(t *testing.T) {
 				CloudPlatform:         ResourceAttributeConfig{Enabled: true},
 				CloudProvider:         ResourceAttributeConfig{Enabled: true},
 				CloudRegion:           ResourceAttributeConfig{Enabled: true},
+				HostID:                ResourceAttributeConfig{Enabled: true},
+				HostImageID:           ResourceAttributeConfig{Enabled: true},
+				HostName:              ResourceAttributeConfig{Enabled: true},
+				HostType:              ResourceAttributeConfig{Enabled: true},
 			},
 		},
 		{
@@ -59,15 +63,18 @@ func TestResourceAttributesConfig(t *testing.T) {
 				CloudPlatform:         ResourceAttributeConfig{Enabled: false},
 				CloudProvider:         ResourceAttributeConfig{Enabled: false},
 				CloudRegion:           ResourceAttributeConfig{Enabled: false},
+				HostID:                ResourceAttributeConfig{Enabled: false},
+				HostImageID:           ResourceAttributeConfig{Enabled: false},
+				HostName:              ResourceAttributeConfig{Enabled: false},
+				HostType:              ResourceAttributeConfig{Enabled: false},
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := loadResourceAttributesConfig(t, tt.name)
-			if diff := cmp.Diff(tt.want, cfg, cmpopts.IgnoreUnexported(ResourceAttributeConfig{})); diff != "" {
-				t.Errorf("Config mismatch (-expected +actual):\n%s", diff)
-			}
+			diff := cmp.Diff(tt.want, cfg, cmpopts.IgnoreUnexported(ResourceAttributeConfig{}))
+			require.Emptyf(t, diff, "Config mismatch (-expected +actual):\n%s", diff)
 		})
 	}
 }

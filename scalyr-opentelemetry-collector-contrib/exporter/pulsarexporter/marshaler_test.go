@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build !aix && !solaris
+
 package pulsarexporter
 
 import (
@@ -13,7 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
 )
 
 func TestDefaultTracesMarshalers(t *testing.T) {
@@ -24,7 +25,7 @@ func TestDefaultTracesMarshalers(t *testing.T) {
 		"jaeger_json",
 	}
 	marshalers := tracesMarshalers()
-	assert.Equal(t, len(expectedEncodings), len(marshalers))
+	assert.Len(t, marshalers, len(expectedEncodings))
 	for _, e := range expectedEncodings {
 		t.Run(e, func(t *testing.T) {
 			m, ok := marshalers[e]
@@ -40,7 +41,7 @@ func TestDefaultMetricsMarshalers(t *testing.T) {
 		"otlp_json",
 	}
 	marshalers := metricsMarshalers()
-	assert.Equal(t, len(expectedEncodings), len(marshalers))
+	assert.Len(t, marshalers, len(expectedEncodings))
 	for _, e := range expectedEncodings {
 		t.Run(e, func(t *testing.T) {
 			m, ok := marshalers[e]
@@ -56,7 +57,7 @@ func TestDefaultLogsMarshalers(t *testing.T) {
 		"otlp_json",
 	}
 	marshalers := logsMarshalers()
-	assert.Equal(t, len(expectedEncodings), len(marshalers))
+	assert.Len(t, marshalers, len(expectedEncodings))
 	for _, e := range expectedEncodings {
 		t.Run(e, func(t *testing.T) {
 			m, ok := marshalers[e]
@@ -75,11 +76,11 @@ func TestOTLPTracesJsonMarshaling(t *testing.T) {
 	traces.ResourceSpans().AppendEmpty()
 
 	rs := traces.ResourceSpans().At(0)
-	rs.SetSchemaUrl(conventions.SchemaURL)
+	rs.SetSchemaUrl("https://opentelemetry.io/schemas/1.27.0")
 	rs.ScopeSpans().AppendEmpty()
 
 	ils := rs.ScopeSpans().At(0)
-	ils.SetSchemaUrl(conventions.SchemaURL)
+	ils.SetSchemaUrl("https://opentelemetry.io/schemas/1.27.0")
 	ils.Spans().AppendEmpty()
 
 	span := ils.Spans().At(0)
@@ -102,7 +103,7 @@ func TestOTLPTracesJsonMarshaling(t *testing.T) {
 
 	// Since marshaling json is not guaranteed to be in order
 	// within a string, using a map to compare that the expected values are there
-	expectedJSON := map[string]any{
+	expectedMap := map[string]any{
 		"resourceSpans": []any{
 			map[string]any{
 				"resource": map[string]any{},
@@ -111,7 +112,6 @@ func TestOTLPTracesJsonMarshaling(t *testing.T) {
 						"scope": map[string]any{},
 						"spans": []any{
 							map[string]any{
-								"traceId":           "",
 								"spanId":            "0001020304050607",
 								"parentSpanId":      "08090a0b0c0d0e00",
 								"name":              t.Name(),
@@ -121,10 +121,10 @@ func TestOTLPTracesJsonMarshaling(t *testing.T) {
 								"status":            map[string]any{},
 							},
 						},
-						"schemaUrl": conventions.SchemaURL,
+						"schemaUrl": "https://opentelemetry.io/schemas/1.27.0",
 					},
 				},
-				"schemaUrl": conventions.SchemaURL,
+				"schemaUrl": "https://opentelemetry.io/schemas/1.27.0",
 			},
 		},
 	}
@@ -133,5 +133,5 @@ func TestOTLPTracesJsonMarshaling(t *testing.T) {
 	err = json.Unmarshal(payload, &final)
 	require.NoError(t, err, "Must not error marshaling expected data")
 
-	assert.Equal(t, expectedJSON, final, "Must match the expected value")
+	assert.Equal(t, expectedMap, final, "Must match the expected value")
 }

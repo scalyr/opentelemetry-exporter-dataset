@@ -9,9 +9,9 @@ import (
 )
 
 func TestResourceBuilder(t *testing.T) {
-	for _, test := range []string{"default", "all_set", "none_set"} {
-		t.Run(test, func(t *testing.T) {
-			cfg := loadResourceAttributesConfig(t, test)
+	for _, tt := range []string{"default", "all_set", "none_set"} {
+		t.Run(tt, func(t *testing.T) {
+			cfg := loadResourceAttributesConfig(t, tt)
 			rb := NewResourceBuilder(cfg)
 			rb.SetCloudProvider("cloud.provider-val")
 			rb.SetHerokuAppID("heroku.app.id-val")
@@ -25,7 +25,7 @@ func TestResourceBuilder(t *testing.T) {
 			res := rb.Emit()
 			assert.Equal(t, 0, rb.Emit().Attributes().Len()) // Second call should return empty Resource
 
-			switch test {
+			switch tt {
 			case "default":
 				assert.Equal(t, 8, res.Attributes().Len())
 			case "all_set":
@@ -34,48 +34,47 @@ func TestResourceBuilder(t *testing.T) {
 				assert.Equal(t, 0, res.Attributes().Len())
 				return
 			default:
-				assert.Failf(t, "unexpected test case: %s", test)
+				assert.Failf(t, "unexpected test case: %s", tt)
 			}
-
-			val, ok := res.Attributes().Get("cloud.provider")
+			cloudProviderAttrVal, ok := res.Attributes().Get("cloud.provider")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "cloud.provider-val", val.Str())
+				assert.Equal(t, "cloud.provider-val", cloudProviderAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("heroku.app.id")
+			herokuAppIDAttrVal, ok := res.Attributes().Get("heroku.app.id")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "heroku.app.id-val", val.Str())
+				assert.Equal(t, "heroku.app.id-val", herokuAppIDAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("heroku.dyno.id")
+			herokuDynoIDAttrVal, ok := res.Attributes().Get("heroku.dyno.id")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "heroku.dyno.id-val", val.Str())
+				assert.Equal(t, "heroku.dyno.id-val", herokuDynoIDAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("heroku.release.commit")
+			herokuReleaseCommitAttrVal, ok := res.Attributes().Get("heroku.release.commit")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "heroku.release.commit-val", val.Str())
+				assert.Equal(t, "heroku.release.commit-val", herokuReleaseCommitAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("heroku.release.creation_timestamp")
+			herokuReleaseCreationTimestampAttrVal, ok := res.Attributes().Get("heroku.release.creation_timestamp")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "heroku.release.creation_timestamp-val", val.Str())
+				assert.Equal(t, "heroku.release.creation_timestamp-val", herokuReleaseCreationTimestampAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("service.instance.id")
+			serviceInstanceIDAttrVal, ok := res.Attributes().Get("service.instance.id")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "service.instance.id-val", val.Str())
+				assert.Equal(t, "service.instance.id-val", serviceInstanceIDAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("service.name")
+			serviceNameAttrVal, ok := res.Attributes().Get("service.name")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "service.name-val", val.Str())
+				assert.Equal(t, "service.name-val", serviceNameAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("service.version")
+			serviceVersionAttrVal, ok := res.Attributes().Get("service.version")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "service.version-val", val.Str())
+				assert.Equal(t, "service.version-val", serviceVersionAttrVal.Str())
 			}
 		})
 	}

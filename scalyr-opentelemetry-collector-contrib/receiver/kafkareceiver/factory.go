@@ -5,117 +5,71 @@ package kafkareceiver // import "github.com/open-telemetry/opentelemetry-collect
 
 import (
 	"context"
-	"fmt"
-	"strings"
-	"time"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/consumer/xconsumer"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/receiver/xreceiver"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/kafkaexporter"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/kafka/configkafka"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kafkareceiver/internal/metadata"
 )
 
 const (
-	defaultTracesTopic       = "otlp_spans"
-	defaultMetricsTopic      = "otlp_metrics"
-	defaultLogsTopic         = "otlp_logs"
-	defaultEncoding          = "otlp_proto"
-	defaultBroker            = "localhost:9092"
-	defaultClientID          = "otel-collector"
-	defaultGroupID           = defaultClientID
-	defaultInitialOffset     = offsetLatest
-	defaultSessionTimeout    = 10 * time.Second
-	defaultHeartbeatInterval = 3 * time.Second
+	defaultLogsTopic    = "otlp_logs"
+	defaultLogsEncoding = "otlp_proto"
 
-	// default from sarama.NewConfig()
-	defaultMetadataRetryMax = 3
-	// default from sarama.NewConfig()
-	defaultMetadataRetryBackoff = time.Millisecond * 250
-	// default from sarama.NewConfig()
-	defaultMetadataFull = true
+	defaultMetricsTopic    = "otlp_metrics"
+	defaultMetricsEncoding = "otlp_proto"
 
-	// default from sarama.NewConfig()
-	defaultAutoCommitEnable = true
-	// default from sarama.NewConfig()
-	defaultAutoCommitInterval = 1 * time.Second
+	defaultTracesTopic    = "otlp_spans"
+	defaultTracesEncoding = "otlp_proto"
+
+	defaultProfilesTopic    = "otlp_profiles"
+	defaultProfilesEncoding = "otlp_proto"
 )
 
-var errUnrecognizedEncoding = fmt.Errorf("unrecognized encoding")
-
-// FactoryOption applies changes to kafkaExporterFactory.
-type FactoryOption func(factory *kafkaReceiverFactory)
-
-// withTracesUnmarshalers adds Unmarshalers.
-func withTracesUnmarshalers(tracesUnmarshalers ...TracesUnmarshaler) FactoryOption {
-	return func(factory *kafkaReceiverFactory) {
-		for _, unmarshaler := range tracesUnmarshalers {
-			factory.tracesUnmarshalers[unmarshaler.Encoding()] = unmarshaler
-		}
-	}
-}
-
-// withMetricsUnmarshalers adds MetricsUnmarshalers.
-func withMetricsUnmarshalers(metricsUnmarshalers ...MetricsUnmarshaler) FactoryOption {
-	return func(factory *kafkaReceiverFactory) {
-		for _, unmarshaler := range metricsUnmarshalers {
-			factory.metricsUnmarshalers[unmarshaler.Encoding()] = unmarshaler
-		}
-	}
-}
-
-// withLogsUnmarshalers adds LogsUnmarshalers.
-func withLogsUnmarshalers(logsUnmarshalers ...LogsUnmarshaler) FactoryOption {
-	return func(factory *kafkaReceiverFactory) {
-		for _, unmarshaler := range logsUnmarshalers {
-			factory.logsUnmarshalers[unmarshaler.Encoding()] = unmarshaler
-		}
-	}
-}
-
 // NewFactory creates Kafka receiver factory.
-func NewFactory(options ...FactoryOption) receiver.Factory {
-	f := &kafkaReceiverFactory{
-		tracesUnmarshalers:  map[string]TracesUnmarshaler{},
-		metricsUnmarshalers: map[string]MetricsUnmarshaler{},
-		logsUnmarshalers:    map[string]LogsUnmarshaler{},
-	}
-	for _, o := range options {
-		o(f)
-	}
-	return receiver.NewFactory(
+func NewFactory() receiver.Factory {
+	return xreceiver.NewFactory(
 		metadata.Type,
 		createDefaultConfig,
-		receiver.WithTraces(f.createTracesReceiver, metadata.TracesStability),
-		receiver.WithMetrics(f.createMetricsReceiver, metadata.MetricsStability),
-		receiver.WithLogs(f.createLogsReceiver, metadata.LogsStability),
+		xreceiver.WithTraces(createTracesReceiver, metadata.TracesStability),
+		xreceiver.WithMetrics(createMetricsReceiver, metadata.MetricsStability),
+		xreceiver.WithLogs(createLogsReceiver, metadata.LogsStability),
+		xreceiver.WithProfiles(createProfilesReceiver, metadata.ProfilesStability),
 	)
 }
 
 func createDefaultConfig() component.Config {
 	return &Config{
-		Encoding:          defaultEncoding,
-		Brokers:           []string{defaultBroker},
-		ClientID:          defaultClientID,
-		GroupID:           defaultGroupID,
-		InitialOffset:     defaultInitialOffset,
-		SessionTimeout:    defaultSessionTimeout,
-		HeartbeatInterval: defaultHeartbeatInterval,
-		Metadata: kafkaexporter.Metadata{
-			Full: defaultMetadataFull,
-			Retry: kafkaexporter.MetadataRetry{
-				Max:     defaultMetadataRetryMax,
-				Backoff: defaultMetadataRetryBackoff,
-			},
+		ClientConfig:   configkafka.NewDefaultClientConfig(),
+		ConsumerConfig: configkafka.NewDefaultConsumerConfig(),
+		Logs: TopicEncodingConfig{
+			Topics:   []string{defaultLogsTopic},
+			Encoding: defaultLogsEncoding,
 		},
-		AutoCommit: AutoCommit{
-			Enable:   defaultAutoCommitEnable,
-			Interval: defaultAutoCommitInterval,
+		Metrics: TopicEncodingConfig{
+			Topics:   []string{defaultMetricsTopic},
+			Encoding: defaultMetricsEncoding,
+		},
+		Traces: TopicEncodingConfig{
+			Topics:   []string{defaultTracesTopic},
+			Encoding: defaultTracesEncoding,
+		},
+		Profiles: TopicEncodingConfig{
+			Topics:   []string{defaultProfilesTopic},
+			Encoding: defaultProfilesEncoding,
 		},
 		MessageMarking: MessageMarking{
-			After:   false,
-			OnError: false,
+			After:            false,
+			OnError:          false,
+			OnPermanentError: false,
+		},
+		PartitionProcessing: PartitionProcessing{
+			MaxPrefetch: MaxPrefetchConfig{Batches: 1},
+			MaxInFlight: MaxInFlightConfig{Records: 1, Window: InFlightWindowPerFetch},
 		},
 		HeaderExtraction: HeaderExtraction{
 			ExtractHeaders: false,
@@ -123,113 +77,38 @@ func createDefaultConfig() component.Config {
 	}
 }
 
-type kafkaReceiverFactory struct {
-	tracesUnmarshalers  map[string]TracesUnmarshaler
-	metricsUnmarshalers map[string]MetricsUnmarshaler
-	logsUnmarshalers    map[string]LogsUnmarshaler
-}
-
-func (f *kafkaReceiverFactory) createTracesReceiver(
+func createTracesReceiver(
 	_ context.Context,
 	set receiver.Settings,
 	cfg component.Config,
 	nextConsumer consumer.Traces,
 ) (receiver.Traces, error) {
-	for encoding, unmarshal := range defaultTracesUnmarshalers() {
-		f.tracesUnmarshalers[encoding] = unmarshal
-	}
-
-	oCfg := *(cfg.(*Config))
-	if oCfg.Topic == "" {
-		oCfg.Topic = defaultTracesTopic
-	}
-	unmarshaler := f.tracesUnmarshalers[oCfg.Encoding]
-	if unmarshaler == nil {
-		return nil, errUnrecognizedEncoding
-	}
-
-	r, err := newTracesReceiver(oCfg, set, unmarshaler, nextConsumer)
-	if err != nil {
-		return nil, err
-	}
-	return r, nil
+	return newTracesReceiver(cfg.(*Config), set, nextConsumer)
 }
 
-func (f *kafkaReceiverFactory) createMetricsReceiver(
+func createMetricsReceiver(
 	_ context.Context,
 	set receiver.Settings,
 	cfg component.Config,
 	nextConsumer consumer.Metrics,
 ) (receiver.Metrics, error) {
-	for encoding, unmarshal := range defaultMetricsUnmarshalers() {
-		f.metricsUnmarshalers[encoding] = unmarshal
-	}
-
-	oCfg := *(cfg.(*Config))
-	if oCfg.Topic == "" {
-		oCfg.Topic = defaultMetricsTopic
-	}
-	unmarshaler := f.metricsUnmarshalers[oCfg.Encoding]
-	if unmarshaler == nil {
-		return nil, errUnrecognizedEncoding
-	}
-
-	r, err := newMetricsReceiver(oCfg, set, unmarshaler, nextConsumer)
-	if err != nil {
-		return nil, err
-	}
-	return r, nil
+	return newMetricsReceiver(cfg.(*Config), set, nextConsumer)
 }
 
-func (f *kafkaReceiverFactory) createLogsReceiver(
+func createLogsReceiver(
 	_ context.Context,
 	set receiver.Settings,
 	cfg component.Config,
 	nextConsumer consumer.Logs,
 ) (receiver.Logs, error) {
-	for encoding, unmarshaler := range defaultLogsUnmarshalers(set.BuildInfo.Version, set.Logger) {
-		f.logsUnmarshalers[encoding] = unmarshaler
-	}
-
-	oCfg := *(cfg.(*Config))
-	if oCfg.Topic == "" {
-		oCfg.Topic = defaultLogsTopic
-	}
-	unmarshaler, err := getLogsUnmarshaler(oCfg.Encoding, f.logsUnmarshalers)
-	if err != nil {
-		return nil, err
-	}
-
-	r, err := newLogsReceiver(oCfg, set, unmarshaler, nextConsumer)
-	if err != nil {
-		return nil, err
-	}
-	return r, nil
+	return newLogsReceiver(cfg.(*Config), set, nextConsumer)
 }
 
-func getLogsUnmarshaler(encoding string, unmarshalers map[string]LogsUnmarshaler) (LogsUnmarshaler, error) {
-	var enc string
-	unmarshaler, ok := unmarshalers[encoding]
-	if !ok {
-		split := strings.SplitN(encoding, "_", 2)
-		prefix := split[0]
-		if len(split) > 1 {
-			enc = split[1]
-		}
-		unmarshaler, ok = unmarshalers[prefix].(LogsUnmarshalerWithEnc)
-		if !ok {
-			return nil, errUnrecognizedEncoding
-		}
-	}
-
-	if unmarshalerWithEnc, ok := unmarshaler.(LogsUnmarshalerWithEnc); ok {
-		// This should be called even when enc is an empty string to initialize the encoding.
-		unmarshaler, err := unmarshalerWithEnc.WithEnc(enc)
-		if err != nil {
-			return nil, err
-		}
-		return unmarshaler, nil
-	}
-
-	return unmarshaler, nil
+func createProfilesReceiver(
+	_ context.Context,
+	set receiver.Settings,
+	cfg component.Config,
+	nextConsumer xconsumer.Profiles,
+) (xreceiver.Profiles, error) {
+	return newProfilesReceiver(cfg.(*Config), set, nextConsumer)
 }

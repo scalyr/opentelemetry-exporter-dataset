@@ -5,6 +5,7 @@ package remotetapprocessor // import "github.com/open-telemetry/opentelemetry-co
 
 import (
 	"context"
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -31,9 +33,11 @@ type wsprocessor struct {
 	limiter           *rate.Limiter
 }
 
-var logMarshaler = &plog.JSONMarshaler{}
-var metricMarshaler = &pmetric.JSONMarshaler{}
-var traceMarshaler = &ptrace.JSONMarshaler{}
+var (
+	logMarshaler    = &plog.JSONMarshaler{}
+	metricMarshaler = &pmetric.JSONMarshaler{}
+	traceMarshaler  = &ptrace.JSONMarshaler{}
+)
 
 func newProcessor(settings processor.Settings, config *Config) *wsprocessor {
 	return &wsprocessor{
@@ -49,20 +53,24 @@ func (w *wsprocessor) Start(ctx context.Context, host component.Host) error {
 	var ln net.Listener
 	ln, err = w.config.ServerConfig.ToListener(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to bind to address %s: %w", w.config.Endpoint, err)
+		return fmt.Errorf("failed to bind to address %s: %w", w.config.ServerConfig.NetAddr.Endpoint, err)
 	}
-	w.server, err = w.config.ServerConfig.ToServer(ctx, host, w.telemetrySettings, websocket.Handler(w.handleConn))
+	w.server, err = w.config.ServerConfig.ToServer(ctx, host.GetExtensions(), w.telemetrySettings, http.HandlerFunc(w.serveWebSocket))
 	if err != nil {
 		return err
 	}
-	w.shutdownWG.Add(1)
-	go func() {
-		defer w.shutdownWG.Done()
+	w.shutdownWG.Go(func() {
 		if errHTTP := w.server.Serve(ln); !errors.Is(errHTTP, http.ErrServerClosed) && errHTTP != nil {
-			w.telemetrySettings.ReportStatus(component.NewFatalErrorEvent(errHTTP))
+			componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(errHTTP))
 		}
-	}()
+	})
 	return nil
+}
+
+func (w *wsprocessor) serveWebSocket(rw http.ResponseWriter, req *http.Request) {
+	fips140.WithoutEnforcement(func() {
+		websocket.Server{Handler: w.handleConn}.ServeHTTP(rw, req)
+	})
 }
 
 func (w *wsprocessor) handleConn(conn *websocket.Conn) {

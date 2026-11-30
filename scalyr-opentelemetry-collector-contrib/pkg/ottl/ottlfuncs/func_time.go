@@ -5,35 +5,41 @@ package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"time"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/timeutils"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 )
 
-type TimeArguments[K any] struct {
+type timeArguments[K any] struct {
 	Time     ottl.StringGetter[K]
 	Format   string
 	Location ottl.Optional[string]
+	Locale   ottl.Optional[string]
 }
 
+// NewTimeFactory returns a factory for the Time OTTL function.
+// See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/pkg/ottl/ottlfuncs/README.md#time
 func NewTimeFactory[K any]() ottl.Factory[K] {
-	return ottl.NewFactory("Time", &TimeArguments[K]{}, createTimeFunction[K])
+	return ottl.NewFactory("Time", &timeArguments[K]{}, createTimeFunction[K])
 }
+
 func createTimeFunction[K any](_ ottl.FunctionContext, oArgs ottl.Arguments) (ottl.ExprFunc[K], error) {
-	args, ok := oArgs.(*TimeArguments[K])
+	args, ok := oArgs.(*timeArguments[K])
 
 	if !ok {
-		return nil, fmt.Errorf("TimeFactory args must be of type *TimeArguments[K]")
+		return nil, errors.New("TimeFactory args must be of type *timeArguments[K]")
 	}
 
-	return Time(args.Time, args.Format, args.Location)
+	return parseTime(args.Time, args.Format, args.Location, args.Locale)
 }
 
-func Time[K any](inputTime ottl.StringGetter[K], format string, location ottl.Optional[string]) (ottl.ExprFunc[K], error) {
+func parseTime[K any](inputTime ottl.StringGetter[K], format string, location, locale ottl.Optional[string]) (ottl.ExprFunc[K], error) {
 	if format == "" {
-		return nil, fmt.Errorf("format cannot be nil")
+		return nil, errors.New("format cannot be nil")
 	}
+
 	var defaultLocation *string
 	if !location.IsEmpty() {
 		l := location.Get()
@@ -45,15 +51,35 @@ func Time[K any](inputTime ottl.StringGetter[K], format string, location ottl.Op
 		return nil, err
 	}
 
+	var inputTimeLocale *string
+	if !locale.IsEmpty() {
+		l := locale.Get()
+		err = timeutils.ValidateLocale(l)
+		if err != nil {
+			return nil, err
+		}
+		inputTimeLocale = &l
+	}
+
+	parser, err := timeutils.NewStrptimeParser(format)
+	if err != nil {
+		return nil, err
+	}
+
 	return func(ctx context.Context, tCtx K) (any, error) {
 		t, err := inputTime.Get(ctx, tCtx)
 		if err != nil {
 			return nil, err
 		}
 		if t == "" {
-			return nil, fmt.Errorf("time cannot be nil")
+			return nil, errors.New("time cannot be nil")
 		}
-		timestamp, err := timeutils.ParseStrptime(format, t, loc)
+		var timestamp time.Time
+		if inputTimeLocale != nil {
+			timestamp, err = parser.ParseLocalized(t, loc, *inputTimeLocale)
+		} else {
+			timestamp, err = parser.Parse(t, loc)
+		}
 		if err != nil {
 			return nil, err
 		}

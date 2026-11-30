@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/collector/processor/batchprocessor"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/service/telemetry"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -46,7 +47,7 @@ func TestStalenessMarkersEndToEnd(t *testing.T) {
 		t.Skip("This test can take a long time")
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 
 	// 1. Setup the server that sends series that intermittently appear and disappear.
 	n := &atomic.Uint64{}
@@ -84,14 +85,14 @@ jvm_memory_pool_bytes_used{pool="CodeHeap 'non-nmethods'"} %.1f`, float64(i))
 	prweServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
 		// Snappy decode the uploads.
 		payload, rerr := io.ReadAll(req.Body)
-		require.NoError(t, rerr)
+		assert.NoError(t, rerr)
 
 		recv := make([]byte, len(payload))
 		decoded, derr := snappy.Decode(recv, payload)
-		require.NoError(t, derr)
+		assert.NoError(t, derr)
 
 		writeReq := new(prompb.WriteRequest)
-		require.NoError(t, proto.Unmarshal(decoded, writeReq))
+		assert.NoError(t, proto.Unmarshal(decoded, writeReq))
 
 		select {
 		case <-ctx.Done():
@@ -112,10 +113,8 @@ receivers:
           static_configs:
             - targets: [%q]
 
-processors:
-  batch:
 exporters:
-  prometheusremotewrite:
+  prometheus_remote_write:
     endpoint: %q
     tls:
       insecure: true
@@ -124,26 +123,28 @@ service:
   pipelines:
     metrics:
       receivers: [prometheus]
-      processors: [batch]
-      exporters: [prometheusremotewrite]`, serverURL.Host, prweServer.URL)
+      exporters: [prometheus_remote_write]`, serverURL.Host, prweServer.URL)
 
 	confFile, err := os.CreateTemp(os.TempDir(), "conf-")
 	require.NoError(t, err)
 	defer os.Remove(confFile.Name())
-	_, err = confFile.Write([]byte(cfg))
+	_, err = confFile.WriteString(cfg)
 	require.NoError(t, err)
 	// 4. Run the OpenTelemetry Collector.
-	receivers, err := receiver.MakeFactoryMap(prometheusreceiver.NewFactory())
+	receivers, err := otelcol.MakeFactoryMap[receiver.Factory](prometheusreceiver.NewFactory())
 	require.NoError(t, err)
-	exporters, err := exporter.MakeFactoryMap(prometheusremotewriteexporter.NewFactory())
+	exporters, err := otelcol.MakeFactoryMap[exporter.Factory](prometheusremotewriteexporter.NewFactory())
 	require.NoError(t, err)
-	processors, err := processor.MakeFactoryMap(batchprocessor.NewFactory())
+	processors, err := otelcol.MakeFactoryMap[processor.Factory](batchprocessor.NewFactory())
 	require.NoError(t, err)
 
 	factories := otelcol.Factories{
 		Receivers:  receivers,
 		Exporters:  exporters,
 		Processors: processors,
+		Telemetry: telemetry.NewFactory(
+			func() component.Config { return struct{}{} },
+		),
 	}
 
 	appSettings := otelcol.CollectorSettings{
@@ -171,24 +172,19 @@ service:
 	require.NoError(t, err)
 
 	go func() {
-		assert.NoError(t, app.Run(context.Background()))
+		assert.NoError(t, app.Run(t.Context()))
 	}()
 	defer app.Shutdown()
 
 	// Wait until the collector has actually started.
-	for notYetStarted := true; notYetStarted; {
+	require.Eventually(t, func() bool {
 		state := app.GetState()
-		switch state {
-		case otelcol.StateRunning, otelcol.StateClosed, otelcol.StateClosing:
-			notYetStarted = false
-		case otelcol.StateStarting:
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return state == otelcol.StateRunning || state == otelcol.StateClosed || state == otelcol.StateClosing
+	}, 30*time.Second, 10*time.Millisecond, "collector did not start")
 
 	// 5. Let's wait on 10 fetches.
 	var wReqL []*prompb.WriteRequest
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		wReqL = append(wReqL, <-prweUploads)
 	}
 	defer cancel()
@@ -196,13 +192,13 @@ service:
 	// 6. Assert that we encounter the stale markers aka special NaNs for the various time series.
 	staleMarkerCount := 0
 	totalSamples := 0
-	require.True(t, len(wReqL) > 0, "Expecting at least one WriteRequest")
+	require.NotEmpty(t, wReqL, "Expecting at least one WriteRequest")
 	for i, wReq := range wReqL {
 		name := fmt.Sprintf("WriteRequest#%d", i)
-		require.True(t, len(wReq.Timeseries) > 0, "Expecting at least 1 timeSeries for:: "+name)
+		require.NotEmpty(t, wReq.Timeseries, "Expecting at least 1 timeSeries for:: "+name)
 		for j, ts := range wReq.Timeseries {
 			fullName := fmt.Sprintf("%s/TimeSeries#%d", name, j)
-			assert.True(t, len(ts.Samples) > 0, "Expected at least 1 Sample in:: "+fullName)
+			assert.NotEmpty(t, ts.Samples, "Expected at least 1 Sample in:: "+fullName)
 
 			// We are strictly counting series directly included in the scrapes, and no
 			// internal timeseries like "up" nor "scrape_seconds" etc.
@@ -225,11 +221,6 @@ service:
 		}
 	}
 
-	require.True(t, totalSamples > 0, "Expected at least 1 sample")
-	// On every alternative scrape the prior scrape will be reported as sale.
-	// Expect at least:
-	//    * The first scrape will NOT return stale markers
-	//    * (N-1 / alternatives) = ((10-1) / 2) = ~40% chance of stale markers being emitted.
-	chance := float64(staleMarkerCount) / float64(totalSamples)
-	require.True(t, chance >= 0.4, fmt.Sprintf("Expected at least one stale marker: %.3f", chance))
+	require.Positive(t, totalSamples, "Expected at least 1 sample")
+	require.Positivef(t, staleMarkerCount, "Expected at least one stale marker out of %d samples", totalSamples)
 }

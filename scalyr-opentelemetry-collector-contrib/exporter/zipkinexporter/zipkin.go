@@ -12,9 +12,11 @@ import (
 	"github.com/openzipkin/zipkin-go/proto/zipkin_proto3"
 	zipkinreporter "github.com/openzipkin/zipkin-go/reporter"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/zipkin/zipkinv2"
 )
@@ -39,7 +41,7 @@ type zipkinExporter struct {
 func createZipkinExporter(cfg *Config, settings component.TelemetrySettings) (*zipkinExporter, error) {
 	ze := &zipkinExporter{
 		defaultServiceName: cfg.DefaultServiceName,
-		url:                cfg.Endpoint,
+		url:                cfg.ClientConfig.Endpoint,
 		clientSettings:     &cfg.ClientConfig,
 		client:             nil,
 		settings:           settings,
@@ -59,8 +61,13 @@ func createZipkinExporter(cfg *Config, settings component.TelemetrySettings) (*z
 
 // start creates the http client
 func (ze *zipkinExporter) start(ctx context.Context, host component.Host) (err error) {
-	ze.client, err = ze.clientSettings.ToClient(ctx, host, ze.settings)
-	return
+	if err = zipkinv2.ValidateFeatureGates(); err != nil {
+		ze.settings.Logger.Error("Invalid feature gate combination", zap.Error(err))
+		componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(err))
+		return err
+	}
+	ze.client, err = ze.clientSettings.ToClient(ctx, host.GetExtensions(), ze.settings)
+	return err
 }
 
 func (ze *zipkinExporter) pushTraces(ctx context.Context, td ptrace.Traces) error {
@@ -74,7 +81,7 @@ func (ze *zipkinExporter) pushTraces(ctx context.Context, td ptrace.Traces) erro
 		return consumererror.NewPermanent(fmt.Errorf("failed to push trace data via Zipkin exporter: %w", err))
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", ze.url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ze.url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("failed to push trace data via Zipkin exporter: %w", err)
 	}

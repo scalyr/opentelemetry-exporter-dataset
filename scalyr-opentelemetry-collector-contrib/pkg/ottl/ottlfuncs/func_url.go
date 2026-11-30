@@ -5,24 +5,26 @@ package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/parseutils"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 )
 
-type URLArguments[K any] struct {
+type uRLArguments[K any] struct {
 	URI ottl.StringGetter[K]
 }
 
+// NewURLFactory returns a factory for the URL OTTL function.
+// See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/pkg/ottl/ottlfuncs/README.md#url
 func NewURLFactory[K any]() ottl.Factory[K] {
-	return ottl.NewFactory("URL", &URLArguments[K]{}, createURIFunction[K])
+	return ottl.NewFactory("URL", &uRLArguments[K]{}, createURIFunction[K])
 }
 
 func createURIFunction[K any](_ ottl.FunctionContext, oArgs ottl.Arguments) (ottl.ExprFunc[K], error) {
-	args, ok := oArgs.(*URLArguments[K])
+	args, ok := oArgs.(*uRLArguments[K])
 	if !ok {
-		return nil, fmt.Errorf("URLFactory args must be of type *URLArguments[K]")
+		return nil, errors.New("URLFactory args must be of type *uRLArguments[K]")
 	}
 
 	return url(args.URI), nil //revive:disable-line:var-naming
@@ -36,7 +38,7 @@ func url[K any](uriSource ottl.StringGetter[K]) ottl.ExprFunc[K] { //revive:disa
 		}
 
 		if urlString == "" {
-			return nil, fmt.Errorf("url cannot be empty")
+			return nil, errors.New("url cannot be empty")
 		}
 
 		return parseutils.ParseURI(urlString, true)

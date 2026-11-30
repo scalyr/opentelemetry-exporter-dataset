@@ -23,18 +23,30 @@ declare -A COMMON_LABELS
 COMMON_LABELS["arm64"]="arm64"
 COMMON_LABELS["good-first-issue"]="good first issue"
 COMMON_LABELS["help-wanted"]="help wanted"
-COMMON_LABELS["needs-discussion"]="needs discussion"
+COMMON_LABELS["discussion-needed"]="discussion needed"
 COMMON_LABELS["needs-triage"]="needs triage"
 COMMON_LABELS["os:mac"]="os:mac"
 COMMON_LABELS["os:windows"]="os:windows"
 COMMON_LABELS["waiting-for-author"]="waiting for author"
+COMMON_LABELS["waiting-for-code-owners"]="waiting-for-code-owners"
+COMMON_LABELS["waiting-for-approvers"]="waiting-for-approvers"
+COMMON_LABELS["bug"]="bug"
+COMMON_LABELS["priority:p0"]="priority:p0"
+COMMON_LABELS["priority:p1"]="priority:p1"
+COMMON_LABELS["priority:p2"]="priority:p2"
+COMMON_LABELS["priority:p3"]="priority:p3"
+COMMON_LABELS["stale"]="Stale"
+COMMON_LABELS["never-stale"]="never stale"
+COMMON_LABELS["skip-changelog"]="Skip Changelog"
 
 LABELS=$(echo "${COMMENT}" | sed -E 's%^/label%%')
 
 for LABEL_REQ in ${LABELS}; do
     LABEL=$(echo "${LABEL_REQ}" | sed -E s/^[+-]?//)
-    SHOULD_ADD=true
+    # Trim newlines from label that would cause matching to fail
+    LABEL=$(echo "${LABEL}" | tr -d '\n')
 
+    SHOULD_ADD=true
     if [[ "${LABEL_REQ:0:1}" = "-" ]]; then
         SHOULD_ADD=false
     fi
@@ -48,17 +60,15 @@ for LABEL_REQ in ${LABELS}; do
         continue
     fi
 
-    # Grep exits with status code 1 if there are no matches,
-    # so we manually set RESULT to 0 if nothing is found.
-    RESULT=$(grep -c "${LABEL}" .github/CODEOWNERS || true)
+    SHORT_LABEL=$(awk -v path="${LABEL}" '$1 == path || $2 == path {print $2}' .github/component_labels.txt)
 
-    if [[ ${RESULT} = 0 ]]; then
-        echo "\"${LABEL}\" doesn't correspond to a component, skipping."
+    if [[  -z "${SHORT_LABEL}" ]]; then
+        echo "\"${SHORT_LABEL}\" doesn't correspond to a component, skipping."
         continue
     fi
 
     if [[ ${SHOULD_ADD} = true ]]; then
-        gh issue edit "${ISSUE}" --add-label "${LABEL}"
+        gh issue edit "${ISSUE}" --add-label "${SHORT_LABEL}"
 
         # Labels added by a GitHub Actions workflow don't trigger other workflows
         # by design, so we have to manually ping code owners here.

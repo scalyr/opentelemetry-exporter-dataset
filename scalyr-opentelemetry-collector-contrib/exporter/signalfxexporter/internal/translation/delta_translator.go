@@ -20,11 +20,16 @@ func newDeltaTranslator(ttl int64, done chan struct{}) *deltaTranslator {
 		sweepIntervalSeconds = 1
 	}
 	m := ttlmap.New(sweepIntervalSeconds, ttl, done)
-	m.Start()
 	return &deltaTranslator{prevPts: m}
 }
 
-func (t *deltaTranslator) translate(pts []*sfxpb.DataPoint, tr Rule) []*sfxpb.DataPoint {
+func (t *deltaTranslator) start() {
+	if t.prevPts != nil {
+		t.prevPts.Start()
+	}
+}
+
+func (t *deltaTranslator) translate(pts []*sfxpb.DataPoint, tr *Rule) []*sfxpb.DataPoint {
 	for _, currPt := range pts {
 		deltaMetricName, ok := tr.Mapping[currPt.Metric]
 		if !ok {
@@ -64,7 +69,13 @@ func (t *deltaTranslator) deltaPt(deltaMetricName string, currPt *sfxpb.DataPoin
 	return deltaPt
 }
 
-func doubleDeltaPt(currPt *sfxpb.DataPoint, prevPt *sfxpb.DataPoint, deltaMetricName string) *sfxpb.DataPoint {
+func (t *deltaTranslator) shutdown() {
+	if t.prevPts != nil {
+		t.prevPts.Shutdown()
+	}
+}
+
+func doubleDeltaPt(currPt, prevPt *sfxpb.DataPoint, deltaMetricName string) *sfxpb.DataPoint {
 	delta := *currPt.Value.DoubleValue - *prevPt.Value.DoubleValue
 	if delta < 0 {
 		// assume a reset, emit the current value
@@ -75,7 +86,7 @@ func doubleDeltaPt(currPt *sfxpb.DataPoint, prevPt *sfxpb.DataPoint, deltaMetric
 	return deltaPt
 }
 
-func intDeltaPt(currPt *sfxpb.DataPoint, prevPt *sfxpb.DataPoint, deltaMetricName string) *sfxpb.DataPoint {
+func intDeltaPt(currPt, prevPt *sfxpb.DataPoint, deltaMetricName string) *sfxpb.DataPoint {
 	delta := *currPt.Value.IntValue - *prevPt.Value.IntValue
 	if delta < 0 {
 		// assume a reset, emit the current value

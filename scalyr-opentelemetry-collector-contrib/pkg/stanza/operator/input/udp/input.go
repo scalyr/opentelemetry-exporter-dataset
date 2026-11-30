@@ -12,22 +12,30 @@ import (
 	"strconv"
 	"sync"
 
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
 	"golang.org/x/text/encoding"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/decode"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/textutils"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator/helper"
 )
+
+type ipResolver interface {
+	GetHostFromIP(ip string) string
+	Stop()
+}
 
 // Input is an operator that listens to a socket for log entries.
 type Input struct {
 	buffer []byte
 	helper.InputOperator
-	address         *net.UDPAddr
-	addAttributes   bool
-	OneLogPerPacket bool
-	AsyncConfig     *AsyncConfig
+	address                    *net.UDPAddr
+	addAttributes              bool
+	resolveNames               bool
+	useStableNetworkAttributes bool
+	OneLogPerPacket            bool
+	AsyncConfig                *AsyncConfig
 
 	connection net.PacketConn
 	cancel     context.CancelFunc
@@ -36,7 +44,7 @@ type Input struct {
 
 	encoding  encoding.Encoding
 	splitFunc bufio.SplitFunc
-	resolver  *helper.IPResolver
+	resolver  ipResolver
 
 	messageQueue   chan messageAndAddress
 	readBufferPool sync.Pool
@@ -86,7 +94,7 @@ func (i *Input) goHandleMessages(ctx context.Context) {
 func (i *Input) readAndProcessMessages(ctx context.Context) {
 	defer i.wg.Done()
 
-	dec := decode.New(i.encoding)
+	dec := i.encoding.NewDecoder()
 	readBuffer := make([]byte, MaxUDPSize)
 	scannerBuffer := make([]byte, 0, MaxUDPSize)
 	for {
@@ -107,7 +115,7 @@ func (i *Input) readAndProcessMessages(ctx context.Context) {
 	}
 }
 
-func (i *Input) processMessage(ctx context.Context, message []byte, remoteAddr net.Addr, dec *decode.Decoder, scannerBuffer []byte) {
+func (i *Input) processMessage(ctx context.Context, message []byte, remoteAddr net.Addr, dec *encoding.Decoder, scannerBuffer []byte) {
 	if i.OneLogPerPacket {
 		log := truncateMaxLog(message)
 		i.handleMessage(ctx, remoteAddr, dec, log)
@@ -158,7 +166,7 @@ func (i *Input) readMessagesAsync(ctx context.Context) {
 func (i *Input) processMessagesAsync(ctx context.Context) {
 	defer i.wg.Done()
 
-	dec := decode.New(i.encoding)
+	dec := i.encoding.NewDecoder()
 	scannerBuffer := make([]byte, 0, MaxUDPSize)
 
 	for {
@@ -186,37 +194,58 @@ func truncateMaxLog(data []byte) (token []byte) {
 	return data
 }
 
-func (i *Input) handleMessage(ctx context.Context, remoteAddr net.Addr, dec *decode.Decoder, log []byte) {
-	decoded := log
-	if i.encoding != encoding.Nop {
-		var err error
-		decoded, err = dec.Decode(log)
-		if err != nil {
-			i.Logger().Error("Failed to decode data", zap.Error(err))
-			return
-		}
+func (i *Input) handleMessage(ctx context.Context, remoteAddr net.Addr, dec *encoding.Decoder, log []byte) {
+	decoded, err := textutils.DecodeAsString(dec, log)
+	if err != nil {
+		i.Logger().Error("Failed to decode data", zap.Error(err))
+		return
 	}
 
-	entry, err := i.NewEntry(string(decoded))
+	entry, err := i.NewEntry(decoded)
 	if err != nil {
 		i.Logger().Error("Failed to create entry", zap.Error(err))
 		return
 	}
 
 	if i.addAttributes {
-		entry.AddAttribute("net.transport", "IP.UDP")
-		if addr, ok := i.connection.LocalAddr().(*net.UDPAddr); ok {
-			ip := addr.IP.String()
-			entry.AddAttribute("net.host.ip", addr.IP.String())
-			entry.AddAttribute("net.host.port", strconv.FormatInt(int64(addr.Port), 10))
-			entry.AddAttribute("net.host.name", i.resolver.GetHostFromIP(ip))
-		}
+		if i.useStableNetworkAttributes {
+			entry.AddAttribute(string(conventions.NetworkTransportKey), conventions.NetworkTransportUDP.Value.AsString())
+			if addr, ok := i.connection.LocalAddr().(*net.UDPAddr); ok {
+				ip := addr.IP.String()
+				entry.AddAttribute(string(conventions.NetworkLocalAddressKey), ip)
+				entry.AddAttribute(string(conventions.ServerPortKey), strconv.FormatInt(int64(addr.Port), 10))
+				if i.resolveNames && i.resolver != nil {
+					entry.AddAttribute(string(conventions.ServerAddressKey), i.resolver.GetHostFromIP(ip))
+				}
+			}
 
-		if addr, ok := remoteAddr.(*net.UDPAddr); ok {
-			ip := addr.IP.String()
-			entry.AddAttribute("net.peer.ip", ip)
-			entry.AddAttribute("net.peer.port", strconv.FormatInt(int64(addr.Port), 10))
-			entry.AddAttribute("net.peer.name", i.resolver.GetHostFromIP(ip))
+			if addr, ok := remoteAddr.(*net.UDPAddr); ok {
+				ip := addr.IP.String()
+				entry.AddAttribute(string(conventions.NetworkPeerAddressKey), ip)
+				entry.AddAttribute(string(conventions.ClientPortKey), strconv.FormatInt(int64(addr.Port), 10))
+				if i.resolveNames && i.resolver != nil {
+					entry.AddAttribute(string(conventions.ClientAddressKey), i.resolver.GetHostFromIP(ip))
+				}
+			}
+		} else {
+			entry.AddAttribute("net.transport", "IP.UDP")
+			if addr, ok := i.connection.LocalAddr().(*net.UDPAddr); ok {
+				ip := addr.IP.String()
+				entry.AddAttribute("net.host.ip", addr.IP.String())
+				entry.AddAttribute("net.host.port", strconv.FormatInt(int64(addr.Port), 10))
+				if i.resolveNames && i.resolver != nil {
+					entry.AddAttribute("net.host.name", i.resolver.GetHostFromIP(ip))
+				}
+			}
+
+			if addr, ok := remoteAddr.(*net.UDPAddr); ok {
+				ip := addr.IP.String()
+				entry.AddAttribute("net.peer.ip", ip)
+				entry.AddAttribute("net.peer.port", strconv.FormatInt(int64(addr.Port), 10))
+				if i.resolveNames && i.resolver != nil {
+					entry.AddAttribute("net.peer.name", i.resolver.GetHostFromIP(ip))
+				}
+			}
 		}
 	}
 
@@ -237,9 +266,9 @@ func (i *Input) readMessage(buffer []byte) ([]byte, net.Addr, int, error) {
 }
 
 // This will remove trailing characters and NULs from the buffer
-func (i *Input) removeTrailingCharactersAndNULsFromBuffer(buffer []byte, n int) []byte {
+func (*Input) removeTrailingCharactersAndNULsFromBuffer(buffer []byte, n int) []byte {
 	// Remove trailing characters and NULs
-	for ; (n > 0) && (buffer[n-1] < 32); n-- { // nolint
+	for ; (n > 0) && (buffer[n-1] < 32); n-- { //nolint:revive
 	}
 
 	return buffer[:n]

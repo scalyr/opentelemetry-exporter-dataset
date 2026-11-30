@@ -6,7 +6,6 @@
 package windowsperfcountersreceiver
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -16,10 +15,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
-	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
-	"go.opentelemetry.io/collector/receiver/scrapererror"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scrapererror"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -36,6 +34,16 @@ type mockPerfCounter struct {
 	scrapeErr     error
 	closeErr      error
 	resetErr      error
+}
+
+// ScrapeRawValue implements winperfcounters.PerfCounterWatcher.
+func (*mockPerfCounter) ScrapeRawValue(*int64) (bool, error) {
+	panic("unimplemented")
+}
+
+// ScrapeRawValues implements winperfcounters.PerfCounterWatcher.
+func (*mockPerfCounter) ScrapeRawValues() ([]winperfcounters.RawCounterValue, error) {
+	panic("unimplemented")
 }
 
 func (w *mockPerfCounter) Reset() error {
@@ -57,7 +65,7 @@ func (w *mockPerfCounter) Close() error {
 func mockPerfCounterFactoryInvocations(mpcs ...mockPerfCounter) newWatcherFunc {
 	invocationNum := 0
 
-	return func(string, string, string) (winperfcounters.PerfCounterWatcher, error) {
+	return func(string, string, string, ...winperfcounters.WatcherOption) (winperfcounters.PerfCounterWatcher, error) {
 		if invocationNum == len(mpcs) {
 			return nil, fmt.Errorf("invoked watcher %d times but only %d were setup", invocationNum+1, len(mpcs))
 		}
@@ -213,39 +221,42 @@ func Test_WindowsPerfCounterScraper(t *testing.T) {
 			settings.Logger = logger
 			scraper := newScraper(cfg, settings)
 
-			err := scraper.start(context.Background(), componenttest.NewNopHost())
-			if test.startErr == "" {
-				require.Equal(t, 0, obs.Len())
-			} else {
+			err := scraper.start(t.Context(), componenttest.NewNopHost())
+			if test.startErr != "" {
 				require.Equal(t, 1, obs.Len())
 				log := obs.All()[0]
-				assert.Equal(t, log.Level, zapcore.WarnLevel)
+				assert.Equal(t, zapcore.WarnLevel, log.Level)
 				assert.Equal(t, test.startMessage, log.Message)
 				assert.Equal(t, "error", log.Context[0].Key)
 				assert.EqualError(t, log.Context[0].Interface.(error), test.startErr)
 				return
 			}
+			require.Equal(t, 0, obs.Len())
 			require.NoError(t, err)
 
-			actualMetrics, err := scraper.scrape(context.Background())
-			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, scraper.shutdown(t.Context()))
+			}()
 
-			err = scraper.shutdown(context.Background())
-
-			require.NoError(t, err)
 			expectedMetrics, err := golden.ReadMetrics(test.expectedMetricPath)
 			require.NoError(t, err)
 
-			require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics,
-				// Scraping test host means static values, timestamps and instance counts are unreliable. ScopeMetrics order is also unpredictable.
-				// The check only takes the first instance of multi-instance counters and assumes that the other instances would be included.
-				pmetrictest.IgnoreSubsequentDataPoints("cpu.idle"),
-				pmetrictest.IgnoreSubsequentDataPoints("processor.time"),
-				pmetrictest.IgnoreScopeMetricsOrder(),
-				pmetrictest.IgnoreResourceMetricsOrder(),
-				pmetrictest.IgnoreMetricValues(),
-				pmetrictest.IgnoreTimestamp(),
-			))
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				actualMetrics, err := scraper.scrape(t.Context())
+				assert.NoError(c, err)
+				assert.NoError(c, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics,
+					// Scraping test host means static values, timestamps and instance counts are unreliable. ScopeMetrics order is also unpredictable.
+					// The check only takes the first instance of multi-instance counters and assumes that the other instances would be included.
+					pmetrictest.IgnoreSubsequentDataPoints("cpu.idle"),
+					pmetrictest.IgnoreSubsequentDataPoints("processor.time"),
+					pmetrictest.IgnoreMetricAttributeValue("instance", "processor.time"),
+					pmetrictest.IgnoreMetricsOrder(),
+					pmetrictest.IgnoreScopeMetricsOrder(),
+					pmetrictest.IgnoreResourceMetricsOrder(),
+					pmetrictest.IgnoreMetricValues(),
+					pmetrictest.IgnoreTimestamp(),
+				))
+			}, 20*time.Second, 1*time.Second)
 		})
 	}
 }
@@ -327,7 +338,7 @@ func TestInitWatchers(t *testing.T) {
 
 	for _, test := range testCases {
 		t.Run(test.name, func(t *testing.T) {
-			s := &scraper{cfg: &Config{PerfCounters: test.cfgs}, newWatcher: winperfcounters.NewWatcher}
+			s := &windowsPerfCountersScraper{cfg: &Config{PerfCounters: test.cfgs}, newWatcher: winperfcounters.NewWatcher}
 			watchers, errs := s.initWatchers()
 			if test.expectedErr != "" {
 				require.EqualError(t, errs, test.expectedErr)
@@ -339,6 +350,85 @@ func TestInitWatchers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitWatchersWithIncludedAggregation(t *testing.T) {
+	requestedInstance := ""
+	s := &windowsPerfCountersScraper{
+		cfg: &Config{PerfCounters: []ObjectConfig{
+			{
+				Object:    "Processor",
+				Instances: []string{"*", defaultAggregationName},
+				Counters:  []CounterConfig{{Name: "% Processor Time"}},
+			},
+		}},
+		newWatcher: func(_, instance, _ string, _ ...winperfcounters.WatcherOption) (winperfcounters.PerfCounterWatcher, error) {
+			requestedInstance = instance
+			return &mockPerfCounter{path: `\Processor(*)\% Processor Time`}, nil
+		},
+	}
+
+	watchers, err := s.initWatchers()
+	require.NoError(t, err)
+	require.Len(t, watchers, 1)
+	assert.Equal(t, "*", requestedInstance)
+}
+
+func TestScraperIncludesAggregationInstance(t *testing.T) {
+	cfg := &Config{
+		MetricMetaData: map[string]MetricConfig{
+			"processor.time": {
+				Unit:  "%",
+				Gauge: GaugeMetric{},
+			},
+		},
+		PerfCounters: []ObjectConfig{
+			{
+				Object:    "Processor",
+				Instances: []string{"*", defaultAggregationName},
+				Counters: []CounterConfig{
+					{Name: "% Processor Time", MetricRep: MetricRep{Name: "processor.time"}},
+				},
+			},
+		},
+	}
+
+	scraper := newScraper(cfg, componenttest.NewNopTelemetrySettings())
+	require.NoError(t, scraper.start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() {
+		require.NoError(t, scraper.shutdown(t.Context()))
+	})
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		metrics, err := scraper.scrape(t.Context())
+		if !assert.NoError(c, err) {
+			return
+		}
+
+		foundAggregationInstance := false
+		resourceMetrics := metrics.ResourceMetrics()
+		for i := 0; i < resourceMetrics.Len(); i++ {
+			scopeMetrics := resourceMetrics.At(i).ScopeMetrics()
+			for j := 0; j < scopeMetrics.Len(); j++ {
+				metricSlice := scopeMetrics.At(j).Metrics()
+				for k := 0; k < metricSlice.Len(); k++ {
+					metric := metricSlice.At(k)
+					if metric.Name() != "processor.time" {
+						continue
+					}
+					dataPoints := metric.Gauge().DataPoints()
+					for l := 0; l < dataPoints.Len(); l++ {
+						instance, ok := dataPoints.At(l).Attributes().Get(instanceLabelName)
+						if ok && instance.Str() == defaultAggregationName {
+							foundAggregationInstance = true
+						}
+					}
+				}
+			}
+		}
+
+		assert.True(c, foundAggregationInstance)
+	}, 20*time.Second, time.Second)
 }
 
 func TestWatcherResetFailure(t *testing.T) {
@@ -371,11 +461,11 @@ func TestWatcherResetFailure(t *testing.T) {
 	settings := componenttest.NewNopTelemetrySettings()
 	settings.Logger = logger
 
-	s := &scraper{cfg: &cfg, settings: settings, newWatcher: mockPerfCounterFactoryInvocations(mpc)}
-	errs := s.start(context.Background(), componenttest.NewNopHost())
+	s := &windowsPerfCountersScraper{cfg: &cfg, settings: settings, newWatcher: mockPerfCounterFactoryInvocations(mpc)}
+	errs := s.start(t.Context(), componenttest.NewNopHost())
 	require.NoError(t, errs)
 
-	vals, err := s.scrape(context.Background())
+	vals, err := s.scrape(t.Context())
 
 	if assert.Error(t, err) {
 		assert.Equal(t, errMsg, err.Error())
@@ -497,8 +587,8 @@ func TestScrape(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mpcs := test.mockPerfCounters
 			testConfig := test.cfg
-			s := &scraper{cfg: &testConfig, newWatcher: mockPerfCounterFactoryInvocations(mpcs...)}
-			errs := s.start(context.Background(), componenttest.NewNopHost())
+			s := &windowsPerfCountersScraper{cfg: &testConfig, newWatcher: mockPerfCounterFactoryInvocations(mpcs...)}
+			errs := s.start(t.Context(), componenttest.NewNopHost())
 			require.NoError(t, errs)
 
 			var expectedErrors []error
@@ -508,7 +598,7 @@ func TestScrape(t *testing.T) {
 				}
 			}
 
-			m, err := s.scrape(context.Background())
+			m, err := s.scrape(t.Context())
 			if len(expectedErrors) != 0 {
 				var partialErr scrapererror.PartialScrapeError
 				require.ErrorAs(t, err, &partialErr)
@@ -530,7 +620,6 @@ func TestScrape(t *testing.T) {
 
 			curMetricsNum := 0
 			for _, pc := range test.cfg.PerfCounters {
-
 				for counterIdx, counterCfg := range pc.Counters {
 					counterValues := test.mockPerfCounters[counterIdx].counterValues
 					scrapeErr := test.mockPerfCounters[counterIdx].scrapeErr
@@ -555,14 +644,13 @@ func TestScrape(t *testing.T) {
 							expectedAttributeLen++
 						}
 						assert.Equal(t, expectedAttributeLen, dps.At(dpIdx).Attributes().Len())
-						dps.At(dpIdx).Attributes().Range(func(k string, v pcommon.Value) bool {
+						for k, v := range dps.At(dpIdx).Attributes().All() {
 							if k == instanceLabelName {
 								assert.Equal(t, val.InstanceName, v.Str())
-								return true
+								continue
 							}
 							assert.Equal(t, counterCfg.MetricRep.Attributes[k], v.Str())
-							return true
-						})
+						}
 					}
 					curMetricsNum++
 				}

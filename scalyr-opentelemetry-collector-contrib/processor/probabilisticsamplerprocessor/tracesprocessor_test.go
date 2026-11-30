@@ -8,22 +8,27 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor/processortest"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/idutils"
+	idutils "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/core/xidutils"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/sampling"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/probabilisticsamplerprocessor/internal/metadata"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/probabilisticsamplerprocessor/internal/metadatatest"
 )
 
 // defaultHashSeed is used throughout to ensure that the HashSeed is real
@@ -49,7 +54,7 @@ func TestEmptyHashFunction(t *testing.T) {
 	require.InDelta(t, 0.568, float64(hashed)/float64(numHashBuckets), 0.001)
 }
 
-func TestNewTracesProcessor(t *testing.T) {
+func TestNewTraces(t *testing.T) {
 	tests := []struct {
 		name         string
 		nextConsumer consumer.Traces
@@ -74,7 +79,7 @@ func TestNewTracesProcessor(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(), tt.cfg, tt.nextConsumer)
+			got, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), tt.cfg, tt.nextConsumer)
 			if tt.wantErr {
 				assert.Error(t, err)
 			} else {
@@ -150,26 +155,21 @@ func Test_tracesamplerprocessor_SamplingPercentageRange(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := newAssertTraces(t, testSvcName)
 
-			tsp, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(), tt.cfg, sink)
-			if err != nil {
-				t.Errorf("error when creating traceSamplerProcessor: %v", err)
-				return
-			}
+			tsp, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), tt.cfg, sink)
+			require.NoError(t, err, "error when creating traceSamplerProcessor")
 			for _, td := range genRandomTestData(tt.numBatches, tt.numTracesPerBatch, testSvcName, 1) {
-				assert.NoError(t, tsp.ConsumeTraces(context.Background(), td))
+				assert.NoError(t, tsp.ConsumeTraces(t.Context(), td))
 			}
 			sampled := sink.spanCount
 			actualPercentageSamplingPercentage := float32(sampled) / float32(tt.numBatches*tt.numTracesPerBatch) * 100.0
 			delta := math.Abs(float64(actualPercentageSamplingPercentage - tt.cfg.SamplingPercentage))
-			if delta > tt.acceptableDelta {
-				t.Errorf(
-					"got %f percentage sampling rate, want %f (allowed delta is %f but got %f)",
-					actualPercentageSamplingPercentage,
-					tt.cfg.SamplingPercentage,
-					tt.acceptableDelta,
-					delta,
-				)
-			}
+			assert.LessOrEqualf(t, delta, tt.acceptableDelta,
+				"got %f percentage sampling rate, want %f (allowed delta is %f but got %f)",
+				actualPercentageSamplingPercentage,
+				tt.cfg.SamplingPercentage,
+				tt.acceptableDelta,
+				delta,
+			)
 		})
 	}
 }
@@ -211,18 +211,14 @@ func Test_tracesamplerprocessor_SamplingPercentageRange_MultipleResourceSpans(t 
 			tt.cfg.HashSeed = defaultHashSeed
 
 			sink := new(consumertest.TracesSink)
-			tsp, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(), tt.cfg, sink)
-			if err != nil {
-				t.Errorf("error when creating traceSamplerProcessor: %v", err)
-				return
-			}
+			tsp, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), tt.cfg, sink)
+			require.NoError(t, err, "error when creating traceSamplerProcessor")
 
 			for _, td := range genRandomTestData(tt.numBatches, tt.numTracesPerBatch, testSvcName, tt.resourceSpanPerTrace) {
-				assert.NoError(t, tsp.ConsumeTraces(context.Background(), td))
+				assert.NoError(t, tsp.ConsumeTraces(t.Context(), td))
 				assert.Equal(t, tt.resourceSpanPerTrace*tt.numTracesPerBatch, sink.SpanCount())
 				sink.Reset()
 			}
-
 		})
 	}
 }
@@ -246,8 +242,7 @@ func Test_tracessamplerprocessor_MissingRandomness(t *testing.T) {
 		{100, false, true},
 	} {
 		t.Run(fmt.Sprint(tt.pct, "_", tt.failClosed), func(t *testing.T) {
-
-			ctx := context.Background()
+			ctx := t.Context()
 			traces := ptrace.NewTraces()
 			span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 			span.SetTraceID(pcommon.TraceID{})                     // invalid TraceID
@@ -262,7 +257,7 @@ func Test_tracessamplerprocessor_MissingRandomness(t *testing.T) {
 
 			sink := new(consumertest.TracesSink)
 
-			set := processortest.NewNopSettings()
+			set := processortest.NewNopSettings(metadata.Type)
 			// Note: there is a debug-level log we are expecting when FailClosed
 			// causes a drop.
 			logger, observed := observer.New(zap.DebugLevel)
@@ -276,20 +271,20 @@ func Test_tracessamplerprocessor_MissingRandomness(t *testing.T) {
 
 			sampledData := sink.AllTraces()
 			if tt.sampled {
-				require.Equal(t, 1, len(sampledData))
+				require.Len(t, sampledData, 1)
 				assert.Equal(t, 1, sink.SpanCount())
 			} else {
-				require.Equal(t, 0, len(sampledData))
+				require.Empty(t, sampledData)
 				assert.Equal(t, 0, sink.SpanCount())
 			}
 
 			if tt.pct != 0 {
 				// pct==0 bypasses the randomness check
-				require.Equal(t, 1, len(observed.All()), "should have one log: %v", observed.All())
+				require.Len(t, observed.All(), 1, "should have one log: %v", observed.All())
 				require.Contains(t, observed.All()[0].Message, "traces sampler")
-				require.Contains(t, observed.All()[0].Context[0].Interface.(error).Error(), "missing randomness")
+				require.ErrorContains(t, observed.All()[0].Context[0].Interface.(error), "missing randomness")
 			} else {
-				require.Equal(t, 0, len(observed.All()), "should have no logs: %v", observed.All())
+				require.Empty(t, observed.All(), "should have no logs: %v", observed.All())
 			}
 		})
 	}
@@ -315,7 +310,8 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"sampling.priority",
-				pcommon.NewValueInt(2)),
+				pcommon.NewValueInt(2),
+			),
 			sampled: true,
 		},
 		{
@@ -325,7 +321,8 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"sampling.priority",
-				pcommon.NewValueDouble(1)),
+				pcommon.NewValueDouble(1),
+			),
 			sampled: true,
 		},
 		{
@@ -335,7 +332,8 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"sampling.priority",
-				pcommon.NewValueStr("1")),
+				pcommon.NewValueStr("1"),
+			),
 			sampled: true,
 		},
 		{
@@ -345,7 +343,8 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"sampling.priority",
-				pcommon.NewValueInt(0)),
+				pcommon.NewValueInt(0),
+			),
 		},
 		{
 			name: "must_not_sample_double",
@@ -354,7 +353,8 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"sampling.priority",
-				pcommon.NewValueDouble(0)),
+				pcommon.NewValueDouble(0),
+			),
 		},
 		{
 			name: "must_not_sample_string",
@@ -363,7 +363,8 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"sampling.priority",
-				pcommon.NewValueStr("0")),
+				pcommon.NewValueStr("0"),
+			),
 		},
 		{
 			name: "defer_sample_expect_not_sampled",
@@ -372,7 +373,8 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"no.sampling.priority",
-				pcommon.NewValueInt(2)),
+				pcommon.NewValueInt(2),
+			),
 		},
 		{
 			name: "defer_sample_expect_sampled",
@@ -381,14 +383,14 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 			},
 			td: singleSpanWithAttrib(
 				"no.sampling.priority",
-				pcommon.NewValueInt(2)),
+				pcommon.NewValueInt(2),
+			),
 			sampled: true,
 		},
 	}
 	for _, mode := range AllModes {
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-
 				sink := new(consumertest.TracesSink)
 
 				cfg := &Config{}
@@ -398,18 +400,18 @@ func Test_tracesamplerprocessor_SpanSamplingPriority(t *testing.T) {
 				cfg.Mode = mode
 				cfg.HashSeed = defaultHashSeed
 
-				tsp, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(), cfg, sink)
+				tsp, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), cfg, sink)
 				require.NoError(t, err)
 
-				err = tsp.ConsumeTraces(context.Background(), tt.td)
+				err = tsp.ConsumeTraces(t.Context(), tt.td)
 				require.NoError(t, err)
 
 				sampledData := sink.AllTraces()
 				if tt.sampled {
-					require.Equal(t, 1, len(sampledData))
+					require.Len(t, sampledData, 1)
 					assert.Equal(t, 1, sink.SpanCount())
 				} else {
-					require.Equal(t, 0, len(sampledData))
+					require.Empty(t, sampledData)
 					assert.Equal(t, 0, sink.SpanCount())
 				}
 			})
@@ -504,11 +506,11 @@ func Test_parseSpanSamplingPriority(t *testing.T) {
 func Test_tracesamplerprocessor_TraceState(t *testing.T) {
 	// This hard-coded TraceID will sample at 50% and not at 49%.
 	// The equivalent randomness is 0x80000000000000.
-	var defaultTID = mustParseTID("fefefefefefefefefe80000000000000")
+	defaultTID := mustParseTID("fefefefefefefefefe80000000000000")
 
 	// improbableTraceID will sample at all supported probabilities.  In
 	// hex, the leading 18 digits do not matter, the trailing 14 are all `f`.
-	var improbableTraceID = mustParseTID("111111111111111111ffffffffffffff")
+	improbableTraceID := mustParseTID("111111111111111111ffffffffffffff")
 
 	sid := idutils.UInt64ToSpanID(0xfefefefe)
 	tests := []struct {
@@ -846,7 +848,6 @@ func Test_tracesamplerprocessor_TraceState(t *testing.T) {
 	for _, tt := range tests {
 		for _, mode := range []SamplerMode{Equalizing, Proportional} {
 			t.Run(fmt.Sprint(mode, "_", tt.name), func(t *testing.T) {
-
 				sink := new(consumertest.TracesSink)
 				cfg := &Config{}
 				if tt.cfg != nil {
@@ -855,11 +856,11 @@ func Test_tracesamplerprocessor_TraceState(t *testing.T) {
 				cfg.Mode = mode
 				cfg.HashSeed = defaultHashSeed
 
-				set := processortest.NewNopSettings()
+				set := processortest.NewNopSettings(metadata.Type)
 				logger, observed := observer.New(zap.DebugLevel)
 				set.Logger = zap.New(logger)
 
-				tsp, err := newTracesProcessor(context.Background(), set, cfg, sink)
+				tsp, err := newTracesProcessor(t.Context(), set, cfg, sink)
 				require.NoError(t, err)
 
 				tid := defaultTID
@@ -870,7 +871,7 @@ func Test_tracesamplerprocessor_TraceState(t *testing.T) {
 
 				td := makeSingleSpanWithAttrib(tid, sid, tt.ts, tt.key, tt.value)
 
-				err = tsp.ConsumeTraces(context.Background(), td)
+				err = tsp.ConsumeTraces(t.Context(), td)
 				require.NoError(t, err)
 
 				sampledData := sink.AllTraces()
@@ -882,7 +883,7 @@ func Test_tracesamplerprocessor_TraceState(t *testing.T) {
 					expectSampled, expectCount, expectTS = tt.sf(mode)
 				}
 				if expectSampled {
-					require.Equal(t, 1, len(sampledData))
+					require.Len(t, sampledData, 1)
 					assert.Equal(t, 1, sink.SpanCount())
 					got := sink.AllTraces()[0].ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 					gotTs, err := sampling.NewW3CTraceState(got.TraceState().AsRaw())
@@ -899,17 +900,17 @@ func Test_tracesamplerprocessor_TraceState(t *testing.T) {
 					}
 					require.Equal(t, expectTS, got.TraceState().AsRaw())
 				} else {
-					require.Equal(t, 0, len(sampledData))
+					require.Empty(t, sampledData)
 					assert.Equal(t, 0, sink.SpanCount())
-					require.Equal(t, "", expectTS)
+					require.Empty(t, expectTS)
 				}
 
-				if len(tt.log) == 0 {
-					require.Equal(t, 0, len(observed.All()), "should not have logs: %v", observed.All())
+				if tt.log == "" {
+					require.Empty(t, observed.All(), "should not have logs: %v", observed.All())
 				} else {
-					require.Equal(t, 1, len(observed.All()), "should have one log: %v", observed.All())
+					require.Len(t, observed.All(), 1, "should have one log: %v", observed.All())
 					require.Contains(t, observed.All()[0].Message, "traces sampler")
-					require.Contains(t, observed.All()[0].Context[0].Interface.(error).Error(), tt.log)
+					require.ErrorContains(t, observed.All()[0].Context[0].Interface.(error), tt.log)
 				}
 			})
 		}
@@ -1006,35 +1007,34 @@ func Test_tracesamplerprocessor_TraceStateErrors(t *testing.T) {
 				cfg.Mode = mode
 				cfg.FailClosed = true
 
-				set := processortest.NewNopSettings()
+				set := processortest.NewNopSettings(metadata.Type)
 				logger, observed := observer.New(zap.DebugLevel)
 				set.Logger = zap.New(logger)
 
 				expectMessage := ""
 				if tt.sf != nil {
 					expectMessage = tt.sf(mode)
-
 				}
 
-				tsp, err := newTracesProcessor(context.Background(), set, cfg, sink)
+				tsp, err := newTracesProcessor(t.Context(), set, cfg, sink)
 				require.NoError(t, err)
 
 				td := makeSingleSpanWithAttrib(tt.tid, sid, tt.ts, "", pcommon.Value{})
 
-				err = tsp.ConsumeTraces(context.Background(), td)
+				err = tsp.ConsumeTraces(t.Context(), td)
 				require.NoError(t, err)
 
 				sampledData := sink.AllTraces()
 
-				require.Equal(t, 0, len(sampledData))
+				require.Empty(t, sampledData)
 				assert.Equal(t, 0, sink.SpanCount())
 
-				require.Equal(t, 1, len(observed.All()), "should have one log: %v", observed.All())
+				require.Len(t, observed.All(), 1, "should have one log: %v", observed.All())
 				if observed.All()[0].Message == "trace sampler" {
-					require.Contains(t, observed.All()[0].Context[0].Interface.(error).Error(), expectMessage)
+					require.ErrorContains(t, observed.All()[0].Context[0].Interface.(error), expectMessage)
 				} else {
 					require.Contains(t, observed.All()[0].Message, "traces sampler")
-					require.Contains(t, observed.All()[0].Context[0].Interface.(error).Error(), expectMessage)
+					require.ErrorContains(t, observed.All()[0].Context[0].Interface.(error), expectMessage)
 				}
 			})
 		}
@@ -1083,7 +1083,7 @@ func Test_tracesamplerprocessor_HashSeedTraceState(t *testing.T) {
 			cfg.HashSeed = defaultHashSeed
 			cfg.SamplingPrecision = 4
 
-			tsp, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(), cfg, sink)
+			tsp, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), cfg, sink)
 			require.NoError(t, err)
 
 			// Repeat until we find 10 sampled cases; each sample will have
@@ -1095,7 +1095,7 @@ func Test_tracesamplerprocessor_HashSeedTraceState(t *testing.T) {
 				tid := idutils.UInt64ToTraceID(rand.Uint64(), rand.Uint64())
 				td := makeSingleSpanWithAttrib(tid, sid, "", "", pcommon.Value{})
 
-				err = tsp.ConsumeTraces(context.Background(), td)
+				err = tsp.ConsumeTraces(t.Context(), td)
 				require.NoError(t, err)
 
 				sampledData := sink.AllTraces()
@@ -1116,12 +1116,72 @@ func Test_tracesamplerprocessor_HashSeedTraceState(t *testing.T) {
 				require.True(t, hasR)
 				require.True(t, threshold.ShouldSample(rnd))
 
-				if found++; find == found {
+				found++
+				if find == found {
 					break
 				}
 			}
 		})
 	}
+}
+
+func Test_tracesamplerprocessor_SamplingMetricsCountSpans(t *testing.T) {
+	tt := componenttest.NewTelemetry()
+	t.Cleanup(func() {
+		require.NoError(t, tt.Shutdown(context.Background())) //nolint:usetesting // cleanup after ctx cancel
+	})
+
+	sink := new(consumertest.TracesSink)
+	cfg := &Config{
+		SamplingPercentage: 100,
+		HashSeed:           defaultHashSeed,
+	}
+
+	tsp, err := newTracesProcessor(t.Context(), metadatatest.NewSettings(tt), cfg, sink)
+	require.NoError(t, err)
+
+	traces := ptrace.NewTraces()
+	resourceSpans := traces.ResourceSpans().AppendEmpty()
+	scopeSpans := resourceSpans.ScopeSpans().AppendEmpty()
+
+	traceID := pcommon.TraceID([16]byte{1})
+	for i := range 3 {
+		span := scopeSpans.Spans().AppendEmpty()
+		span.SetTraceID(traceID)
+		span.SetSpanID(pcommon.SpanID{byte(i + 1)})
+		span.SetName("test-span")
+	}
+
+	require.NoError(t, tsp.ConsumeTraces(t.Context(), traces))
+	require.Equal(t, 3, sink.SpanCount())
+
+	metadatatest.AssertEqualProcessorProbabilisticSamplerCountSpansProcessed(
+		t,
+		tt,
+		[]metricdata.DataPoint[int64]{{
+			Value: 3,
+			Attributes: attribute.NewSet(
+				attribute.String("policy", "trace_id_hash"),
+				attribute.String("sampled", "true"),
+			),
+		}},
+		metricdatatest.IgnoreTimestamp(),
+		metricdatatest.IgnoreExemplars(),
+	)
+
+	metadatatest.AssertEqualProcessorProbabilisticSamplerCountTracesSampled(
+		t,
+		tt,
+		[]metricdata.DataPoint[int64]{{
+			Value: 3,
+			Attributes: attribute.NewSet(
+				attribute.String("policy", "trace_id_hash"),
+				attribute.String("sampled", "true"),
+			),
+		}},
+		metricdatatest.IgnoreTimestamp(),
+		metricdatatest.IgnoreExemplars(),
+	)
 }
 
 func getSpanWithAttributes(key string, value pcommon.Value) ptrace.Span {
@@ -1142,14 +1202,14 @@ func initSpanWithAttribute(key string, value pcommon.Value, dest ptrace.Span) {
 
 // genRandomTestData generates a slice of ptrace.Traces with the numBatches elements which one with
 // numTracesPerBatch spans (ie.: each span has a different trace ID). All spans belong to the specified
-// serviceName.
+// serviceName. A fixed-seed random generator is used to ensure tests are repeatable.
 func genRandomTestData(numBatches, numTracesPerBatch int, serviceName string, resourceSpanCount int) (tdd []ptrace.Traces) {
-	r := rand.New(rand.NewSource(1))
+	r := rand.New(rand.NewPCG(123, 456))
 	var traceBatches []ptrace.Traces
-	for i := 0; i < numBatches; i++ {
+	for range numBatches {
 		traces := ptrace.NewTraces()
 		traces.ResourceSpans().EnsureCapacity(resourceSpanCount)
-		for j := 0; j < resourceSpanCount; j++ {
+		for range resourceSpanCount {
 			rs := traces.ResourceSpans().AppendEmpty()
 			rs.Resource().Attributes().PutStr("service.name", serviceName)
 			rs.Resource().Attributes().PutBool("bool", true)
@@ -1158,11 +1218,11 @@ func genRandomTestData(numBatches, numTracesPerBatch int, serviceName string, re
 			ils := rs.ScopeSpans().AppendEmpty()
 			ils.Spans().EnsureCapacity(numTracesPerBatch)
 
-			for k := 0; k < numTracesPerBatch; k++ {
+			for range numTracesPerBatch {
 				span := ils.Spans().AppendEmpty()
 				span.SetTraceID(idutils.UInt64ToTraceID(r.Uint64(), r.Uint64()))
 				span.SetSpanID(idutils.UInt64ToSpanID(r.Uint64()))
-				span.Attributes().PutInt(conventions.AttributeHTTPStatusCode, 404)
+				span.Attributes().PutInt("http.status_code", 404)
 				span.Attributes().PutStr("http.status_text", "Not Found")
 			}
 		}
@@ -1182,7 +1242,7 @@ type assertTraces struct {
 
 var _ consumer.Traces = &assertTraces{}
 
-func (a *assertTraces) Capabilities() consumer.Capabilities {
+func (*assertTraces) Capabilities() consumer.Capabilities {
 	return consumer.Capabilities{}
 }
 
@@ -1254,7 +1314,7 @@ func TestHashingFunction(t *testing.T) {
 		sampled bool
 	}
 
-	var expect50PctData = []expect50PctHashed{
+	expect50PctData := []expect50PctHashed{
 		{653, "474a03c76d75951a4b4c537ced8f1122", true},
 		{563, "53a518291e91307e43cd8467bb06f986", true},
 		{142, "a56a02f843b9bc6ee0b13889249e90e6", true},
@@ -1362,7 +1422,7 @@ func TestHashingFunction(t *testing.T) {
 	// verifying it printed the expected results.
 	for _, tc := range expect50PctData {
 		sink := new(consumertest.TracesSink)
-		tsp, err := newTracesProcessor(context.Background(), processortest.NewNopSettings(), &Config{
+		tsp, err := newTracesProcessor(t.Context(), processortest.NewNopSettings(metadata.Type), &Config{
 			HashSeed:           tc.seed,
 			SamplingPercentage: 50,
 		}, sink)
@@ -1372,7 +1432,7 @@ func TestHashingFunction(t *testing.T) {
 		traces := ptrace.NewTraces()
 		span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 		span.SetTraceID(mustParseTID(tc.traceID))
-		err = tsp.ConsumeTraces(context.Background(), traces)
+		err = tsp.ConsumeTraces(t.Context(), traces)
 		if err != nil {
 			panic(err)
 		}
@@ -1385,7 +1445,7 @@ func TestHashingFunction(t *testing.T) {
 
 // makeSingleSpanWithAttrib is used to construct test data with
 // a specific TraceID and a single attribute.
-func makeSingleSpanWithAttrib(tid pcommon.TraceID, sid pcommon.SpanID, ts string, key string, attribValue pcommon.Value) ptrace.Traces {
+func makeSingleSpanWithAttrib(tid pcommon.TraceID, sid pcommon.SpanID, ts, key string, attribValue pcommon.Value) ptrace.Traces {
 	traces := ptrace.NewTraces()
 	span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 	span.TraceState().FromRaw(ts)

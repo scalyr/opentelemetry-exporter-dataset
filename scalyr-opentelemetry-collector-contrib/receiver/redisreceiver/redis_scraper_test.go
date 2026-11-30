@@ -4,7 +4,7 @@
 package redisreceiver
 
 import (
-	"context"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,19 +17,26 @@ import (
 )
 
 func TestRedisRunnable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/38955")
+	}
 	logger, _ := zap.NewDevelopment()
-	settings := receivertest.NewNopSettings()
+	settings := receivertest.NewNopSettings(metadata.Type)
 	settings.Logger = logger
 	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = "localhost:6379"
+	cfg.AddrConfig.Endpoint = "localhost:6379"
 	rs := &redisScraper{mb: metadata.NewMetricsBuilder(cfg.MetricsBuilderConfig, settings)}
 	runner, err := newRedisScraperWithClient(newFakeClient(), settings, cfg)
 	require.NoError(t, err)
-	md, err := runner.Scrape(context.Background())
+	md, err := runner.ScrapeMetrics(t.Context())
 	require.NoError(t, err)
-	// + 6 because there are two keyspace entries each of which has three metrics
-	// -2 because maxmemory and slave_repl_offset is by default disabled, so recorder is there, but there won't be data point
-	assert.Equal(t, len(rs.dataPointRecorders())+6-2, md.DataPointCount())
+	// + 9 because there are three keyspace entries each of which has three metrics
+	// -22 because that many recorders either have disabled metrics or keys absent from the test info fixture
+	// (includes cluster_enabled, maxmemory, tracking_total_keys, used_memory_overhead, used_memory_startup,
+	//  slave_repl_offset, all other cluster_*/links_buffer_limit_exceeded.count fields not in info.txt,
+	//  and pubsub_channels, pubsub_shardchannels, pubsub_clients, pubsub_patterns, which are all disabled
+	//  by default)
+	assert.Equal(t, len(rs.dataPointRecorders())+9-22, md.DataPointCount())
 	rm := md.ResourceMetrics().At(0)
 	ilm := rm.ScopeMetrics().At(0)
 	il := ilm.Scope()
@@ -38,9 +45,8 @@ func TestRedisRunnable(t *testing.T) {
 
 func TestNewReceiver_invalid_endpoint(t *testing.T) {
 	c := createDefaultConfig().(*Config)
-	_, err := createMetricsReceiver(context.Background(), receivertest.NewNopSettings(), c, nil)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid endpoint")
+	_, err := createMetricsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), c, nil)
+	assert.ErrorContains(t, err, "invalid endpoint")
 }
 
 func TestNewReceiver_invalid_auth_error(t *testing.T) {
@@ -50,8 +56,7 @@ func TestNewReceiver_invalid_auth_error(t *testing.T) {
 			CAFile: "/invalid",
 		},
 	}
-	r, err := createMetricsReceiver(context.Background(), receivertest.NewNopSettings(), c, nil)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to load TLS config")
+	r, err := createMetricsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), c, nil)
+	assert.ErrorContains(t, err, "failed to load TLS config")
 	assert.Nil(t, r)
 }

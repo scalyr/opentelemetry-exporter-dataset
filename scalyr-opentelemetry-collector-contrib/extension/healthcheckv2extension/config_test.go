@@ -14,18 +14,67 @@ import (
 	"go.opentelemetry.io/collector/config/configgrpc"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/confignet"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configtls"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckv2extension/internal/common"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckv2extension/internal/grpc"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckv2extension/internal/http"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckv2extension/internal/metadata"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/localhostgate"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/healthcheck"
 )
 
 func TestLoadConfig(t *testing.T) {
 	t.Parallel()
+
+	defaultLegacyServerConfig := confighttp.NewDefaultServerConfig()
+	defaultLegacyServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  testutil.EndpointForPort(healthcheck.DefaultHTTPPort),
+	}
+
+	legacyConfigServerConfig := confighttp.NewDefaultServerConfig()
+	legacyConfigServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  "localhost:13",
+	}
+	legacyConfigServerConfig.TLS = configoptional.Some(configtls.ServerConfig{
+		Config: configtls.Config{
+			CertFile: "/path/to/cert",
+			KeyFile:  "/path/to/key",
+		},
+		ClientCAFile: "/path/to/ca",
+	})
+
+	v2allLegacyServerConfig := confighttp.NewDefaultServerConfig()
+	v2allLegacyServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  testutil.EndpointForPort(healthcheck.DefaultHTTPPort),
+	}
+
+	v2allHTTPServerConfig := confighttp.NewDefaultServerConfig()
+	v2allHTTPServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  testutil.EndpointForPort(healthcheck.DefaultHTTPPort),
+	}
+
+	v2httpCustomizedLegacyServerConfig := confighttp.NewDefaultServerConfig()
+	v2httpCustomizedLegacyServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  testutil.EndpointForPort(healthcheck.DefaultHTTPPort),
+	}
+
+	v2httpCustomizedHTTPServerConfig := confighttp.NewDefaultServerConfig()
+	v2httpCustomizedHTTPServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  "localhost:13",
+	}
+
+	v2grpcCustomizedLegacyServerConfig := confighttp.NewDefaultServerConfig()
+	v2grpcCustomizedLegacyServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  testutil.EndpointForPort(healthcheck.DefaultHTTPPort),
+	}
 
 	tests := []struct {
 		id          component.ID
@@ -35,29 +84,18 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewID(metadata.Type),
 			expected: &Config{
-				LegacyConfig: http.LegacyConfig{
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: localhostgate.EndpointForPort(defaultHTTPPort),
-					},
-					Path: "/",
+				LegacyConfig: healthcheck.HTTPLegacyConfig{
+					ServerConfig: defaultLegacyServerConfig,
+					Path:         "/",
 				},
 			},
 		},
 		{
 			id: component.NewIDWithName(metadata.Type, "legacyconfig"),
 			expected: &Config{
-				LegacyConfig: http.LegacyConfig{
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: "localhost:13",
-						TLSSetting: &configtls.ServerConfig{
-							Config: configtls.Config{
-								CAFile:   "/path/to/ca",
-								CertFile: "/path/to/cert",
-								KeyFile:  "/path/to/key",
-							},
-						},
-					},
-					CheckCollectorPipeline: &http.CheckCollectorPipelineConfig{
+				LegacyConfig: healthcheck.HTTPLegacyConfig{
+					ServerConfig: legacyConfigServerConfig,
+					CheckCollectorPipeline: &healthcheck.CheckCollectorPipelineConfig{
 						Enabled:                  false,
 						Interval:                 "5m",
 						ExporterFailureThreshold: 5,
@@ -69,44 +107,41 @@ func TestLoadConfig(t *testing.T) {
 		},
 		{
 			id:          component.NewIDWithName(metadata.Type, "missingendpoint"),
-			expectedErr: errHTTPEndpointRequired,
+			expectedErr: healthcheck.ErrHTTPEndpointRequired,
 		},
 		{
 			id:          component.NewIDWithName(metadata.Type, "invalidpath"),
-			expectedErr: errInvalidPath,
+			expectedErr: healthcheck.ErrInvalidPath,
 		},
 		{
 			id: component.NewIDWithName(metadata.Type, "v2all"),
 			expected: &Config{
-				LegacyConfig: http.LegacyConfig{
-					UseV2: true,
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: localhostgate.EndpointForPort(defaultHTTPPort),
-					},
-					Path: "/",
+				LegacyConfig: healthcheck.HTTPLegacyConfig{
+					UseV2:        true,
+					ServerConfig: v2allLegacyServerConfig,
+					Path:         "/",
 				},
-				HTTPConfig: &http.Config{
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: localhostgate.EndpointForPort(defaultHTTPPort),
-					},
-					Status: http.PathConfig{
+				HTTPConfig: &healthcheck.HTTPConfig{
+					ServerConfig: v2allHTTPServerConfig,
+					Status: healthcheck.PathConfig{
 						Enabled: true,
 						Path:    "/status",
 					},
-					Config: http.PathConfig{
+					Config: healthcheck.PathConfig{
 						Enabled: false,
 						Path:    "/config",
 					},
 				},
-				GRPCConfig: &grpc.Config{
+				GRPCConfig: &healthcheck.GRPCConfig{
 					ServerConfig: configgrpc.ServerConfig{
 						NetAddr: confignet.AddrConfig{
-							Endpoint:  localhostgate.EndpointForPort(defaultGRPCPort),
+							Endpoint:  testutil.EndpointForPort(healthcheck.DefaultGRPCPort),
 							Transport: "tcp",
 						},
+						Keepalive: configoptional.Some(configgrpc.NewDefaultKeepaliveServerConfig()),
 					},
 				},
-				ComponentHealthConfig: &common.ComponentHealthConfig{
+				ComponentHealthConfig: &healthcheck.ComponentHealthConfig{
 					IncludePermanent:   true,
 					IncludeRecoverable: true,
 					RecoveryDuration:   5 * time.Minute,
@@ -116,22 +151,18 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewIDWithName(metadata.Type, "v2httpcustomized"),
 			expected: &Config{
-				LegacyConfig: http.LegacyConfig{
-					UseV2: true,
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: localhostgate.EndpointForPort(defaultHTTPPort),
-					},
-					Path: "/",
+				LegacyConfig: healthcheck.HTTPLegacyConfig{
+					UseV2:        true,
+					ServerConfig: v2httpCustomizedLegacyServerConfig,
+					Path:         "/",
 				},
-				HTTPConfig: &http.Config{
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: "localhost:13",
-					},
-					Status: http.PathConfig{
+				HTTPConfig: &healthcheck.HTTPConfig{
+					ServerConfig: v2httpCustomizedHTTPServerConfig,
+					Status: healthcheck.PathConfig{
 						Enabled: true,
 						Path:    "/health",
 					},
-					Config: http.PathConfig{
+					Config: healthcheck.PathConfig{
 						Enabled: true,
 						Path:    "/conf",
 					},
@@ -140,41 +171,40 @@ func TestLoadConfig(t *testing.T) {
 		},
 		{
 			id:          component.NewIDWithName(metadata.Type, "v2httpmissingendpoint"),
-			expectedErr: errHTTPEndpointRequired,
+			expectedErr: healthcheck.ErrHTTPEndpointRequired,
 		},
 		{
 			id: component.NewIDWithName(metadata.Type, "v2grpccustomized"),
 			expected: &Config{
-				LegacyConfig: http.LegacyConfig{
-					UseV2: true,
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: localhostgate.EndpointForPort(defaultHTTPPort),
-					},
-					Path: "/",
+				LegacyConfig: healthcheck.HTTPLegacyConfig{
+					UseV2:        true,
+					ServerConfig: v2grpcCustomizedLegacyServerConfig,
+					Path:         "/",
 				},
-				GRPCConfig: &grpc.Config{
+				GRPCConfig: &healthcheck.GRPCConfig{
 					ServerConfig: configgrpc.ServerConfig{
 						NetAddr: confignet.AddrConfig{
 							Endpoint:  "localhost:13",
 							Transport: "tcp",
 						},
+						Keepalive: configoptional.Some(configgrpc.NewDefaultKeepaliveServerConfig()),
 					},
 				},
 			},
 		},
 		{
 			id:          component.NewIDWithName(metadata.Type, "v2grpcmissingendpoint"),
-			expectedErr: errGRPCEndpointRequired,
+			expectedErr: healthcheck.ErrGRPCEndpointRequired,
 		},
 		{
 			id:          component.NewIDWithName(metadata.Type, "v2noprotocols"),
-			expectedErr: errMissingProtocol,
+			expectedErr: healthcheck.ErrMissingProtocol,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.id.String(), func(t *testing.T) {
-			cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
+			cm, err := confmaptest.LoadConf(filepath.Join("../../internal/healthcheck/testdata", "config.yaml"))
 			require.NoError(t, err)
 			factory := NewFactory()
 			cfg := factory.CreateDefaultConfig()
@@ -182,10 +212,10 @@ func TestLoadConfig(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sub.Unmarshal(cfg))
 			if tt.expectedErr != nil {
-				assert.ErrorIs(t, component.ValidateConfig(cfg), tt.expectedErr)
+				assert.ErrorIs(t, confmap.Validate(cfg), tt.expectedErr)
 				return
 			}
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}

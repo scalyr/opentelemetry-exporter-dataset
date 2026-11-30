@@ -4,21 +4,25 @@
 package googlecloudpubsubexporter // import "github.com/open-telemetry/opentelemetry-collector-contrib/exporter/googlecloudpubsubexporter"
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"time"
 
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"go.uber.org/multierr"
 )
 
-var topicMatcher = regexp.MustCompile(`^projects/[a-z][a-z0-9\-]*/topics/`)
+var topicMatcher = regexp.MustCompile(`^projects/[a-z]([a-z0-9\-.:]*[a-z0-9])?/topics/`)
 
 type Config struct {
 	// Timeout for all API calls. If not set, defaults to 12 seconds.
-	exporterhelper.TimeoutSettings `mapstructure:",squash"` // squash ensures fields are correctly decoded in embedded struct.
-	exporterhelper.QueueSettings   `mapstructure:"sending_queue"`
-	configretry.BackOffConfig      `mapstructure:"retry_on_failure"`
+	TimeoutSettings exporterhelper.TimeoutConfig                             `mapstructure:",squash"` // squash ensures fields are correctly decoded in embedded struct.
+	QueueSettings   configoptional.Optional[exporterhelper.QueueBatchConfig] `mapstructure:"sending_queue"`
+	BackOffConfig   configretry.BackOffConfig                                `mapstructure:"retry_on_failure"`
 	// Google Cloud Project ID where the Pubsub client will connect to
 	ProjectID string `mapstructure:"project"`
 	// User agent that will be used by the Pubsub client to connect to the service
@@ -27,6 +31,10 @@ type Config struct {
 	Endpoint string `mapstructure:"endpoint"`
 	// Only has effect if Endpoint is not ""
 	Insecure bool `mapstructure:"insecure"`
+	// UniverseDomain is the universe domain for the Pubsub service.
+	// Defaults to "googleapis.com". Set to support Sovereign Cloud regions.
+	// See https://pkg.go.dev/google.golang.org/api/option#WithUniverseDomain
+	UniverseDomain string `mapstructure:"universe_domain"`
 
 	// The fully qualified resource name of the Pubsub topic
 	Topic string `mapstructure:"topic"`
@@ -34,11 +42,19 @@ type Config struct {
 	Compression string `mapstructure:"compression"`
 	// Watermark defines the watermark (the ce-time attribute on the message) behavior
 	Watermark WatermarkConfig `mapstructure:"watermark"`
+	// Ordering configures the ordering keys
+	Ordering OrderingConfig `mapstructure:"ordering"`
+	// LogsSignalConfig allows for custom log configuration
+	LogsSignalConfig SignalConfig `mapstructure:"logs"`
+	// MetricsSignalConfig allows for custom log configuration
+	MetricsSignalConfig SignalConfig `mapstructure:"metrics"`
+	// TracesSignalConfig allows for custom log configuration
+	TracesSignalConfig SignalConfig `mapstructure:"traces"`
 }
 
 // WatermarkConfig customizes the behavior of the watermark
 type WatermarkConfig struct {
-	// Behavior of the watermark. Currently, only  of the message (none, earliest and current, current being the default)
+	// Behavior of the watermark. Currently, only of the message (none, earliest and current, current being the default)
 	// will set the timestamp on pubsub based on timestamps of the events inside the message
 	Behavior string `mapstructure:"behavior"`
 	// Indication on how much the timestamp can drift from the current time, the timestamp will be capped to the allowed
@@ -46,15 +62,35 @@ type WatermarkConfig struct {
 	AllowedDrift time.Duration `mapstructure:"allowed_drift"`
 }
 
+// OrderingConfig customizes the behavior of the ordering
+type OrderingConfig struct {
+	// Enabled indicates if ordering is enabled
+	Enabled bool `mapstructure:"enabled"`
+	// FromResourceAttribute is a resource attribute that will be used as the ordering key.
+	FromResourceAttribute string `mapstructure:"from_resource_attribute"`
+	// RemoveResourceAttribute indicates if the ordering key should be removed from the resource attributes.
+	RemoveResourceAttribute bool `mapstructure:"remove_resource_attribute"`
+}
+
+// SignalConfig holds signal-specific configuration for the Kafka exporter.
+type SignalConfig struct {
+	// Encoding is a custom encoding for the marshaling the data onto the message
+	Encoding component.ID `mapstructure:"encoding"`
+	// Attributes are custom Pub/Sub message attributes
+	Attributes map[string]string `mapstructure:"attributes"`
+}
+
 func (config *Config) Validate() error {
+	var errors error
 	if !topicMatcher.MatchString(config.Topic) {
-		return fmt.Errorf("topic '%s' is not a valid format, use 'projects/<project_id>/topics/<name>'", config.Topic)
+		errors = multierr.Append(errors, fmt.Errorf("topic '%s' is not a valid format, use 'projects/<project_id>/topics/<name>'", config.Topic))
 	}
-	_, err := config.parseCompression()
-	if err != nil {
-		return err
+	if _, err := config.parseCompression(); err != nil {
+		errors = multierr.Append(errors, err)
 	}
-	return config.Watermark.validate()
+	errors = multierr.Append(errors, config.Watermark.validate())
+	errors = multierr.Append(errors, config.Ordering.validate())
+	return errors
 }
 
 func (config *WatermarkConfig) validate() error {
@@ -63,6 +99,13 @@ func (config *WatermarkConfig) validate() error {
 	}
 	_, err := config.parseWatermarkBehavior()
 	return err
+}
+
+func (cfg *OrderingConfig) validate() error {
+	if cfg.Enabled && cfg.FromResourceAttribute == "" {
+		return errors.New("'from_resource_attribute' is required if ordering is enabled")
+	}
+	return nil
 }
 
 func (config *Config) parseCompression() (compression, error) {

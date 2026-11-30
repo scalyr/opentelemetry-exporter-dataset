@@ -4,7 +4,6 @@
 package alibabacloudlogserviceexporter
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,7 +13,8 @@ import (
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/alibabacloudlogserviceexporter/internal/metadata"
 )
 
 func createSimpleLogData(numberOfLogs int) plog.Logs {
@@ -24,13 +24,13 @@ func createSimpleLogData(numberOfLogs int) plog.Logs {
 	rl.ScopeLogs().AppendEmpty() // Add an empty ScopeLogs
 	sl := rl.ScopeLogs().AppendEmpty()
 
-	for i := 0; i < numberOfLogs; i++ {
+	for i := range numberOfLogs {
 		ts := pcommon.Timestamp(int64(i) * time.Millisecond.Nanoseconds())
 		logRecord := sl.LogRecords().AppendEmpty()
 		logRecord.Body().SetStr("mylog")
-		logRecord.Attributes().PutStr(conventions.AttributeServiceName, "myapp")
+		logRecord.Attributes().PutStr("service.name", "myapp")
 		logRecord.Attributes().PutStr("my-label", "myapp-type")
-		logRecord.Attributes().PutStr(conventions.AttributeHostName, "myhost")
+		logRecord.Attributes().PutStr("host.name", "myhost")
 		logRecord.Attributes().PutStr("custom", "custom")
 		logRecord.SetTimestamp(ts)
 	}
@@ -40,7 +40,7 @@ func createSimpleLogData(numberOfLogs int) plog.Logs {
 }
 
 func TestNewLogsExporter(t *testing.T) {
-	got, err := newLogsExporter(exportertest.NewNopSettings(), &Config{
+	got, err := newLogsExporter(exportertest.NewNopSettings(metadata.Type), &Config{
 		Endpoint: "us-west-1.log.aliyuncs.com",
 		Project:  "demo-project",
 		Logstore: "demo-logstore",
@@ -49,13 +49,13 @@ func TestNewLogsExporter(t *testing.T) {
 	require.NotNil(t, got)
 
 	// This will put trace data to send buffer and return success.
-	err = got.ConsumeLogs(context.Background(), createSimpleLogData(3))
+	err = got.ConsumeLogs(t.Context(), createSimpleLogData(3))
 	assert.NoError(t, err)
 	time.Sleep(time.Second * 4)
 }
 
 func TestSTSTokenExporter(t *testing.T) {
-	got, err := newLogsExporter(exportertest.NewNopSettings(), &Config{
+	got, err := newLogsExporter(exportertest.NewNopSettings(metadata.Type), &Config{
 		Endpoint:      "us-west-1.log.aliyuncs.com",
 		Project:       "demo-project",
 		Logstore:      "demo-logstore",
@@ -65,8 +65,35 @@ func TestSTSTokenExporter(t *testing.T) {
 	require.NotNil(t, got)
 }
 
+func TestNewLogServiceClient_STSCredentials(t *testing.T) {
+	producerConfig := newProducerConfig(&Config{
+		Endpoint:        "us-west-1.log.aliyuncs.com",
+		Project:         "demo-project",
+		Logstore:        "demo-logstore",
+		AccessKeyID:     "test-id",
+		AccessKeySecret: "test-secret",
+		SecurityToken:   "test-token",
+	})
+	require.NotNil(t, producerConfig)
+	require.NotNil(t, producerConfig.CredentialsProvider)
+	credentials, err := producerConfig.CredentialsProvider.GetCredentials()
+	assert.NoError(t, err)
+	assert.Equal(t, "test-token", credentials.SecurityToken)
+
+	client, err := newLogServiceClient(&Config{
+		Endpoint:        "us-west-1.log.aliyuncs.com",
+		Project:         "demo-project",
+		Logstore:        "demo-logstore",
+		AccessKeyID:     "test-id",
+		AccessKeySecret: "test-secret",
+		SecurityToken:   "test-token",
+	}, exportertest.NewNopSettings(metadata.Type).Logger)
+	assert.NoError(t, err)
+	require.NotNil(t, client)
+}
+
 func TestNewFailsWithEmptyLogsExporterName(t *testing.T) {
-	got, err := newLogsExporter(exportertest.NewNopSettings(), &Config{})
+	got, err := newLogsExporter(exportertest.NewNopSettings(metadata.Type), &Config{})
 	assert.Error(t, err)
 	require.Nil(t, got)
 }

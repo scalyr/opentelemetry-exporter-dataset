@@ -5,696 +5,480 @@ package kafkareceiver // import "github.com/open-telemetry/opentelemetry-collect
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"iter"
 	"strconv"
-	"sync"
+	"time"
 
-	"github.com/IBM/sarama"
+	"github.com/cenkalti/backoff/v4"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/collector/client"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/consumer/consumererror"
+	"go.opentelemetry.io/collector/consumer/xconsumer"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/receiver/receiverhelper"
+	"go.opentelemetry.io/collector/receiver/xreceiver"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/kafka"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kafkareceiver/internal/metadata"
 )
 
-const (
-	transport = "kafka"
-	// TODO: update the following attributes to reflect semconv
-	attrInstanceName = "name"
-	attrPartition    = "partition"
-)
+const transport = "kafka"
 
-var errInvalidInitialOffset = fmt.Errorf("invalid initial offset")
+type consumeMessageFunc func(ctx context.Context, record *kgo.Record, attrs attribute.Set, stages *partitionTelemetry) error
 
-// kafkaTracesConsumer uses sarama to consume and handle messages from kafka.
-type kafkaTracesConsumer struct {
-	config            Config
-	consumerGroup     sarama.ConsumerGroup
-	nextConsumer      consumer.Traces
-	topics            []string
-	cancelConsumeLoop context.CancelFunc
-	unmarshaler       TracesUnmarshaler
+type newConsumeMessageFunc func(host component.Host, obsrecv *receiverhelper.ObsReport,
+	telBldr *metadata.TelemetryBuilder,
+) (consumeMessageFunc, error)
 
-	settings         receiver.Settings
-	telemetryBuilder *metadata.TelemetryBuilder
+// messageHandler provides a generic interface for handling messages for a pdata type.
+type messageHandler[T plog.Logs | pmetric.Metrics | ptrace.Traces | pprofile.Profiles] interface {
+	// unmarshalData unmarshals the message payload into a pdata type (plog.Logs, etc.)
+	// and returns the number of items (log records, metric data points, spans) within it.
+	unmarshalData(ctx context.Context, data []byte) (T, int, error)
 
-	autocommitEnabled bool
-	messageMarking    MessageMarking
-	headerExtraction  bool
-	headers           []string
+	// consumeData passes the unmarshaled data to the next consumer for the signal type.
+	// This simply calls the signal-specific Consume* method.
+	consumeData(ctx context.Context, data T) error
+
+	// getResources returns the resources associated with the unmarshaled data.
+	// This is used for header extraction for adding resource attributes.
+	getResources(T) iter.Seq[pcommon.Resource]
+
+	// startObsReport starts an observation report for the unmarshaled data.
+	//
+	// This simply calls the signal-specific receiverhelper.ObsReport.Start*Op method.
+	startObsReport(ctx context.Context) context.Context
+
+	// endObsReport ends the observation report for the unmarshaled data.
+	//
+	// This simply calls the signal-specific receiverhelper.ObsReport.End*Op method,
+	// passing the configured encoding and number of items returned by unmarshalData.
+	endObsReport(ctx context.Context, n int, err error)
+
+	// getUnmarshalFailureCounter returns the appropriate telemetry counter for unmarshal failures
+	getUnmarshalFailureCounter(telBldr *metadata.TelemetryBuilder) metric.Int64Counter
 }
 
-// kafkaMetricsConsumer uses sarama to consume and handle messages from kafka.
-type kafkaMetricsConsumer struct {
-	config            Config
-	consumerGroup     sarama.ConsumerGroup
-	nextConsumer      consumer.Metrics
-	topics            []string
-	cancelConsumeLoop context.CancelFunc
-	unmarshaler       MetricsUnmarshaler
-
-	settings         receiver.Settings
-	telemetryBuilder *metadata.TelemetryBuilder
-
-	autocommitEnabled bool
-	messageMarking    MessageMarking
-	headerExtraction  bool
-	headers           []string
-}
-
-// kafkaLogsConsumer uses sarama to consume and handle messages from kafka.
-type kafkaLogsConsumer struct {
-	config            Config
-	consumerGroup     sarama.ConsumerGroup
-	nextConsumer      consumer.Logs
-	topics            []string
-	cancelConsumeLoop context.CancelFunc
-	unmarshaler       LogsUnmarshaler
-
-	settings         receiver.Settings
-	telemetryBuilder *metadata.TelemetryBuilder
-
-	autocommitEnabled bool
-	messageMarking    MessageMarking
-	headerExtraction  bool
-	headers           []string
-}
-
-var _ receiver.Traces = (*kafkaTracesConsumer)(nil)
-var _ receiver.Metrics = (*kafkaMetricsConsumer)(nil)
-var _ receiver.Logs = (*kafkaLogsConsumer)(nil)
-
-func newTracesReceiver(config Config, set receiver.Settings, unmarshaler TracesUnmarshaler, nextConsumer consumer.Traces) (*kafkaTracesConsumer, error) {
-	if unmarshaler == nil {
-		return nil, errUnrecognizedEncoding
-	}
-
-	telemetryBuilder, err := metadata.NewTelemetryBuilder(set.TelemetrySettings)
-	if err != nil {
-		return nil, err
-	}
-
-	return &kafkaTracesConsumer{
-		config:            config,
-		topics:            []string{config.Topic},
-		nextConsumer:      nextConsumer,
-		unmarshaler:       unmarshaler,
-		settings:          set,
-		autocommitEnabled: config.AutoCommit.Enable,
-		messageMarking:    config.MessageMarking,
-		headerExtraction:  config.HeaderExtraction.ExtractHeaders,
-		headers:           config.HeaderExtraction.Headers,
-		telemetryBuilder:  telemetryBuilder,
-	}, nil
-}
-
-func createKafkaClient(config Config) (sarama.ConsumerGroup, error) {
-	saramaConfig := sarama.NewConfig()
-	saramaConfig.ClientID = config.ClientID
-	saramaConfig.Metadata.Full = config.Metadata.Full
-	saramaConfig.Metadata.Retry.Max = config.Metadata.Retry.Max
-	saramaConfig.Metadata.Retry.Backoff = config.Metadata.Retry.Backoff
-	saramaConfig.Consumer.Offsets.AutoCommit.Enable = config.AutoCommit.Enable
-	saramaConfig.Consumer.Offsets.AutoCommit.Interval = config.AutoCommit.Interval
-	saramaConfig.Consumer.Group.Session.Timeout = config.SessionTimeout
-	saramaConfig.Consumer.Group.Heartbeat.Interval = config.HeartbeatInterval
-
-	var err error
-	if saramaConfig.Consumer.Offsets.Initial, err = toSaramaInitialOffset(config.InitialOffset); err != nil {
-		return nil, err
-	}
-	if config.ResolveCanonicalBootstrapServersOnly {
-		saramaConfig.Net.ResolveCanonicalBootstrapServers = true
-	}
-	if config.ProtocolVersion != "" {
-		if saramaConfig.Version, err = sarama.ParseKafkaVersion(config.ProtocolVersion); err != nil {
+func newLogsReceiver(config *Config, set receiver.Settings, nextConsumer consumer.Logs) (receiver.Logs, error) {
+	newConsumeMessageFunc := func(host component.Host,
+		obsrecv *receiverhelper.ObsReport,
+		telBldr *metadata.TelemetryBuilder,
+	) (consumeMessageFunc, error) {
+		decode, err := newLogsDecoder(config.Logs.Encoding, set, host)
+		if err != nil {
 			return nil, err
 		}
-	}
-	if err := kafka.ConfigureAuthentication(config.Authentication, saramaConfig); err != nil {
-		return nil, err
-	}
-	return sarama.NewConsumerGroup(config.Brokers, config.GroupID, saramaConfig)
-}
 
-func (c *kafkaTracesConsumer) Start(_ context.Context, _ component.Host) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	c.cancelConsumeLoop = cancel
-	obsrecv, err := receiverhelper.NewObsReport(receiverhelper.ObsReportSettings{
-		ReceiverID:             c.settings.ID,
-		Transport:              transport,
-		ReceiverCreateSettings: c.settings,
-	})
-	if err != nil {
-		return err
-	}
-	// consumerGroup may be set in tests to inject fake implementation.
-	if c.consumerGroup == nil {
-		if c.consumerGroup, err = createKafkaClient(c.config); err != nil {
-			return err
-		}
-	}
-	consumerGroup := &tracesConsumerGroupHandler{
-		logger:            c.settings.Logger,
-		unmarshaler:       c.unmarshaler,
-		nextConsumer:      c.nextConsumer,
-		ready:             make(chan bool),
-		obsrecv:           obsrecv,
-		autocommitEnabled: c.autocommitEnabled,
-		messageMarking:    c.messageMarking,
-		headerExtractor:   &nopHeaderExtractor{},
-		telemetryBuilder:  c.telemetryBuilder,
-	}
-	if c.headerExtraction {
-		consumerGroup.headerExtractor = &headerExtractor{
-			logger:  c.settings.Logger,
-			headers: c.headers,
-		}
-	}
-	go func() {
-		if err := c.consumeLoop(ctx, consumerGroup); !errors.Is(err, context.Canceled) {
-			c.settings.ReportStatus(component.NewFatalErrorEvent(err))
-		}
-	}()
-	<-consumerGroup.ready
-	return nil
-}
-
-func (c *kafkaTracesConsumer) consumeLoop(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
-	for {
-		// `Consume` should be called inside an infinite loop, when a
-		// server-side rebalance happens, the consumer session will need to be
-		// recreated to get the new claims
-		if err := c.consumerGroup.Consume(ctx, c.topics, handler); err != nil {
-			c.settings.Logger.Error("Error from consumer", zap.Error(err))
-		}
-		// check if context was cancelled, signaling that the consumer should stop
-		if ctx.Err() != nil {
-			c.settings.Logger.Info("Consumer stopped", zap.Error(ctx.Err()))
-			return ctx.Err()
-		}
-	}
-}
-
-func (c *kafkaTracesConsumer) Shutdown(context.Context) error {
-	if c.cancelConsumeLoop == nil {
-		return nil
-	}
-	c.cancelConsumeLoop()
-	if c.consumerGroup == nil {
-		return nil
-	}
-	return c.consumerGroup.Close()
-}
-
-func newMetricsReceiver(config Config, set receiver.Settings, unmarshaler MetricsUnmarshaler, nextConsumer consumer.Metrics) (*kafkaMetricsConsumer, error) {
-	if unmarshaler == nil {
-		return nil, errUnrecognizedEncoding
-	}
-
-	telemetryBuilder, err := metadata.NewTelemetryBuilder(set.TelemetrySettings)
-	if err != nil {
-		return nil, err
-	}
-
-	return &kafkaMetricsConsumer{
-		config:            config,
-		topics:            []string{config.Topic},
-		nextConsumer:      nextConsumer,
-		unmarshaler:       unmarshaler,
-		settings:          set,
-		autocommitEnabled: config.AutoCommit.Enable,
-		messageMarking:    config.MessageMarking,
-		headerExtraction:  config.HeaderExtraction.ExtractHeaders,
-		headers:           config.HeaderExtraction.Headers,
-		telemetryBuilder:  telemetryBuilder,
-	}, nil
-}
-
-func (c *kafkaMetricsConsumer) Start(_ context.Context, _ component.Host) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	c.cancelConsumeLoop = cancel
-	obsrecv, err := receiverhelper.NewObsReport(receiverhelper.ObsReportSettings{
-		ReceiverID:             c.settings.ID,
-		Transport:              transport,
-		ReceiverCreateSettings: c.settings,
-	})
-	if err != nil {
-		return err
-	}
-	// consumerGroup may be set in tests to inject fake implementation.
-	if c.consumerGroup == nil {
-		if c.consumerGroup, err = createKafkaClient(c.config); err != nil {
-			return err
-		}
-	}
-	metricsConsumerGroup := &metricsConsumerGroupHandler{
-		logger:            c.settings.Logger,
-		unmarshaler:       c.unmarshaler,
-		nextConsumer:      c.nextConsumer,
-		ready:             make(chan bool),
-		obsrecv:           obsrecv,
-		autocommitEnabled: c.autocommitEnabled,
-		messageMarking:    c.messageMarking,
-		headerExtractor:   &nopHeaderExtractor{},
-		telemetryBuilder:  c.telemetryBuilder,
-	}
-	if c.headerExtraction {
-		metricsConsumerGroup.headerExtractor = &headerExtractor{
-			logger:  c.settings.Logger,
-			headers: c.headers,
-		}
-	}
-	go func() {
-		if err := c.consumeLoop(ctx, metricsConsumerGroup); err != nil {
-			c.settings.ReportStatus(component.NewFatalErrorEvent(err))
-		}
-	}()
-	<-metricsConsumerGroup.ready
-	return nil
-}
-
-func (c *kafkaMetricsConsumer) consumeLoop(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
-	for {
-		// `Consume` should be called inside an infinite loop, when a
-		// server-side rebalance happens, the consumer session will need to be
-		// recreated to get the new claims
-		if err := c.consumerGroup.Consume(ctx, c.topics, handler); err != nil {
-			c.settings.Logger.Error("Error from consumer", zap.Error(err))
-		}
-		// check if context was cancelled, signaling that the consumer should stop
-		if ctx.Err() != nil {
-			c.settings.Logger.Info("Consumer stopped", zap.Error(ctx.Err()))
-			return ctx.Err()
-		}
-	}
-}
-
-func (c *kafkaMetricsConsumer) Shutdown(context.Context) error {
-	if c.cancelConsumeLoop == nil {
-		return nil
-	}
-	c.cancelConsumeLoop()
-	if c.consumerGroup == nil {
-		return nil
-	}
-	return c.consumerGroup.Close()
-}
-
-func newLogsReceiver(config Config, set receiver.Settings, unmarshaler LogsUnmarshaler, nextConsumer consumer.Logs) (*kafkaLogsConsumer, error) {
-	if unmarshaler == nil {
-		return nil, errUnrecognizedEncoding
-	}
-
-	telemetryBuilder, err := metadata.NewTelemetryBuilder(set.TelemetrySettings)
-	if err != nil {
-		return nil, err
-	}
-
-	return &kafkaLogsConsumer{
-		config:            config,
-		topics:            []string{config.Topic},
-		nextConsumer:      nextConsumer,
-		unmarshaler:       unmarshaler,
-		settings:          set,
-		autocommitEnabled: config.AutoCommit.Enable,
-		messageMarking:    config.MessageMarking,
-		headerExtraction:  config.HeaderExtraction.ExtractHeaders,
-		headers:           config.HeaderExtraction.Headers,
-		telemetryBuilder:  telemetryBuilder,
-	}, nil
-}
-
-func (c *kafkaLogsConsumer) Start(_ context.Context, _ component.Host) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	c.cancelConsumeLoop = cancel
-	obsrecv, err := receiverhelper.NewObsReport(receiverhelper.ObsReportSettings{
-		ReceiverID:             c.settings.ID,
-		Transport:              transport,
-		ReceiverCreateSettings: c.settings,
-	})
-	if err != nil {
-		return err
-	}
-	// consumerGroup may be set in tests to inject fake implementation.
-	if c.consumerGroup == nil {
-		if c.consumerGroup, err = createKafkaClient(c.config); err != nil {
-			return err
-		}
-	}
-	logsConsumerGroup := &logsConsumerGroupHandler{
-		logger:            c.settings.Logger,
-		unmarshaler:       c.unmarshaler,
-		nextConsumer:      c.nextConsumer,
-		ready:             make(chan bool),
-		obsrecv:           obsrecv,
-		autocommitEnabled: c.autocommitEnabled,
-		messageMarking:    c.messageMarking,
-		headerExtractor:   &nopHeaderExtractor{},
-		telemetryBuilder:  c.telemetryBuilder,
-	}
-	if c.headerExtraction {
-		logsConsumerGroup.headerExtractor = &headerExtractor{
-			logger:  c.settings.Logger,
-			headers: c.headers,
-		}
-	}
-	go func() {
-		if err := c.consumeLoop(ctx, logsConsumerGroup); err != nil {
-			c.settings.ReportStatus(component.NewFatalErrorEvent(err))
-		}
-	}()
-	<-logsConsumerGroup.ready
-	return nil
-}
-
-func (c *kafkaLogsConsumer) consumeLoop(ctx context.Context, handler sarama.ConsumerGroupHandler) error {
-	for {
-		// `Consume` should be called inside an infinite loop, when a
-		// server-side rebalance happens, the consumer session will need to be
-		// recreated to get the new claims
-		if err := c.consumerGroup.Consume(ctx, c.topics, handler); err != nil {
-			c.settings.Logger.Error("Error from consumer", zap.Error(err))
-		}
-		// check if context was cancelled, signaling that the consumer should stop
-		if ctx.Err() != nil {
-			c.settings.Logger.Info("Consumer stopped", zap.Error(ctx.Err()))
-			return ctx.Err()
-		}
-	}
-}
-
-func (c *kafkaLogsConsumer) Shutdown(context.Context) error {
-	if c.cancelConsumeLoop == nil {
-		return nil
-	}
-	c.cancelConsumeLoop()
-	if c.consumerGroup == nil {
-		return nil
-	}
-	return c.consumerGroup.Close()
-}
-
-type tracesConsumerGroupHandler struct {
-	id           component.ID
-	unmarshaler  TracesUnmarshaler
-	nextConsumer consumer.Traces
-	ready        chan bool
-	readyCloser  sync.Once
-
-	logger *zap.Logger
-
-	obsrecv          *receiverhelper.ObsReport
-	telemetryBuilder *metadata.TelemetryBuilder
-
-	autocommitEnabled bool
-	messageMarking    MessageMarking
-	headerExtractor   HeaderExtractor
-}
-
-type metricsConsumerGroupHandler struct {
-	id           component.ID
-	unmarshaler  MetricsUnmarshaler
-	nextConsumer consumer.Metrics
-	ready        chan bool
-	readyCloser  sync.Once
-
-	logger *zap.Logger
-
-	obsrecv          *receiverhelper.ObsReport
-	telemetryBuilder *metadata.TelemetryBuilder
-
-	autocommitEnabled bool
-	messageMarking    MessageMarking
-	headerExtractor   HeaderExtractor
-}
-
-type logsConsumerGroupHandler struct {
-	id           component.ID
-	unmarshaler  LogsUnmarshaler
-	nextConsumer consumer.Logs
-	ready        chan bool
-	readyCloser  sync.Once
-
-	logger *zap.Logger
-
-	obsrecv          *receiverhelper.ObsReport
-	telemetryBuilder *metadata.TelemetryBuilder
-
-	autocommitEnabled bool
-	messageMarking    MessageMarking
-	headerExtractor   HeaderExtractor
-}
-
-var _ sarama.ConsumerGroupHandler = (*tracesConsumerGroupHandler)(nil)
-var _ sarama.ConsumerGroupHandler = (*metricsConsumerGroupHandler)(nil)
-var _ sarama.ConsumerGroupHandler = (*logsConsumerGroupHandler)(nil)
-
-func (c *tracesConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) error {
-	c.readyCloser.Do(func() {
-		close(c.ready)
-	})
-	c.telemetryBuilder.KafkaReceiverPartitionStart.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.Name())))
-	return nil
-}
-
-func (c *tracesConsumerGroupHandler) Cleanup(session sarama.ConsumerGroupSession) error {
-	c.telemetryBuilder.KafkaReceiverPartitionClose.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.Name())))
-	return nil
-}
-
-func (c *tracesConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	c.logger.Info("Starting consumer group", zap.Int32("partition", claim.Partition()))
-	if !c.autocommitEnabled {
-		defer session.Commit()
-	}
-	for {
-		select {
-		case message, ok := <-claim.Messages():
-			if !ok {
-				return nil
-			}
-			c.logger.Debug("Kafka message claimed",
-				zap.String("value", string(message.Value)),
-				zap.Time("timestamp", message.Timestamp),
-				zap.String("topic", message.Topic))
-			if !c.messageMarking.After {
-				session.MarkMessage(message, "")
-			}
-
-			ctx := c.obsrecv.StartTracesOp(session.Context())
-			attrs := attribute.NewSet(
-				attribute.String(attrInstanceName, c.id.String()),
-				attribute.String(attrPartition, strconv.Itoa(int(claim.Partition()))),
+		headerAttrKeys := buildHeaderAttrKeys(config)
+		propagator := traceContextPropagator()
+		return func(ctx context.Context, record *kgo.Record, attrs attribute.Set, stages *partitionTelemetry) error {
+			return processMessage(ctx, record, config, set.Logger, telBldr,
+				&logsHandler{
+					decode:   decode,
+					obsrecv:  obsrecv,
+					consumer: nextConsumer,
+					encoding: config.Logs.Encoding,
+				},
+				attrs,
+				stages,
+				headerAttrKeys,
+				propagator,
 			)
-			c.telemetryBuilder.KafkaReceiverMessages.Add(ctx, 1, metric.WithAttributeSet(attrs))
-			c.telemetryBuilder.KafkaReceiverCurrentOffset.Record(ctx, message.Offset, metric.WithAttributeSet(attrs))
-			c.telemetryBuilder.KafkaReceiverOffsetLag.Record(ctx, claim.HighWaterMarkOffset()-message.Offset-1, metric.WithAttributeSet(attrs))
+		}, nil
+	}
+	return newFranzKafkaConsumer(config, set, config.Logs.Topics, config.Logs.ExcludeTopics, newConsumeMessageFunc)
+}
 
-			traces, err := c.unmarshaler.Unmarshal(message.Value)
-			if err != nil {
-				c.logger.Error("failed to unmarshal message", zap.Error(err))
-				c.telemetryBuilder.KafkaReceiverUnmarshalFailedSpans.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.String())))
-				if c.messageMarking.After && c.messageMarking.OnError {
-					session.MarkMessage(message, "")
-				}
-				return err
-			}
-
-			c.headerExtractor.extractHeadersTraces(traces, message)
-			spanCount := traces.SpanCount()
-			err = c.nextConsumer.ConsumeTraces(session.Context(), traces)
-			c.obsrecv.EndTracesOp(ctx, c.unmarshaler.Encoding(), spanCount, err)
-			if err != nil {
-				if c.messageMarking.After && c.messageMarking.OnError {
-					session.MarkMessage(message, "")
-				}
-				return err
-			}
-			if c.messageMarking.After {
-				session.MarkMessage(message, "")
-			}
-			if !c.autocommitEnabled {
-				session.Commit()
-			}
-
-		// Should return when `session.Context()` is done.
-		// If not, will raise `ErrRebalanceInProgress` or `read tcp <ip>:<port>: i/o timeout` when kafka rebalance. see:
-		// https://github.com/IBM/sarama/issues/1192
-		case <-session.Context().Done():
-			return nil
+func newMetricsReceiver(config *Config, set receiver.Settings, nextConsumer consumer.Metrics) (receiver.Metrics, error) {
+	newConsumeMessageFunc := func(host component.Host,
+		obsrecv *receiverhelper.ObsReport,
+		telBldr *metadata.TelemetryBuilder,
+	) (consumeMessageFunc, error) {
+		decode, err := newMetricsDecoder(config.Metrics.Encoding, set, host)
+		if err != nil {
+			return nil, err
 		}
-	}
-}
 
-func (c *metricsConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) error {
-	c.readyCloser.Do(func() {
-		close(c.ready)
-	})
-	c.telemetryBuilder.KafkaReceiverPartitionStart.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.Name())))
-	return nil
-}
-
-func (c *metricsConsumerGroupHandler) Cleanup(session sarama.ConsumerGroupSession) error {
-	c.telemetryBuilder.KafkaReceiverPartitionClose.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.Name())))
-	return nil
-}
-
-func (c *metricsConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	c.logger.Info("Starting consumer group", zap.Int32("partition", claim.Partition()))
-	if !c.autocommitEnabled {
-		defer session.Commit()
-	}
-	for {
-		select {
-		case message, ok := <-claim.Messages():
-			if !ok {
-				return nil
-			}
-			c.logger.Debug("Kafka message claimed",
-				zap.String("value", string(message.Value)),
-				zap.Time("timestamp", message.Timestamp),
-				zap.String("topic", message.Topic))
-			if !c.messageMarking.After {
-				session.MarkMessage(message, "")
-			}
-
-			ctx := c.obsrecv.StartMetricsOp(session.Context())
-			attrs := attribute.NewSet(
-				attribute.String(attrInstanceName, c.id.String()),
-				attribute.String(attrPartition, strconv.Itoa(int(claim.Partition()))),
+		headerAttrKeys := buildHeaderAttrKeys(config)
+		propagator := traceContextPropagator()
+		return func(ctx context.Context, record *kgo.Record, attrs attribute.Set, stages *partitionTelemetry) error {
+			return processMessage(ctx, record, config, set.Logger, telBldr,
+				&metricsHandler{
+					decode:   decode,
+					obsrecv:  obsrecv,
+					consumer: nextConsumer,
+					encoding: config.Metrics.Encoding,
+				},
+				attrs,
+				stages,
+				headerAttrKeys,
+				propagator,
 			)
-			c.telemetryBuilder.KafkaReceiverMessages.Add(ctx, 1, metric.WithAttributeSet(attrs))
-			c.telemetryBuilder.KafkaReceiverCurrentOffset.Record(ctx, message.Offset, metric.WithAttributeSet(attrs))
-			c.telemetryBuilder.KafkaReceiverOffsetLag.Record(ctx, claim.HighWaterMarkOffset()-message.Offset-1, metric.WithAttributeSet(attrs))
+		}, nil
+	}
+	return newFranzKafkaConsumer(config, set, config.Metrics.Topics, config.Metrics.ExcludeTopics, newConsumeMessageFunc)
+}
 
-			metrics, err := c.unmarshaler.Unmarshal(message.Value)
-			if err != nil {
-				c.logger.Error("failed to unmarshal message", zap.Error(err))
-				c.telemetryBuilder.KafkaReceiverUnmarshalFailedMetricPoints.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.String())))
-				if c.messageMarking.After && c.messageMarking.OnError {
-					session.MarkMessage(message, "")
-				}
-				return err
-			}
-			c.headerExtractor.extractHeadersMetrics(metrics, message)
-
-			dataPointCount := metrics.DataPointCount()
-			err = c.nextConsumer.ConsumeMetrics(session.Context(), metrics)
-			c.obsrecv.EndMetricsOp(ctx, c.unmarshaler.Encoding(), dataPointCount, err)
-			if err != nil {
-				if c.messageMarking.After && c.messageMarking.OnError {
-					session.MarkMessage(message, "")
-				}
-				return err
-			}
-			if c.messageMarking.After {
-				session.MarkMessage(message, "")
-			}
-			if !c.autocommitEnabled {
-				session.Commit()
-			}
-
-		// Should return when `session.Context()` is done.
-		// If not, will raise `ErrRebalanceInProgress` or `read tcp <ip>:<port>: i/o timeout` when kafka rebalance. see:
-		// https://github.com/IBM/sarama/issues/1192
-		case <-session.Context().Done():
-			return nil
+func newTracesReceiver(config *Config, set receiver.Settings, nextConsumer consumer.Traces) (receiver.Traces, error) {
+	consumeFn := func(host component.Host,
+		obsrecv *receiverhelper.ObsReport,
+		telBldr *metadata.TelemetryBuilder,
+	) (consumeMessageFunc, error) {
+		decode, err := newTracesDecoder(config.Traces.Encoding, set, host)
+		if err != nil {
+			return nil, err
 		}
-	}
-}
 
-func (c *logsConsumerGroupHandler) Setup(session sarama.ConsumerGroupSession) error {
-	c.readyCloser.Do(func() {
-		close(c.ready)
-	})
-	c.telemetryBuilder.KafkaReceiverPartitionStart.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.String())))
-	return nil
-}
-
-func (c *logsConsumerGroupHandler) Cleanup(session sarama.ConsumerGroupSession) error {
-	c.telemetryBuilder.KafkaReceiverPartitionClose.Add(session.Context(), 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.String())))
-	return nil
-}
-
-func (c *logsConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	c.logger.Info("Starting consumer group", zap.Int32("partition", claim.Partition()))
-	if !c.autocommitEnabled {
-		defer session.Commit()
-	}
-	for {
-		select {
-		case message, ok := <-claim.Messages():
-			if !ok {
-				return nil
-			}
-			c.logger.Debug("Kafka message claimed",
-				zap.String("value", string(message.Value)),
-				zap.Time("timestamp", message.Timestamp),
-				zap.String("topic", message.Topic))
-			if !c.messageMarking.After {
-				session.MarkMessage(message, "")
-			}
-
-			ctx := c.obsrecv.StartLogsOp(session.Context())
-			attrs := attribute.NewSet(
-				attribute.String(attrInstanceName, c.id.String()),
-				attribute.String(attrPartition, strconv.Itoa(int(claim.Partition()))),
+		headerAttrKeys := buildHeaderAttrKeys(config)
+		propagator := traceContextPropagator()
+		return func(ctx context.Context, record *kgo.Record, attrs attribute.Set, stages *partitionTelemetry) error {
+			return processMessage(ctx, record, config, set.Logger, telBldr,
+				&tracesHandler{
+					decode:   decode,
+					obsrecv:  obsrecv,
+					consumer: nextConsumer,
+					encoding: config.Traces.Encoding,
+				},
+				attrs,
+				stages,
+				headerAttrKeys,
+				propagator,
 			)
-			c.telemetryBuilder.KafkaReceiverMessages.Add(ctx, 1, metric.WithAttributeSet(attrs))
-			c.telemetryBuilder.KafkaReceiverCurrentOffset.Record(ctx, message.Offset, metric.WithAttributeSet(attrs))
-			c.telemetryBuilder.KafkaReceiverOffsetLag.Record(ctx, claim.HighWaterMarkOffset()-message.Offset-1, metric.WithAttributeSet(attrs))
+		}, nil
+	}
+	return newFranzKafkaConsumer(config, set, config.Traces.Topics, config.Traces.ExcludeTopics, consumeFn)
+}
 
-			logs, err := c.unmarshaler.Unmarshal(message.Value)
-			if err != nil {
-				c.logger.Error("failed to unmarshal message", zap.Error(err))
-				c.telemetryBuilder.KafkaReceiverUnmarshalFailedLogRecords.Add(ctx, 1, metric.WithAttributes(attribute.String(attrInstanceName, c.id.String())))
-				if c.messageMarking.After && c.messageMarking.OnError {
-					session.MarkMessage(message, "")
-				}
-				return err
-			}
-			c.headerExtractor.extractHeadersLogs(logs, message)
-			logRecordCount := logs.LogRecordCount()
-			err = c.nextConsumer.ConsumeLogs(session.Context(), logs)
-			c.obsrecv.EndLogsOp(ctx, c.unmarshaler.Encoding(), logRecordCount, err)
-			if err != nil {
-				if c.messageMarking.After && c.messageMarking.OnError {
-					session.MarkMessage(message, "")
-				}
-				return err
-			}
-			if c.messageMarking.After {
-				session.MarkMessage(message, "")
-			}
-			if !c.autocommitEnabled {
-				session.Commit()
-			}
+func newProfilesReceiver(config *Config, set receiver.Settings, nextConsumer xconsumer.Profiles) (xreceiver.Profiles, error) {
+	consumeFn := func(host component.Host,
+		obsrecv *receiverhelper.ObsReport,
+		telBldr *metadata.TelemetryBuilder,
+	) (consumeMessageFunc, error) {
+		decode, err := newProfilesDecoder(config.Profiles.Encoding, set, host)
+		if err != nil {
+			return nil, err
+		}
 
-		// Should return when `session.Context()` is done.
-		// If not, will raise `ErrRebalanceInProgress` or `read tcp <ip>:<port>: i/o timeout` when kafka rebalance. see:
-		// https://github.com/IBM/sarama/issues/1192
-		case <-session.Context().Done():
-			return nil
+		headerAttrKeys := buildHeaderAttrKeys(config)
+		propagator := traceContextPropagator()
+		return func(ctx context.Context, record *kgo.Record, attrs attribute.Set, stages *partitionTelemetry) error {
+			return processMessage(ctx, record, config, set.Logger, telBldr,
+				&profilesHandler{
+					decode:   decode,
+					obsrecv:  obsrecv,
+					consumer: nextConsumer,
+					encoding: config.Profiles.Encoding,
+				},
+				attrs,
+				stages,
+				headerAttrKeys,
+				propagator,
+			)
+		}, nil
+	}
+	return newFranzKafkaConsumer(config, set, config.Profiles.Topics, config.Profiles.ExcludeTopics, consumeFn)
+}
+
+type logsHandler struct {
+	decode   messageDecoder[plog.Logs]
+	obsrecv  *receiverhelper.ObsReport
+	consumer consumer.Logs
+	encoding string
+}
+
+func (h *logsHandler) unmarshalData(ctx context.Context, data []byte) (plog.Logs, int, error) {
+	logs, err := h.decode(ctx, data)
+	if err != nil {
+		return plog.Logs{}, 0, err
+	}
+	return logs, logs.LogRecordCount(), nil
+}
+
+func (h *logsHandler) consumeData(ctx context.Context, data plog.Logs) error {
+	return h.consumer.ConsumeLogs(ctx, data)
+}
+
+func (h *logsHandler) startObsReport(ctx context.Context) context.Context {
+	return h.obsrecv.StartLogsOp(ctx)
+}
+
+func (h *logsHandler) endObsReport(ctx context.Context, n int, err error) {
+	h.obsrecv.EndLogsOp(ctx, h.encoding, n, err)
+}
+
+func (*logsHandler) getResources(data plog.Logs) iter.Seq[pcommon.Resource] {
+	return func(yield func(pcommon.Resource) bool) {
+		for _, rm := range data.ResourceLogs().All() {
+			if !yield(rm.Resource()) {
+				return
+			}
 		}
 	}
 }
 
-func toSaramaInitialOffset(initialOffset string) (int64, error) {
-	switch initialOffset {
-	case offsetEarliest:
-		return sarama.OffsetOldest, nil
-	case offsetLatest:
-		fallthrough
-	case "":
-		return sarama.OffsetNewest, nil
-	default:
-		return 0, errInvalidInitialOffset
+func (*logsHandler) getUnmarshalFailureCounter(telBldr *metadata.TelemetryBuilder) metric.Int64Counter {
+	return telBldr.KafkaReceiverUnmarshalFailedLogRecords
+}
+
+type metricsHandler struct {
+	decode   messageDecoder[pmetric.Metrics]
+	obsrecv  *receiverhelper.ObsReport
+	consumer consumer.Metrics
+	encoding string
+}
+
+func (h *metricsHandler) unmarshalData(ctx context.Context, data []byte) (pmetric.Metrics, int, error) {
+	metrics, err := h.decode(ctx, data)
+	if err != nil {
+		return pmetric.Metrics{}, 0, err
 	}
+	return metrics, metrics.DataPointCount(), nil
+}
+
+func (h *metricsHandler) consumeData(ctx context.Context, data pmetric.Metrics) error {
+	return h.consumer.ConsumeMetrics(ctx, data)
+}
+
+func (h *metricsHandler) startObsReport(ctx context.Context) context.Context {
+	return h.obsrecv.StartMetricsOp(ctx)
+}
+
+func (h *metricsHandler) endObsReport(ctx context.Context, n int, err error) {
+	h.obsrecv.EndMetricsOp(ctx, h.encoding, n, err)
+}
+
+func (*metricsHandler) getResources(data pmetric.Metrics) iter.Seq[pcommon.Resource] {
+	return func(yield func(pcommon.Resource) bool) {
+		for _, rm := range data.ResourceMetrics().All() {
+			if !yield(rm.Resource()) {
+				return
+			}
+		}
+	}
+}
+
+func (*metricsHandler) getUnmarshalFailureCounter(telBldr *metadata.TelemetryBuilder) metric.Int64Counter {
+	return telBldr.KafkaReceiverUnmarshalFailedMetricPoints
+}
+
+type tracesHandler struct {
+	decode   messageDecoder[ptrace.Traces]
+	obsrecv  *receiverhelper.ObsReport
+	consumer consumer.Traces
+	encoding string
+}
+
+func (h *tracesHandler) unmarshalData(ctx context.Context, data []byte) (ptrace.Traces, int, error) {
+	traces, err := h.decode(ctx, data)
+	if err != nil {
+		return ptrace.Traces{}, 0, err
+	}
+	return traces, traces.SpanCount(), nil
+}
+
+func (h *tracesHandler) consumeData(ctx context.Context, data ptrace.Traces) error {
+	return h.consumer.ConsumeTraces(ctx, data)
+}
+
+func (h *tracesHandler) startObsReport(ctx context.Context) context.Context {
+	return h.obsrecv.StartTracesOp(ctx)
+}
+
+func (h *tracesHandler) endObsReport(ctx context.Context, n int, err error) {
+	h.obsrecv.EndTracesOp(ctx, h.encoding, n, err)
+}
+
+func (*tracesHandler) getResources(data ptrace.Traces) iter.Seq[pcommon.Resource] {
+	return func(yield func(pcommon.Resource) bool) {
+		for _, rm := range data.ResourceSpans().All() {
+			if !yield(rm.Resource()) {
+				return
+			}
+		}
+	}
+}
+
+func (*tracesHandler) getUnmarshalFailureCounter(telBldr *metadata.TelemetryBuilder) metric.Int64Counter {
+	return telBldr.KafkaReceiverUnmarshalFailedSpans
+}
+
+type profilesHandler struct {
+	decode   messageDecoder[pprofile.Profiles]
+	obsrecv  *receiverhelper.ObsReport
+	consumer xconsumer.Profiles
+	encoding string
+}
+
+func (h *profilesHandler) unmarshalData(ctx context.Context, data []byte) (pprofile.Profiles, int, error) {
+	profiles, err := h.decode(ctx, data)
+	if err != nil {
+		return pprofile.Profiles{}, 0, err
+	}
+	return profiles, profiles.SampleCount(), nil
+}
+
+func (h *profilesHandler) consumeData(ctx context.Context, data pprofile.Profiles) error {
+	return h.consumer.ConsumeProfiles(ctx, data)
+}
+
+func (h *profilesHandler) startObsReport(ctx context.Context) context.Context {
+	return h.obsrecv.StartProfilesOp(ctx)
+}
+
+func (h *profilesHandler) endObsReport(ctx context.Context, n int, err error) {
+	h.obsrecv.EndProfilesOp(ctx, h.encoding, n, err)
+}
+
+func (*profilesHandler) getResources(data pprofile.Profiles) iter.Seq[pcommon.Resource] {
+	return func(yield func(pcommon.Resource) bool) {
+		for _, rm := range data.ResourceProfiles().All() {
+			if !yield(rm.Resource()) {
+				return
+			}
+		}
+	}
+}
+
+func (*profilesHandler) getUnmarshalFailureCounter(telBldr *metadata.TelemetryBuilder) metric.Int64Counter {
+	return telBldr.KafkaReceiverUnmarshalFailedProfiles
+}
+
+// processMessage is a generic function that processes a Kafka record (*kgo.Record) using a messageHandler
+func processMessage[T plog.Logs | pmetric.Metrics | ptrace.Traces | pprofile.Profiles](
+	ctx context.Context,
+	record *kgo.Record,
+	config *Config,
+	logger *zap.Logger,
+	telBldr *metadata.TelemetryBuilder,
+	handler messageHandler[T],
+	attrs attribute.Set,
+	stages *partitionTelemetry,
+	headerAttrKeys map[string]string,
+	propagator propagation.TextMapPropagator,
+) error {
+	if logger.Core().Enabled(zap.DebugLevel) {
+		logger.Debug("kafka message received",
+			zap.String("value", string(record.Value)),
+			zap.Time("timestamp", record.Timestamp),
+			zap.String("topic", record.Topic),
+			zap.Int32("partition", record.Partition),
+			zap.Int64("offset", record.Offset),
+		)
+	}
+
+	ctx = contextWithMetadata(ctx, record)
+	if propagator != nil {
+		ctx = propagator.Extract(ctx, (*kafka.HeaderCarrier)(&record.Headers))
+	}
+
+	obsCtx := handler.startObsReport(ctx)
+	stageStart := time.Now()
+	data, n, err := handler.unmarshalData(obsCtx, record.Value)
+	if stages != nil {
+		telBldr.KafkaReceiverRecordProcessingDuration.Record(ctx, time.Since(stageStart).Seconds(),
+			stages.decodeOptions[:]...)
+	}
+	if err != nil {
+		handler.getUnmarshalFailureCounter(telBldr).Add(ctx, 1, metric.WithAttributeSet(attrs))
+		logger.Error("failed to unmarshal message", zap.Error(err))
+		handler.endObsReport(obsCtx, n, err)
+		// Return permanent error for unmarshalling failures
+		return consumererror.NewPermanent(err)
+	}
+
+	// Add resource attributes from headers if configured
+	if config.HeaderExtraction.ExtractHeaders {
+		for key, value := range getMessageHeaderResourceAttributes(
+			record.Headers, headerAttrKeys,
+		) {
+			for resource := range handler.getResources(data) {
+				resource.Attributes().PutStr(key, value)
+			}
+		}
+	}
+
+	stageStart = time.Now()
+	err = handler.consumeData(obsCtx, data)
+	if stages != nil {
+		telBldr.KafkaReceiverRecordProcessingDuration.Record(ctx, time.Since(stageStart).Seconds(),
+			stages.consumeOptions[:]...)
+	}
+	handler.endObsReport(obsCtx, n, err)
+	return err
+}
+
+func getMessageHeaderResourceAttributes(headers []kgo.RecordHeader, headerKeys map[string]string) iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		for rawKey, attrKey := range headerKeys {
+			for _, h := range headers {
+				if h.Key == rawKey {
+					if !yield(attrKey, string(h.Value)) {
+						return
+					}
+					break
+				}
+			}
+		}
+	}
+}
+
+// buildHeaderAttrKeys pre-computes the mapping from raw header names to their
+// "kafka.header." prefixed attribute keys. Returns nil when header extraction
+// is disabled.
+func buildHeaderAttrKeys(config *Config) map[string]string {
+	if !config.HeaderExtraction.ExtractHeaders {
+		return nil
+	}
+	m := make(map[string]string, len(config.HeaderExtraction.Headers))
+	for _, h := range config.HeaderExtraction.Headers {
+		m[h] = "kafka.header." + h
+	}
+	return m
+}
+
+func newExponentialBackOff(config configretry.BackOffConfig) *backoff.ExponentialBackOff {
+	if !config.Enabled {
+		return nil
+	}
+	backOff := backoff.NewExponentialBackOff()
+	backOff.InitialInterval = config.InitialInterval
+	backOff.RandomizationFactor = config.RandomizationFactor
+	backOff.Multiplier = config.Multiplier
+	backOff.MaxInterval = config.MaxInterval
+	backOff.MaxElapsedTime = config.MaxElapsedTime
+	backOff.Reset()
+	return backOff
+}
+
+func traceContextPropagator() propagation.TextMapPropagator {
+	propagator := otel.GetTextMapPropagator()
+	if len(propagator.Fields()) == 0 {
+		return nil
+	}
+	return propagator
+}
+
+func contextWithMetadata(ctx context.Context, record *kgo.Record) context.Context {
+	m := map[string][]string{
+		"kafka.topic":     {record.Topic},
+		"kafka.partition": {strconv.FormatInt(int64(record.Partition), 10)},
+		"kafka.offset":    {strconv.FormatInt(record.Offset, 10)},
+	}
+	for _, h := range record.Headers {
+		m[h.Key] = append(m[h.Key], string(h.Value))
+	}
+	return client.NewContext(ctx, client.Info{Metadata: client.NewMetadata(m)})
 }

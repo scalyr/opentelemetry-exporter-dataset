@@ -7,10 +7,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"go.opentelemetry.io/collector/pdata/pcommon"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/awsxrayexporter/internal/metadata"
 	awsxray "github.com/open-telemetry/opentelemetry-collector-contrib/internal/aws/xray"
 )
 
@@ -56,107 +57,107 @@ func makeAws(attributes map[string]pcommon.Value, resource pcommon.Resource, log
 	)
 
 	filtered := make(map[string]pcommon.Value)
-	resource.Attributes().Range(func(key string, value pcommon.Value) bool {
+	for key, value := range resource.Attributes().All() {
 		switch key {
-		case conventions.AttributeCloudProvider:
+		case string(conventions.CloudProviderKey):
 			cloud = value.Str()
-		case conventions.AttributeCloudPlatform:
+		case string(conventions.CloudPlatformKey):
 			service = value.Str()
-		case conventions.AttributeCloudAccountID:
+		case string(conventions.CloudAccountIDKey):
 			account = value.Str()
-		case conventions.AttributeCloudAvailabilityZone:
+		case string(conventions.CloudAvailabilityZoneKey):
 			zone = value.Str()
-		case conventions.AttributeHostID:
+		case string(conventions.HostIDKey):
 			hostID = value.Str()
-		case conventions.AttributeHostType:
+		case string(conventions.HostTypeKey):
 			hostType = value.Str()
-		case conventions.AttributeHostImageID:
+		case string(conventions.HostImageIDKey):
 			amiID = value.Str()
-		case conventions.AttributeContainerName:
+		case string(conventions.ContainerNameKey):
 			if container == "" {
 				container = value.Str()
 			}
-		case conventions.AttributeK8SPodName:
+		case string(conventions.K8SPodNameKey):
 			podUID = value.Str()
-		case conventions.AttributeServiceNamespace:
+		case string(conventions.ServiceNamespaceKey):
 			namespace = value.Str()
-		case conventions.AttributeServiceInstanceID:
+		case string(conventions.ServiceInstanceIDKey):
 			deployID = value.Str()
-		case conventions.AttributeServiceVersion:
+		case string(conventions.ServiceVersionKey):
 			versionLabel = value.Str()
-		case conventions.AttributeTelemetrySDKName:
+		case string(conventions.TelemetrySDKNameKey):
 			sdkName = value.Str()
-		case conventions.AttributeTelemetrySDKLanguage:
+		case string(conventions.TelemetrySDKLanguageKey):
 			sdkLanguage = value.Str()
-		case conventions.AttributeTelemetrySDKVersion:
+		case string(conventions.TelemetrySDKVersionKey):
 			sdkVersion = value.Str()
-		case conventions.AttributeTelemetryAutoVersion:
+		case "telemetry.auto.version", string(conventions.TelemetryDistroVersionKey):
 			autoVersion = value.Str()
-		case conventions.AttributeContainerID:
+		case string(conventions.ContainerIDKey):
 			containerID = value.Str()
-		case conventions.AttributeK8SClusterName:
+		case string(conventions.K8SClusterNameKey):
 			clusterName = value.Str()
-		case conventions.AttributeAWSECSClusterARN:
+		case string(conventions.AWSECSClusterARNKey):
 			clusterArn = value.Str()
-		case conventions.AttributeAWSECSContainerARN:
+		case string(conventions.AWSECSContainerARNKey):
 			containerArn = value.Str()
-		case conventions.AttributeAWSECSTaskARN:
+		case string(conventions.AWSECSTaskARNKey):
 			taskArn = value.Str()
-		case conventions.AttributeAWSECSTaskFamily:
+		case string(conventions.AWSECSTaskFamilyKey):
 			taskFamily = value.Str()
-		case conventions.AttributeAWSECSLaunchtype:
+		case string(conventions.AWSECSLaunchtypeKey):
 			launchType = value.Str()
-		case conventions.AttributeAWSLogGroupNames:
+		case string(conventions.AWSLogGroupNamesKey):
 			logGroups = normalizeToSlice(value)
-		case conventions.AttributeAWSLogGroupARNs:
+		case string(conventions.AWSLogGroupARNsKey):
 			logGroupArns = normalizeToSlice(value)
 		}
-		return true
-	})
+	}
 
 	if awsOperation, ok := attributes[awsxray.AWSOperationAttribute]; ok {
 		operation = awsOperation.Str()
-	} else if rpcMethod, ok := attributes[conventions.AttributeRPCMethod]; ok {
+	} else if rpcMethod, ok := attributes[string(conventions.RPCMethodKey)]; ok {
 		operation = rpcMethod.Str()
 	}
 
 	for key, value := range attributes {
 		switch key {
-		case conventions.AttributeRPCMethod:
-			// Determinstically handled with if else above
+		case string(conventions.RPCMethodKey):
+			// Deterministically handled with if else above
 		case awsxray.AWSOperationAttribute:
-			// Determinstically handled with if else above
+			// Deterministically handled with if else above
 		case awsxray.AWSAccountAttribute:
 			if value.Type() != pcommon.ValueTypeEmpty {
 				account = value.Str()
 			}
 		case awsxray.AWSRegionAttribute:
 			remoteRegion = value.Str()
-		case awsxray.AWSRequestIDAttribute:
-			fallthrough
-		case awsxray.AWSRequestIDAttribute2:
+		case awsxray.AWSRequestIDAttribute,
+			awsxray.AWSRequestIDAttribute2:
 			requestID = value.Str()
-		case awsxray.AWSQueueURLAttribute:
-			fallthrough
-		case awsxray.AWSQueueURLAttribute2:
+		case awsxray.AWSQueueURLAttribute,
+			awsxray.AWSQueueURLAttribute2,
+			string(conventions.AWSSQSQueueURLKey):
 			queueURL = value.Str()
-		case awsxray.AWSTableNameAttribute:
-			fallthrough
-		case awsxray.AWSTableNameAttribute2:
+		case awsxray.AWSTableNameAttribute,
+			awsxray.AWSTableNameAttribute2:
 			tableName = value.Str()
 		default:
 			filtered[key] = value
 		}
 	}
-	if cloud != conventions.AttributeCloudProviderAWS && cloud != "" {
+	if cloud != conventions.CloudProviderAWS.Value.AsString() && cloud != "" {
 		return filtered, nil // not AWS so return nil
 	}
 
 	// Favor Semantic Conventions for specific SQS and DynamoDB attributes.
-	if value, ok := attributes[conventions.AttributeMessagingURL]; ok {
-		queueURL = value.Str()
+	// TODO: Remove "messaging.url" fallback when exporter.awsxray.DontEmitV0HTTPNetworkConventions is removed.
+	if !metadata.ExporterAwsxrayDontEmitV0HTTPNetworkConventionsFeatureGate.IsEnabled() {
+		if value, ok := attributes["messaging.url"]; ok {
+			queueURL = value.Str()
+		}
 	}
-	if value, ok := attributes[conventions.AttributeAWSDynamoDBTableNames]; ok {
+	if value, ok := attributes[string(conventions.AWSDynamoDBTableNamesKey)]; ok {
 		switch value.Type() {
 		case pcommon.ValueTypeSlice:
 			if value.Slice().Len() == 1 {
@@ -176,7 +177,7 @@ func makeAws(attributes map[string]pcommon.Value, resource pcommon.Resource, log
 	// EC2 - add ec2 metadata to xray request if
 	//       1. cloud.platfrom is set to "aws_ec2" or
 	//       2. there is an non-blank host/instance id found
-	if service == conventions.AttributeCloudPlatformAWSEC2 || hostID != "" {
+	if service == conventions.CloudPlatformAWSEC2.Value.AsString() || hostID != "" {
 		ec2 = &awsxray.EC2Metadata{
 			InstanceID:       awsxray.String(hostID),
 			AvailabilityZone: awsxray.String(zone),
@@ -186,7 +187,7 @@ func makeAws(attributes map[string]pcommon.Value, resource pcommon.Resource, log
 	}
 
 	// ECS
-	if service == conventions.AttributeCloudPlatformAWSECS {
+	if service == conventions.CloudPlatformAWSECS.Value.AsString() {
 		ecs = &awsxray.ECSMetadata{
 			ContainerName:    awsxray.String(container),
 			ContainerID:      awsxray.String(containerID),
@@ -200,7 +201,7 @@ func makeAws(attributes map[string]pcommon.Value, resource pcommon.Resource, log
 	}
 
 	// Beanstalk
-	if service == conventions.AttributeCloudPlatformAWSElasticBeanstalk && deployID != "" {
+	if service == conventions.CloudPlatformAWSElasticBeanstalk.Value.AsString() && deployID != "" {
 		deployNum, err := strconv.ParseInt(deployID, 10, 64)
 		if err != nil {
 			deployNum = 0
@@ -213,7 +214,7 @@ func makeAws(attributes map[string]pcommon.Value, resource pcommon.Resource, log
 	}
 
 	// EKS or native Kubernetes
-	if service == conventions.AttributeCloudPlatformAWSEKS || clusterName != "" {
+	if service == conventions.CloudPlatformAWSEKS.Value.AsString() || clusterName != "" {
 		eks = &awsxray.EKSMetadata{
 			ClusterName: awsxray.String(clusterName),
 			Pod:         awsxray.String(podUID),
@@ -230,7 +231,7 @@ func makeAws(attributes map[string]pcommon.Value, resource pcommon.Resource, log
 	case logGroups != (pcommon.Slice{}) && logGroups.Len() > 0:
 		cwl = getLogGroupMetadata(logGroups, false)
 	case logGroupNames != nil:
-		var configSlice = pcommon.NewSlice()
+		configSlice := pcommon.NewSlice()
 		configSlice.EnsureCapacity(len(logGroupNames))
 
 		for _, s := range logGroupNames {

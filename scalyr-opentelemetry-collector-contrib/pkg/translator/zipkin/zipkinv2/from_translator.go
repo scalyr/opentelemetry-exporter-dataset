@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"strconv"
 	"time"
@@ -14,11 +15,15 @@ import (
 	zipkinmodel "github.com/openzipkin/zipkin-go/model"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	conventionsv118 "go.opentelemetry.io/otel/semconv/v1.18.0"
+	conventionsv125 "go.opentelemetry.io/otel/semconv/v1.25.0"
+	conventionsv138 "go.opentelemetry.io/otel/semconv/v1.38.0"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/idutils"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/tracetranslator"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/traceutil"
+	idutils "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/core/xidutils"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/zipkin/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/zipkin/internal/zipkin"
 )
 
@@ -27,16 +32,14 @@ const (
 	spanLinkDataFormat  = "%s|%s|%s|%s|%d"
 )
 
-var (
-	sampled = true
-)
+var sampled = true
 
 // FromTranslator converts from pdata to Zipkin data model.
 type FromTranslator struct{}
 
 // FromTraces translates internal trace data into Zipkin v2 spans.
 // Returns a slice of Zipkin SpanModel's.
-func (t FromTranslator) FromTraces(td ptrace.Traces) ([]*zipkinmodel.SpanModel, error) {
+func (FromTranslator) FromTraces(td ptrace.Traces) ([]*zipkinmodel.SpanModel, error) {
 	resourceSpans := td.ResourceSpans()
 	if resourceSpans.Len() == 0 {
 		return nil, nil
@@ -85,11 +88,26 @@ func resourceSpansToZipkinSpans(rs ptrace.ResourceSpans, estSpanCount int) ([]*z
 }
 
 func extractScopeTags(il pcommon.InstrumentationScope, zTags map[string]string) {
+	attrs := il.Attributes()
+	for k, v := range attrs.All() {
+		zTags[k] = v.AsString()
+	}
+
 	if ilName := il.Name(); ilName != "" {
-		zTags[conventions.OtelLibraryName] = ilName
+		if !metadata.PkgTranslatorZipkinDontEmitV0ScopeConventionsFeatureGate.IsEnabled() {
+			zTags[string(conventionsv125.OTelLibraryNameKey)] = ilName
+		}
+		if metadata.PkgTranslatorZipkinEmitV1ScopeConventionsFeatureGate.IsEnabled() {
+			zTags[string(conventions.OTelScopeNameKey)] = ilName
+		}
 	}
 	if ilVer := il.Version(); ilVer != "" {
-		zTags[conventions.OtelLibraryVersion] = ilVer
+		if !metadata.PkgTranslatorZipkinDontEmitV0ScopeConventionsFeatureGate.IsEnabled() {
+			zTags[string(conventionsv125.OTelLibraryVersionKey)] = ilVer
+		}
+		if metadata.PkgTranslatorZipkinEmitV1ScopeConventionsFeatureGate.IsEnabled() {
+			zTags[string(conventions.OTelScopeVersionKey)] = ilVer
+		}
 	}
 }
 
@@ -98,7 +116,6 @@ func spanToZipkinSpan(
 	localServiceName string,
 	zTags map[string]string,
 ) (*zipkinmodel.SpanModel, error) {
-
 	tags := aggregateSpanTags(span, zTags)
 
 	zs := &zipkinmodel.SpanModel{}
@@ -179,22 +196,25 @@ func populateStatus(status ptrace.Status, zs *zipkinmodel.SpanModel, tags map[st
 		return
 	}
 
-	tags[conventions.OtelStatusCode] = traceutil.StatusCodeStr(status.Code())
+	tags[string(conventions.OTelStatusCodeKey)] = traceutil.StatusCodeStr(status.Code())
 	if status.Message() != "" {
-		tags[conventions.OtelStatusDescription] = status.Message()
+		tags[string(conventions.OTelStatusDescriptionKey)] = status.Message()
 		zs.Err = fmt.Errorf("%s", status.Message())
 	}
 }
 
 func aggregateSpanTags(span ptrace.Span, zTags map[string]string) map[string]string {
 	tags := make(map[string]string)
-	for key, val := range zTags {
-		tags[key] = val
-	}
+	maps.Copy(tags, zTags)
 	spanTags := attributeMapToStringMap(span.Attributes())
-	for key, val := range spanTags {
-		tags[key] = val
+	maps.Copy(tags, spanTags)
+
+	if val, ok := tags[string(conventions.HTTPResponseStatusCodeKey)]; ok {
+		if _, ok2 := tags[string(conventionsv125.HTTPStatusCodeKey)]; !ok2 {
+			tags[string(conventionsv125.HTTPStatusCodeKey)] = val
+		}
 	}
+
 	return tags
 }
 
@@ -240,11 +260,10 @@ func spanLinksToZipkinTags(links ptrace.SpanLinkSlice, zTags map[string]string) 
 }
 
 func attributeMapToStringMap(attrMap pcommon.Map) map[string]string {
-	rawMap := make(map[string]string)
-	attrMap.Range(func(k string, v pcommon.Value) bool {
+	rawMap := make(map[string]string, attrMap.Len())
+	for k, v := range attrMap.All() {
 		rawMap[k] = v.AsString()
-		return true
-	})
+	}
 	return rawMap
 }
 
@@ -259,16 +278,35 @@ func removeRedundantTags(redundantKeys map[string]bool, zTags map[string]string)
 func resourceToZipkinEndpointServiceNameAndAttributeMap(
 	resource pcommon.Resource,
 ) (serviceName string, zTags map[string]string) {
-	zTags = make(map[string]string)
 	attrs := resource.Attributes()
+	zTags = make(map[string]string, attrs.Len())
 	if attrs.Len() == 0 {
 		return tracetranslator.ResourceNoServiceName, zTags
 	}
 
-	attrs.Range(func(k string, v pcommon.Value) bool {
+	for k, v := range attrs.All() {
 		zTags[k] = v.AsString()
-		return true
-	})
+	}
+
+	if val, ok := zTags[string(conventions.CloudResourceIDKey)]; ok {
+		if !metadata.PkgTranslatorZipkinDontEmitV0CloudResourceConventionsFeatureGate.IsEnabled() {
+			if _, ok2 := zTags[string(conventionsv118.FaaSIDKey)]; !ok2 {
+				zTags[string(conventionsv118.FaaSIDKey)] = val
+			}
+		}
+		if !metadata.PkgTranslatorZipkinEmitV1CloudResourceConventionsFeatureGate.IsEnabled() {
+			delete(zTags, string(conventions.CloudResourceIDKey))
+		}
+	} else if val, ok := zTags[string(conventionsv118.FaaSIDKey)]; ok {
+		if metadata.PkgTranslatorZipkinEmitV1CloudResourceConventionsFeatureGate.IsEnabled() {
+			if _, ok2 := zTags[string(conventions.CloudResourceIDKey)]; !ok2 {
+				zTags[string(conventions.CloudResourceIDKey)] = val
+			}
+		}
+		if metadata.PkgTranslatorZipkinDontEmitV0CloudResourceConventionsFeatureGate.IsEnabled() {
+			delete(zTags, string(conventionsv118.FaaSIDKey))
+		}
+	}
 
 	serviceName = extractZipkinServiceName(zTags)
 	return serviceName, zTags
@@ -276,21 +314,21 @@ func resourceToZipkinEndpointServiceNameAndAttributeMap(
 
 func extractZipkinServiceName(zTags map[string]string) string {
 	var serviceName string
-	if sn, ok := zTags[conventions.AttributeServiceName]; ok {
+	if sn, ok := zTags[string(conventions.ServiceNameKey)]; ok {
 		serviceName = sn
-		delete(zTags, conventions.AttributeServiceName)
-	} else if fn, ok := zTags[conventions.AttributeFaaSName]; ok {
+		delete(zTags, string(conventions.ServiceNameKey))
+	} else if fn, ok := zTags[string(conventions.FaaSNameKey)]; ok {
 		serviceName = fn
-		delete(zTags, conventions.AttributeFaaSName)
-		zTags[zipkin.TagServiceNameSource] = conventions.AttributeFaaSName
-	} else if fn, ok := zTags[conventions.AttributeK8SDeploymentName]; ok {
+		delete(zTags, string(conventions.FaaSNameKey))
+		zTags[zipkin.TagServiceNameSource] = string(conventions.FaaSNameKey)
+	} else if fn, ok := zTags[string(conventions.K8SDeploymentNameKey)]; ok {
 		serviceName = fn
-		delete(zTags, conventions.AttributeK8SDeploymentName)
-		zTags[zipkin.TagServiceNameSource] = conventions.AttributeK8SDeploymentName
-	} else if fn, ok := zTags[conventions.AttributeProcessExecutableName]; ok {
+		delete(zTags, string(conventions.K8SDeploymentNameKey))
+		zTags[zipkin.TagServiceNameSource] = string(conventions.K8SDeploymentNameKey)
+	} else if fn, ok := zTags[string(conventions.ProcessExecutableNameKey)]; ok {
 		serviceName = fn
-		delete(zTags, conventions.AttributeProcessExecutableName)
-		zTags[zipkin.TagServiceNameSource] = conventions.AttributeProcessExecutableName
+		delete(zTags, string(conventions.ProcessExecutableNameKey))
+		zTags[zipkin.TagServiceNameSource] = string(conventions.ProcessExecutableNameKey)
 	} else {
 		serviceName = tracetranslator.ResourceNoServiceName
 	}
@@ -318,18 +356,22 @@ func zipkinEndpointFromTags(
 	remoteEndpoint bool,
 	redundantKeys map[string]bool,
 ) (endpoint *zipkinmodel.Endpoint) {
-
 	serviceName := localServiceName
-	if peerSvc, ok := zTags[conventions.AttributePeerService]; ok && remoteEndpoint {
-		serviceName = peerSvc
-		redundantKeys[conventions.AttributePeerService] = true
+	if remoteEndpoint {
+		if peerSvc, ok := zTags[string(conventions.ServicePeerNameKey)]; ok {
+			serviceName = peerSvc
+			redundantKeys[string(conventions.ServicePeerNameKey)] = true
+		} else if peerSvc, ok := zTags[string(conventionsv138.PeerServiceKey)]; ok {
+			serviceName = peerSvc
+			redundantKeys[string(conventionsv138.PeerServiceKey)] = true
+		}
 	}
 
 	var ipKey, portKey string
 	if remoteEndpoint {
-		ipKey, portKey = conventions.AttributeNetPeerIP, conventions.AttributeNetPeerPort
+		ipKey, portKey = string(conventions.NetworkPeerAddressKey), string(conventionsv125.NetPeerPortKey)
 	} else {
-		ipKey, portKey = conventions.AttributeNetHostIP, conventions.AttributeNetHostPort
+		ipKey, portKey = string(conventions.NetworkLocalAddressKey), string(conventionsv125.NetHostPortKey)
 	}
 
 	var ip net.IP

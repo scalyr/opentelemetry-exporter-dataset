@@ -90,7 +90,7 @@ func (tc *tracestateCarrier) clearThreshold() {
 
 func (tc *tracestateCarrier) reserialize() error {
 	var w strings.Builder
-	err := tc.W3CTraceState.Serialize(&w)
+	err := tc.Serialize(&w)
 	if err == nil {
 		tc.span.TraceState().FromRaw(w.String())
 	}
@@ -111,13 +111,14 @@ func newTracesProcessor(ctx context.Context, set processor.Settings, cfg *Config
 		logger:           set.Logger,
 		telemetryBuilder: telemetryBuilder,
 	}
-	return processorhelper.NewTracesProcessor(
+	return processorhelper.NewTraces(
 		ctx,
 		set,
 		cfg,
 		nextConsumer,
 		tp.processTraces,
-		processorhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}))
+		processorhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
+	)
 }
 
 func (th *hashingSampler) randomnessFromSpan(s ptrace.Span) (randomnessNamer, samplingCarrier, error) {
@@ -148,7 +149,7 @@ func (th *hashingSampler) randomnessFromSpan(s ptrace.Span) (randomnessNamer, sa
 	return rnd, tsc, err
 }
 
-func (ctc *consistentTracestateCommon) randomnessFromSpan(s ptrace.Span) (randomnessNamer, samplingCarrier, error) {
+func (*consistentTracestateCommon) randomnessFromSpan(s ptrace.Span) (randomnessNamer, samplingCarrier, error) {
 	rnd := newMissingRandomnessMethod()
 	tsc, err := newTracestateCarrier(s)
 	if err != nil {
@@ -163,7 +164,7 @@ func (ctc *consistentTracestateCommon) randomnessFromSpan(s ptrace.Span) (random
 	return rnd, tsc, err
 }
 
-func (th *neverSampler) randomnessFromSpan(span ptrace.Span) (randomnessNamer, samplingCarrier, error) {
+func (*neverSampler) randomnessFromSpan(span ptrace.Span) (randomnessNamer, samplingCarrier, error) {
 	// We return a fake randomness value, since it will not be used.
 	// This avoids a consistency check error for missing randomness.
 	tsc, err := newTracestateCarrier(span)
@@ -184,6 +185,7 @@ func (tp *traceProcessor) processTraces(ctx context.Context, td ptrace.Traces) (
 					"traces sampler",
 					tp.logger,
 					tp.telemetryBuilder.ProcessorProbabilisticSamplerCountTracesSampled,
+					tp.telemetryBuilder.ProcessorProbabilisticSamplerCountSpansProcessed,
 				)
 			})
 			// Filter out empty ScopeMetrics
@@ -198,7 +200,7 @@ func (tp *traceProcessor) processTraces(ctx context.Context, td ptrace.Traces) (
 	return td, nil
 }
 
-func (tp *traceProcessor) priorityFunc(s ptrace.Span, rnd randomnessNamer, threshold sampling.Threshold) (randomnessNamer, sampling.Threshold) {
+func (*traceProcessor) priorityFunc(s ptrace.Span, rnd randomnessNamer, threshold sampling.Threshold) (randomnessNamer, sampling.Threshold) {
 	switch parseSpanSamplingPriority(s) {
 	case doNotSampleSpan:
 		// OpenTracing mentions this as a "hint". We take a stronger

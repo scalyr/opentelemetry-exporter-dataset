@@ -16,7 +16,7 @@ import (
 )
 
 type dbClient interface {
-	metricRows(ctx context.Context) ([]metricRow, error)
+	metricRows(ctx context.Context, args ...any) ([]metricRow, error)
 }
 
 type metricRow map[string]string
@@ -35,11 +35,12 @@ func newDbClient(db *sql.DB, sql string, logger *zap.Logger) dbClient {
 	}
 }
 
-func (cl dbSQLClient) metricRows(ctx context.Context) ([]metricRow, error) {
-	sqlRows, err := cl.db.QueryContext(ctx, cl.sql)
+func (cl dbSQLClient) metricRows(ctx context.Context, args ...any) ([]metricRow, error) {
+	sqlRows, err := cl.db.QueryContext(ctx, cl.sql, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer sqlRows.Close()
 	var out []metricRow
 	row := reusableRow{
 		attrs: map[string]func() string{},
@@ -72,6 +73,9 @@ func (cl dbSQLClient) metricRows(ctx context.Context) ([]metricRow, error) {
 			return nil, err
 		}
 		out = append(out, row.toMetricRow())
+	}
+	if err := sqlRows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

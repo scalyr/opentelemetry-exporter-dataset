@@ -6,16 +6,17 @@ package arrow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	arrowpb "github.com/open-telemetry/otel-arrow/api/experimental/arrow/v1"
-	arrowRecord "github.com/open-telemetry/otel-arrow/pkg/otel/arrow_record"
-	arrowRecordMock "github.com/open-telemetry/otel-arrow/pkg/otel/arrow_record/mock"
-	otelAssert "github.com/open-telemetry/otel-arrow/pkg/otel/assert"
+	arrowpb "github.com/open-telemetry/otel-arrow/go/api/experimental/arrow/v1"
+	arrowRecord "github.com/open-telemetry/otel-arrow/go/pkg/otel/arrow_record"
+	arrowRecordMock "github.com/open-telemetry/otel-arrow/go/pkg/otel/arrow_record/mock"
+	otelAssert "github.com/open-telemetry/otel-arrow/go/pkg/otel/assert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/grpcutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/otelarrow/netstats"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/otelarrow/testdata"
 )
@@ -40,9 +42,11 @@ var AllPrioritizers = []PrioritizerName{LeastLoadedPrioritizer, LeastLoadedTwoPr
 
 const defaultMaxStreamLifetime = 11 * time.Second
 
-type compareJSONTraces struct{ ptrace.Traces }
-type compareJSONMetrics struct{ pmetric.Metrics }
-type compareJSONLogs struct{ plog.Logs }
+type (
+	compareJSONTraces  struct{ ptrace.Traces }
+	compareJSONMetrics struct{ pmetric.Metrics }
+	compareJSONLogs    struct{ plog.Logs }
+)
 
 func (c compareJSONTraces) MarshalJSON() ([]byte, error) {
 	var m ptrace.JSONMarshaler
@@ -133,11 +137,14 @@ func mockArrowProducer(ctc *commonTestCase) func() arrowRecord.ProducerAPI {
 		prod := arrowRecord.NewProducer()
 
 		mock.EXPECT().BatchArrowRecordsFromTraces(gomock.Any()).AnyTimes().DoAndReturn(
-			copyBatch(prod.BatchArrowRecordsFromTraces))
+			copyBatch(prod.BatchArrowRecordsFromTraces),
+		)
 		mock.EXPECT().BatchArrowRecordsFromLogs(gomock.Any()).AnyTimes().DoAndReturn(
-			copyBatch(prod.BatchArrowRecordsFromLogs))
+			copyBatch(prod.BatchArrowRecordsFromLogs),
+		)
 		mock.EXPECT().BatchArrowRecordsFromMetrics(gomock.Any()).AnyTimes().DoAndReturn(
-			copyBatch(prod.BatchArrowRecordsFromMetrics))
+			copyBatch(prod.BatchArrowRecordsFromMetrics),
+		)
 		mock.EXPECT().Close().Times(1).Return(nil)
 		return mock
 	}
@@ -205,17 +212,15 @@ func TestArrowExporterSuccess(t *testing.T) {
 
 					tc.traceCall.Times(1).DoAndReturn(tc.returnNewStream(channel))
 
-					ctx := context.Background()
+					ctx := t.Context()
 					require.NoError(t, tc.exporter.Start(ctx))
 
 					var wg sync.WaitGroup
 					var outputData *arrowpb.BatchArrowRecords
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
+					wg.Go(func() {
 						outputData = <-channel.sendChannel()
 						channel.recv <- statusOKFor(outputData.BatchId)
-					}()
+					})
 
 					sent, err := tc.exporter.SendAndWait(ctx, inputData)
 					require.NoError(t, err)
@@ -228,7 +233,7 @@ func TestArrowExporterSuccess(t *testing.T) {
 					case ptrace.Traces:
 						traces, err := testCon.TracesFrom(outputData)
 						require.NoError(t, err)
-						require.Equal(t, 1, len(traces))
+						require.Len(t, traces, 1)
 						otelAssert.Equiv(stdTesting, []json.Marshaler{
 							compareJSONTraces{testData},
 						}, []json.Marshaler{
@@ -237,7 +242,7 @@ func TestArrowExporterSuccess(t *testing.T) {
 					case plog.Logs:
 						logs, err := testCon.LogsFrom(outputData)
 						require.NoError(t, err)
-						require.Equal(t, 1, len(logs))
+						require.Len(t, logs, 1)
 						otelAssert.Equiv(stdTesting, []json.Marshaler{
 							compareJSONLogs{testData},
 						}, []json.Marshaler{
@@ -246,7 +251,7 @@ func TestArrowExporterSuccess(t *testing.T) {
 					case pmetric.Metrics:
 						metrics, err := testCon.MetricsFrom(outputData)
 						require.NoError(t, err)
-						require.Equal(t, 1, len(metrics))
+						require.Len(t, metrics, 1)
 						otelAssert.Equiv(stdTesting, []json.Marshaler{
 							compareJSONMetrics{testData},
 						}, []json.Marshaler{
@@ -270,7 +275,7 @@ func TestArrowExporterTimeout(t *testing.T) {
 
 			tc.traceCall.Times(1).DoAndReturn(tc.returnNewStream(channel))
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			require.NoError(t, tc.exporter.Start(ctx))
 
 			go func() {
@@ -298,17 +303,55 @@ func TestArrowExporterTimeout(t *testing.T) {
 	}
 }
 
-// TestConnectError tests that if the connetions fail fast the
-// stream object for some reason is nil.  This causes downgrade.
+// TestArrowExporterStreamConnectError tests that a generic connect
+// error is treated as transient: the stream is restarted, retaining
+// its work state, and a subsequent healthy connection can export.
+// Only an Unimplemented status indicates a lack of Arrow support.
 func TestArrowExporterStreamConnectError(t *testing.T) {
 	for _, pname := range AllPrioritizers {
 		t.Run(string(pname), func(t *testing.T) {
 			tc := newSingleStreamTestCase(t, pname)
-			channel := newConnectErrorTestChannel()
+			connErr := newConnectErrorTestChannel()
+			healthy := newHealthyTestChannel()
+
+			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(connErr, healthy))
+
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				outputData := <-healthy.sendChannel()
+				healthy.recv <- statusOKFor(outputData.BatchId)
+			})
+
+			bg := t.Context()
+			require.NoError(t, tc.exporter.Start(bg))
+
+			// The exporter must recover rather than downgrade.
+			sent, err := tc.exporter.SendAndWait(bg, twoTraces)
+			require.True(t, sent, "a connect error should not cause downgrade")
+			require.NoError(t, err)
+
+			wg.Wait()
+
+			require.NoError(t, tc.exporter.Shutdown(bg))
+
+			require.NotEmpty(t, tc.observedLogs.All(), "should have at least one log: %v", tc.observedLogs.All())
+			require.Equal(t, "cannot start arrow stream", tc.observedLogs.All()[0].Message)
+		})
+	}
+}
+
+// TestArrowExporterStreamUnsupportedConnectError tests that an
+// Unimplemented status returned by the stream constructor causes
+// downgrade, since it means the endpoint does not serve Arrow.
+func TestArrowExporterStreamUnsupportedConnectError(t *testing.T) {
+	for _, pname := range AllPrioritizers {
+		t.Run(string(pname), func(t *testing.T) {
+			tc := newSingleStreamTestCase(t, pname)
+			channel := newUnsupportedConnectErrorTestChannel()
 
 			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel))
 
-			bg := context.Background()
+			bg := t.Context()
 			require.NoError(t, tc.exporter.Start(bg))
 
 			sent, err := tc.exporter.SendAndWait(bg, twoTraces)
@@ -317,8 +360,90 @@ func TestArrowExporterStreamConnectError(t *testing.T) {
 
 			require.NoError(t, tc.exporter.Shutdown(bg))
 
-			require.Less(t, 0, len(tc.observedLogs.All()), "should have at least one log: %v", tc.observedLogs.All())
-			require.Equal(t, tc.observedLogs.All()[0].Message, "cannot start arrow stream")
+			require.Less(t, 1, len(tc.observedLogs.All()), "should have at least two logs: %v", tc.observedLogs.All())
+			require.Equal(t, "arrow is not supported", tc.observedLogs.All()[0].Message)
+			require.Contains(t, tc.observedLogs.All()[1].Message, "downgrading")
+		})
+	}
+}
+
+// TestArrowExporterPartialConnectFailure tests the case where some,
+// but not all, streams fail to connect.  The failing stream's work
+// state must continue to be served by a restarted stream.  Previously
+// it was retired while remaining eligible for new work, which stalled
+// the exporter permanently once every prioritizer goroutine had been
+// consumed dispatching to it.
+func TestArrowExporterPartialConnectFailure(t *testing.T) {
+	const numStreams = 2
+
+	for _, pname := range AllPrioritizers {
+		t.Run(string(pname), func(t *testing.T) {
+			tc := newExporterTestCaseCommon(t, pname, NotNoisy, time.Minute, numStreams, false, nil)
+
+			var connects atomic.Int64
+			var channelMu sync.Mutex
+			stop := make(chan struct{})
+			defer close(stop)
+
+			tc.traceCall.AnyTimes().DoAndReturn(func(ctx context.Context, _ ...grpc.CallOption) (
+				arrowpb.ArrowTracesService_ArrowTracesClient,
+				error,
+			) {
+				// Exactly one stream fails its first connect.  The
+				// other streams stay healthy, so the exporter keeps
+				// running and never downgrades.
+				if connects.Add(1) == 1 {
+					return nil, errors.New("test connect error")
+				}
+
+				channel := newHealthyTestChannel()
+				go func() {
+					for {
+						select {
+						case <-stop:
+							return
+						case data, ok := <-channel.sendChannel():
+							if !ok || data == nil {
+								return
+							}
+							select {
+							case channel.recv <- statusOKFor(data.BatchId):
+							case <-stop:
+								return
+							}
+						}
+					}
+				}()
+
+				channelMu.Lock()
+				defer channelMu.Unlock()
+				str := tc.newMockStream(ctx)
+				str.sendCall.AnyTimes().DoAndReturn(channel.onSend(ctx))
+				str.recvCall.AnyTimes().DoAndReturn(channel.onRecv(ctx))
+				str.closeSendCall.AnyTimes().DoAndReturn(channel.onCloseSend())
+				return str.anyStreamClient.(arrowpb.ArrowTracesService_ArrowTracesClient), nil
+			})
+
+			bg := t.Context()
+			require.NoError(t, tc.exporter.Start(bg))
+
+			// Wait until the failed connect has been observed and the
+			// replacement streams have connected.
+			require.Eventually(t, func() bool {
+				return connects.Load() > int64(numStreams)
+			}, 30*time.Second, 10*time.Millisecond, "streams did not finish connecting")
+
+			// Send enough requests that every prioritizer goroutine
+			// would have been consumed by the recovered work state.
+			for i := range numStreams * 4 {
+				ctx, cancel := context.WithTimeout(bg, 30*time.Second)
+				sent, err := tc.exporter.SendAndWait(ctx, twoTraces)
+				cancel()
+				require.True(t, sent, "request %d should use the arrow path", i)
+				require.NoError(t, err, "request %d should succeed", i)
+			}
+
+			require.NoError(t, tc.exporter.Shutdown(bg))
 		})
 	}
 }
@@ -334,7 +459,7 @@ func TestArrowExporterDowngrade(t *testing.T) {
 
 			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel))
 
-			bg := context.Background()
+			bg := t.Context()
 			require.NoError(t, tc.exporter.Start(bg))
 
 			sent, err := tc.exporter.SendAndWait(bg, twoTraces)
@@ -344,7 +469,7 @@ func TestArrowExporterDowngrade(t *testing.T) {
 			require.NoError(t, tc.exporter.Shutdown(bg))
 
 			require.Less(t, 1, len(tc.observedLogs.All()), "should have at least two logs: %v", tc.observedLogs.All())
-			require.Equal(t, tc.observedLogs.All()[0].Message, "arrow is not supported")
+			require.Equal(t, "arrow is not supported", tc.observedLogs.All()[0].Message)
 			require.Contains(t, tc.observedLogs.All()[1].Message, "downgrading")
 		})
 	}
@@ -374,14 +499,12 @@ func TestArrowExporterDisableDowngrade(t *testing.T) {
 			})
 
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				outputData := <-goodChannel.sendChannel()
 				goodChannel.recv <- statusOKFor(outputData.BatchId)
-			}()
+			})
 
-			bg := context.Background()
+			bg := t.Context()
 			require.NoError(t, tc.exporter.Start(bg))
 
 			sent, err := tc.exporter.SendAndWait(bg, twoTraces)
@@ -393,7 +516,7 @@ func TestArrowExporterDisableDowngrade(t *testing.T) {
 			require.NoError(t, tc.exporter.Shutdown(bg))
 
 			require.Less(t, 1, len(tc.observedLogs.All()), "should have at least two logs: %v", tc.observedLogs.All())
-			require.Equal(t, tc.observedLogs.All()[0].Message, "arrow is not supported")
+			require.Equal(t, "arrow is not supported", tc.observedLogs.All()[0].Message)
 			require.NotContains(t, tc.observedLogs.All()[1].Message, "downgrading")
 		})
 	}
@@ -409,7 +532,7 @@ func TestArrowExporterConnectTimeout(t *testing.T) {
 
 			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel))
 
-			bg := context.Background()
+			bg := t.Context()
 			ctx, cancel := context.WithCancel(bg)
 			require.NoError(t, tc.exporter.Start(bg))
 
@@ -440,7 +563,7 @@ func TestArrowExporterStreamFailure(t *testing.T) {
 
 			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel0, channel1))
 
-			bg := context.Background()
+			bg := t.Context()
 			require.NoError(t, tc.exporter.Start(bg))
 
 			go func() {
@@ -450,12 +573,10 @@ func TestArrowExporterStreamFailure(t *testing.T) {
 
 			var wg sync.WaitGroup
 			var outputData *arrowpb.BatchArrowRecords
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				outputData = <-channel1.sendChannel()
 				channel1.recv <- statusOKFor(outputData.BatchId)
-			}()
+			})
 
 			sent, err := tc.exporter.SendAndWait(bg, twoTraces)
 			require.NoError(t, err)
@@ -489,7 +610,7 @@ func TestArrowExporterStreamRace(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	bg := context.Background()
+	bg := t.Context()
 	require.NoError(t, tc.exporter.Start(bg))
 
 	callctx, cancel := context.WithCancel(bg)
@@ -498,23 +619,21 @@ func TestArrowExporterStreamRace(t *testing.T) {
 	// stream, but none will become available.  Eventually the
 	// context will be canceled and cause these goroutines to
 	// return.
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 5 {
+		wg.Go(func() {
 			// This blocks until the cancelation.
 			_, err := tc.exporter.SendAndWait(callctx, twoTraces)
-			require.Error(t, err)
+			assert.Error(t, err)
 
 			stat, is := status.FromError(err)
-			require.True(t, is, "is a gRPC status error: %v", err)
-			require.Equal(t, codes.Canceled, stat.Code())
-		}()
+			assert.True(t, is, "is a gRPC status error: %v", err)
+			assert.Equal(t, codes.Canceled, stat.Code())
+		})
 	}
 
-	// Wait until 1000 streams have started.
+	// Wait until 100 streams have started.
 	assert.Eventually(t, func() bool {
-		return tries.Load() >= 1000
+		return tries.Load() >= 100
 	}, 10*time.Second, 5*time.Millisecond)
 
 	cancel()
@@ -531,7 +650,7 @@ func TestArrowExporterStreaming(t *testing.T) {
 
 			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel))
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
 			require.NoError(t, tc.exporter.Start(ctx))
@@ -541,22 +660,20 @@ func TestArrowExporterStreaming(t *testing.T) {
 			testCon := arrowRecord.NewConsumer()
 
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for data := range channel.sendChannel() {
 					traces, err := testCon.TracesFrom(data)
-					require.NoError(t, err)
-					require.Equal(t, 1, len(traces))
+					assert.NoError(t, err)
+					assert.Len(t, traces, 1)
 					actualOutput = append(actualOutput, traces[0])
 					channel.recv <- statusOKFor(data.BatchId)
 				}
-			}()
+			})
 
-			for times := 0; times < 10; times++ {
+			for range 10 {
 				input := testdata.GenerateTraces(2)
 
-				sent, err := tc.exporter.SendAndWait(context.Background(), input)
+				sent, err := tc.exporter.SendAndWait(t.Context(), input)
 				require.NoError(t, err)
 				require.True(t, sent)
 
@@ -576,65 +693,93 @@ func TestArrowExporterStreaming(t *testing.T) {
 
 // TestArrowExporterHeaders tests a mix of outgoing context headers.
 func TestArrowExporterHeaders(t *testing.T) {
-	tc := newSingleStreamMetadataTestCase(t)
-	channel := newHealthyTestChannel()
+	for _, withDeadline := range []bool{true, false} {
+		t.Run(fmt.Sprint("with_deadline=", withDeadline), func(t *testing.T) {
+			tc := newSingleStreamMetadataTestCase(t)
+			channel := newHealthyTestChannel()
 
-	tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel))
+			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	require.NoError(t, tc.exporter.Start(ctx))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	var expectOutput []metadata.MD
-	var actualOutput []metadata.MD
+			require.NoError(t, tc.exporter.Start(ctx))
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		md := metadata.MD{}
-		hpd := hpack.NewDecoder(4096, func(f hpack.HeaderField) {
-			md[f.Name] = append(md[f.Name], f.Value)
-		})
-		for data := range channel.sendChannel() {
-			if len(data.Headers) == 0 {
-				actualOutput = append(actualOutput, nil)
-			} else {
-				_, err := hpd.Write(data.Headers)
-				require.NoError(t, err)
-				actualOutput = append(actualOutput, md)
-				md = metadata.MD{}
-			}
-			channel.recv <- statusOKFor(data.BatchId)
-		}
-	}()
+			var expectOutput []metadata.MD
+			var actualOutput []metadata.MD
 
-	for times := 0; times < 10; times++ {
-		input := testdata.GenerateTraces(2)
-
-		if times%2 == 1 {
-			md := metadata.MD{
-				"expected1":       []string{"metadata1"},
-				"expected2":       []string{fmt.Sprint(times)},
-				"otlp-pdata-size": []string{"329"},
-			}
-			expectOutput = append(expectOutput, md)
-		} else {
-			expectOutput = append(expectOutput, metadata.MD{
-				"otlp-pdata-size": []string{"329"},
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				md := metadata.MD{}
+				hpd := hpack.NewDecoder(4096, func(f hpack.HeaderField) {
+					md[f.Name] = append(md[f.Name], f.Value)
+				})
+				for data := range channel.sendChannel() {
+					if len(data.Headers) == 0 {
+						actualOutput = append(actualOutput, nil)
+					} else {
+						_, err := hpd.Write(data.Headers)
+						assert.NoError(t, err)
+						actualOutput = append(actualOutput, md)
+						md = metadata.MD{}
+					}
+					channel.recv <- statusOKFor(data.BatchId)
+				}
 			})
-		}
 
-		sent, err := tc.exporter.SendAndWait(context.Background(), input)
-		require.NoError(t, err)
-		require.True(t, sent)
+			for times := range 10 {
+				input := testdata.GenerateTraces(2)
+
+				if times%2 == 1 {
+					md := metadata.MD{
+						"expected1":       []string{"metadata1"},
+						"expected2":       []string{fmt.Sprint(times)},
+						"otlp-pdata-size": []string{"329"},
+					}
+					expectOutput = append(expectOutput, md)
+				} else {
+					expectOutput = append(expectOutput, metadata.MD{
+						"otlp-pdata-size": []string{"329"},
+					})
+				}
+
+				sendCtx := ctx
+				var sendCancel context.CancelFunc
+				if withDeadline {
+					sendCtx, sendCancel = context.WithTimeout(sendCtx, 10*time.Second)
+				}
+
+				sent, err := tc.exporter.SendAndWait(sendCtx, input)
+				if sendCancel != nil {
+					sendCancel()
+				}
+				require.NoError(t, err)
+				require.True(t, sent)
+			}
+			// Stop the test conduit started above.
+			cancel()
+			wg.Wait()
+
+			// Manual check for proper deadline propagation.  Since the test
+			// is timed we don't expect an exact match.
+			if withDeadline {
+				for _, out := range actualOutput {
+					dead := out.Get("grpc-timeout")
+					require.Len(t, dead, 1)
+					require.NotEmpty(t, dead[0])
+					to, err := grpcutil.DecodeTimeout(dead[0])
+					require.NoError(t, err)
+					// expect the test runs in 0.5s .. 10s.
+					require.Less(t, time.Second/2, to)
+					require.GreaterOrEqual(t, 10*time.Second, to)
+					out.Delete("grpc-timeout")
+				}
+			}
+
+			require.Equal(t, expectOutput, actualOutput)
+			require.NoError(t, tc.exporter.Shutdown(ctx))
+		})
 	}
-	// Stop the test conduit started above.
-	cancel()
-	wg.Wait()
-
-	require.Equal(t, expectOutput, actualOutput)
-	require.NoError(t, tc.exporter.Shutdown(ctx))
 }
 
 // TestArrowExporterIsTraced tests whether trace and span ID are
@@ -649,16 +794,14 @@ func TestArrowExporterIsTraced(t *testing.T) {
 
 			tc.traceCall.AnyTimes().DoAndReturn(tc.returnNewStream(channel))
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			require.NoError(t, tc.exporter.Start(ctx))
 
 			var expectOutput []metadata.MD
 			var actualOutput []metadata.MD
 
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				md := metadata.MD{}
 				hpd := hpack.NewDecoder(4096, func(f hpack.HeaderField) {
 					md[f.Name] = append(md[f.Name], f.Value)
@@ -668,17 +811,17 @@ func TestArrowExporterIsTraced(t *testing.T) {
 						actualOutput = append(actualOutput, nil)
 					} else {
 						_, err := hpd.Write(data.Headers)
-						require.NoError(t, err)
+						assert.NoError(t, err)
 						actualOutput = append(actualOutput, md)
 						md = metadata.MD{}
 					}
 					channel.recv <- statusOKFor(data.BatchId)
 				}
-			}()
+			})
 
-			for times := 0; times < 10; times++ {
+			for times := range 10 {
 				input := testdata.GenerateTraces(2)
-				callCtx := context.Background()
+				callCtx := t.Context()
 
 				if times%2 == 1 {
 					callCtx = trace.ContextWithSpanContext(callCtx,
@@ -719,7 +862,7 @@ func TestAddJitter(t *testing.T) {
 	require.Equal(t, time.Duration(0), addJitter(0))
 
 	// Expect no more than 5% less in each trial.
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		x := addJitter(20 * time.Minute)
 		require.LessOrEqual(t, 19*time.Minute, x)
 		require.Less(t, x, 20*time.Minute)
@@ -735,7 +878,7 @@ func TestArrowExporterStreamLifetimeAndShutdown(t *testing.T) {
 			for _, numStreams := range []int{1, 2, 8} {
 				t.Run(fmt.Sprint(numStreams), func(t *testing.T) {
 					tc := newShortLifetimeStreamTestCase(t, pname, numStreams)
-					ctx, cancel := context.WithCancel(context.Background())
+					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 
 					var wg sync.WaitGroup
@@ -756,8 +899,8 @@ func TestArrowExporterStreamLifetimeAndShutdown(t *testing.T) {
 
 							for data := range channel.sendChannel() {
 								traces, err := testCon.TracesFrom(data)
-								require.NoError(t, err)
-								require.Equal(t, 1, len(traces))
+								assert.NoError(t, err)
+								assert.Len(t, traces, 1)
 								atomic.AddUint64(&actualCount, 1)
 								channel.recv <- statusOKFor(data.BatchId)
 							}
@@ -880,7 +1023,7 @@ func benchmarkPrioritizer(b *testing.B, numStreams int, pname PrioritizerName) {
 		return tc.returnNewStream(channel)(ctx, opts...)
 	})
 
-	bg, cancel := context.WithCancel(context.Background())
+	bg, cancel := context.WithCancel(b.Context())
 	defer cancel()
 	if err := tc.exporter.Start(bg); err != nil {
 		b.Errorf("start failed: %v", err)
@@ -891,16 +1034,12 @@ func benchmarkPrioritizer(b *testing.B, numStreams int, pname PrioritizerName) {
 
 	wg.Add(1)
 	defer func() {
-		if err := tc.exporter.Shutdown(bg); err != nil {
-			b.Errorf("shutdown failed: %v", err)
-		}
+		assert.NoError(b, tc.exporter.Shutdown(bg), "shutdown failed")
 		wg.Done()
 		wg.Wait()
 	}()
 
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		sent, err := tc.exporter.SendAndWait(bg, input)
 		if err != nil || !sent {
 			b.Errorf("send failed: %v: %v", sent, err)

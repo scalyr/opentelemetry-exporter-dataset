@@ -1,4 +1,7 @@
+display_name: Database Storage Extension
 type: db_storage
+
+description: The Database Storage Extension can persist state to a relational database.
 
 status:
   class: extension
@@ -6,8 +9,5 @@ status:
     alpha: [extension]
   distributions: [contrib]
   codeowners:
-    active: [dmitryax, atoulme]
-
-# TODO: Update the extension to make the tests pass
-tests:
-  skip_lifecycle: true
+    active: [atoulme]
+    emeritus: [dmitryax]

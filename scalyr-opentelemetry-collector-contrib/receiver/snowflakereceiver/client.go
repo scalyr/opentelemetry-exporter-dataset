@@ -8,7 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 
-	sf "github.com/snowflakedb/gosnowflake"
+	sf "github.com/snowflakedb/gosnowflake/v2"
 	"go.opentelemetry.io/collector/component"
 	"go.uber.org/zap"
 )
@@ -35,7 +35,7 @@ type snowflakeClient struct {
 }
 
 // build snowflake db connection string
-func buildDSN(cfg Config) string {
+func buildDSN(cfg Config) (string, error) {
 	conf := &sf.Config{
 		Account:   cfg.Account,
 		User:      cfg.Username,
@@ -46,16 +46,14 @@ func buildDSN(cfg Config) string {
 		Warehouse: cfg.Warehouse,
 	}
 
-	dsn, err := sf.DSN(conf)
-	if err != nil {
-		print("%v", err)
-	}
-
-	return dsn
+	return sf.DSN(conf)
 }
 
 func newDefaultClient(settings component.TelemetrySettings, c Config) (*snowflakeClient, error) {
-	dsn := buildDSN(c)
+	dsn, err := buildDSN(c)
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("snowflake", dsn)
 	if err != nil {
 		return nil, err
@@ -92,6 +90,7 @@ func (c snowflakeClient) FetchBillingMetrics(ctx context.Context) (*[]billingMet
 		err = fmt.Errorf("no rows returned by query: %v", billingMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []billingMetric
 
@@ -112,6 +111,9 @@ func (c snowflakeClient) FetchBillingMetrics(ctx context.Context) (*[]billingMet
 			totalVirtualWarehouseCredits: totalVirtualWarehouseCredits,
 		})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return &res, nil
 }
 
@@ -125,6 +127,7 @@ func (c snowflakeClient) FetchWarehouseBillingMetrics(ctx context.Context) (*[]w
 		err = fmt.Errorf("no rows returned by query: %v", warehouseBillingMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []whBillingMetric
 
@@ -143,6 +146,9 @@ func (c snowflakeClient) FetchWarehouseBillingMetrics(ctx context.Context) (*[]w
 			totalVirtualWarehouse: totalVirtualWarehouse,
 		})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return &res, nil
 }
 
@@ -156,6 +162,7 @@ func (c snowflakeClient) FetchLoginMetrics(ctx context.Context) (*[]loginMetric,
 		err = fmt.Errorf("no rows returned by query: %v", loginMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []loginMetric
 
@@ -181,6 +188,9 @@ func (c snowflakeClient) FetchLoginMetrics(ctx context.Context) (*[]loginMetric,
 			isSuccess:          isSuccess,
 		})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return &res, nil
 }
 
@@ -194,6 +204,7 @@ func (c snowflakeClient) FetchHighLevelQueryMetrics(ctx context.Context) (*[]hlQ
 		err = fmt.Errorf("no rows returned by query: %v", highLevelQueryMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []hlQueryMetric
 
@@ -221,6 +232,9 @@ func (c snowflakeClient) FetchHighLevelQueryMetrics(ctx context.Context) (*[]hlQ
 				avgQueryQueuedProvision: avgQueryQueuedProvision,
 			})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	return &res, nil
 }
@@ -235,6 +249,7 @@ func (c snowflakeClient) FetchDbMetrics(ctx context.Context) (*[]dbMetric, error
 		err = fmt.Errorf("no rows returned by query: %v", dbMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []dbMetric
 
@@ -318,6 +333,9 @@ func (c snowflakeClient) FetchDbMetrics(ctx context.Context) (*[]dbMetric, error
 		}
 		res = append(res, db)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return &res, nil
 }
 
@@ -331,6 +349,7 @@ func (c snowflakeClient) FetchSessionMetrics(ctx context.Context) (*[]sessionMet
 		err = fmt.Errorf("no rows returned by query: %v", sessionMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []sessionMetric
 
@@ -347,6 +366,9 @@ func (c snowflakeClient) FetchSessionMetrics(ctx context.Context) (*[]sessionMet
 			distinctSessionID: distinctSessionID,
 		})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	return &res, nil
 }
@@ -361,13 +383,14 @@ func (c snowflakeClient) FetchSnowpipeMetrics(ctx context.Context) (*[]snowpipeM
 		err = fmt.Errorf("no rows returned by query: %v", snowpipeMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []snowpipeMetric
 
 	for rows.Next() {
 		var pipeName sql.NullString
-		var creditsUsed float64
-		var bytesInserted, filesInserted int64
+		var creditsUsed, bytesInserted float64
+		var filesInserted int64
 
 		err := rows.Scan(&pipeName, &creditsUsed, &bytesInserted, &filesInserted)
 		if err != nil {
@@ -379,6 +402,9 @@ func (c snowflakeClient) FetchSnowpipeMetrics(ctx context.Context) (*[]snowpipeM
 			bytesInserted: bytesInserted,
 			filesInserted: filesInserted,
 		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return &res, nil
@@ -394,6 +420,7 @@ func (c snowflakeClient) FetchStorageMetrics(ctx context.Context) (*[]storageMet
 		err = fmt.Errorf("no rows returned by query: %v", storageMetricsQuery)
 		return nil, err
 	}
+	defer rows.Close()
 
 	var res []storageMetric
 
@@ -404,10 +431,13 @@ func (c snowflakeClient) FetchStorageMetrics(ctx context.Context) (*[]storageMet
 			return nil, err
 		}
 		res = append(res, storageMetric{
-			storageBytes:  int64(storageBytes),
-			stageBytes:    int64(stageBytes),
-			failsafeBytes: int64(failsafeBytes),
+			storageBytes:  storageBytes,
+			stageBytes:    stageBytes,
+			failsafeBytes: failsafeBytes,
 		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return &res, nil
 }

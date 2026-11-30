@@ -4,14 +4,13 @@
 package snmpreceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/snmpreceiver"
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/snmpreceiver/internal/metadata"
 )
@@ -25,7 +24,7 @@ func TestNewFactory(t *testing.T) {
 			desc: "creates a new factory with correct type",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
-				require.EqualValues(t, metadata.Type, factory.Type())
+				require.Equal(t, metadata.Type, factory.Type())
 			},
 		},
 		{
@@ -38,19 +37,20 @@ func TestNewFactory(t *testing.T) {
 						CollectionInterval: defaultCollectionInterval,
 						Timeout:            defaultTimeout,
 					},
-					Endpoint:      defaultEndpoint,
-					Version:       defaultVersion,
-					Community:     defaultCommunity,
-					SecurityLevel: "no_auth_no_priv",
-					AuthType:      "MD5",
-					PrivacyType:   "DES",
+					Endpoint:       defaultEndpoint,
+					Version:        defaultVersion,
+					Community:      defaultCommunity,
+					SecurityLevel:  "no_auth_no_priv",
+					AuthType:       "MD5",
+					PrivacyType:    "DES",
+					MaxRepetitions: defaultMaxRepetitions,
 				}
 
 				require.Equal(t, expectedCfg, factory.CreateDefaultConfig())
 			},
 		},
 		{
-			desc: "creates a new factory and CreateMetricsReceiver returns no error",
+			desc: "creates a new factory and CreateMetrics returns no error",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -64,9 +64,9 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
@@ -74,12 +74,12 @@ func TestNewFactory(t *testing.T) {
 			},
 		},
 		{
-			desc: "creates a new factory and CreateMetricsReceiver returns error with incorrect config",
+			desc: "creates a new factory and CreateMetrics returns error with incorrect config",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					nil,
 					consumertest.NewNop(),
 				)
@@ -87,7 +87,7 @@ func TestNewFactory(t *testing.T) {
 			},
 		},
 		{
-			desc: "CreateMetricsReceiver adds missing scheme to endpoint",
+			desc: "CreateMetrics adds missing scheme to endpoint",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -102,18 +102,21 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.Equal(t, "udp://localhost:161", snmpCfg.Endpoint)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, "udp://localhost:161", effective.Endpoint)
+				require.Equal(t, "localhost:161", snmpCfg.Endpoint)
 			},
 		},
 		{
-			desc: "CreateMetricsReceiver adds missing port to endpoint",
+			desc: "CreateMetrics adds missing port to endpoint",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -128,18 +131,21 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.Equal(t, "udp://localhost:161", snmpCfg.Endpoint)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, "udp://localhost:161", effective.Endpoint)
+				require.Equal(t, "udp://localhost", snmpCfg.Endpoint)
 			},
 		},
 		{
-			desc: "CreateMetricsReceiver adds missing port to endpoint with trailing colon",
+			desc: "CreateMetrics adds missing port to endpoint with trailing colon",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -154,18 +160,21 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.Equal(t, "udp://localhost:161", snmpCfg.Endpoint)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, "udp://localhost:161", effective.Endpoint)
+				require.Equal(t, "udp://localhost:", snmpCfg.Endpoint)
 			},
 		},
 		{
-			desc: "CreateMetricsReceiver adds missing metric gauge value type as double",
+			desc: "CreateMetrics adds missing metric gauge value type as double",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -178,18 +187,21 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.Equal(t, "double", snmpCfg.Metrics["m1"].Gauge.ValueType)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, "double", effective.Metrics["m1"].Gauge.ValueType)
+				require.Empty(t, snmpCfg.Metrics["m1"].Gauge.ValueType)
 			},
 		},
 		{
-			desc: "CreateMetricsReceiver adds missing metric sum value type as double",
+			desc: "CreateMetrics adds missing metric sum value type as double",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -202,18 +214,21 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.Equal(t, "double", snmpCfg.Metrics["m1"].Sum.ValueType)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, "double", effective.Metrics["m1"].Sum.ValueType)
+				require.Empty(t, snmpCfg.Metrics["m1"].Sum.ValueType)
 			},
 		},
 		{
-			desc: "CreateMetricsReceiver adds missing metric sum aggregation as cumulative",
+			desc: "CreateMetrics adds missing metric sum aggregation as cumulative",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -226,18 +241,21 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.Equal(t, "cumulative", snmpCfg.Metrics["m1"].Sum.Aggregation)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, "cumulative", effective.Metrics["m1"].Sum.Aggregation)
+				require.Empty(t, snmpCfg.Metrics["m1"].Sum.Aggregation)
 			},
 		},
 		{
-			desc: "CreateMetricsReceiver adds missing metric unit as 1",
+			desc: "CreateMetrics adds missing metric unit as 1",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig()
@@ -250,14 +268,72 @@ func TestNewFactory(t *testing.T) {
 						}},
 					},
 				}
-				_, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.Equal(t, "1", snmpCfg.Metrics["m1"].Unit)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, "1", effective.Metrics["m1"].Unit)
+				require.Empty(t, snmpCfg.Metrics["m1"].Unit)
+			},
+		},
+		{
+			desc: "CreateMetrics adds missing max_repetitions as 25",
+			testFunc: func(t *testing.T) {
+				factory := NewFactory()
+				cfg := factory.CreateDefaultConfig()
+				snmpCfg := cfg.(*Config)
+				snmpCfg.MaxRepetitions = 0
+				snmpCfg.Metrics = map[string]*MetricConfig{
+					"m1": {
+						Unit:  "1",
+						Gauge: &GaugeMetric{ValueType: "int"},
+						ScalarOIDs: []ScalarOID{{
+							OID: ".1",
+						}},
+					},
+				}
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
+					cfg,
+					consumertest.NewNop(),
+				)
+				require.NoError(t, err)
+				effective := snmpCfg.effectivePollingConfig()
+				require.NoError(t, addMissingConfigDefaults(effective))
+				require.Equal(t, uint32(25), effective.MaxRepetitions)
+				require.Zero(t, snmpCfg.MaxRepetitions)
+			},
+		},
+		{
+			desc: "CreateMetrics preserves custom max_repetitions",
+			testFunc: func(t *testing.T) {
+				factory := NewFactory()
+				cfg := factory.CreateDefaultConfig()
+				snmpCfg := cfg.(*Config)
+				snmpCfg.MaxRepetitions = 10
+				snmpCfg.Metrics = map[string]*MetricConfig{
+					"m1": {
+						Unit:  "1",
+						Gauge: &GaugeMetric{ValueType: "int"},
+						ScalarOIDs: []ScalarOID{{
+							OID: ".1",
+						}},
+					},
+				}
+				_, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
+					cfg,
+					consumertest.NewNop(),
+				)
+				require.NoError(t, err)
+				require.Equal(t, uint32(10), snmpCfg.MaxRepetitions)
 			},
 		},
 	}

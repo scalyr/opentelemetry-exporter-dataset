@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/xpdata/entity"
 	"go.uber.org/multierr"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/golden"
@@ -241,6 +243,13 @@ func TestCompareMetrics(t *testing.T) {
 			withoutOptions: errors.New(`resource "map[]": scope "": metric "gauge.one": datapoint "map[]": double value doesn't match expected: 123.456000, actual: 654.321000`),
 		},
 		{
+			name: "ignore-data-point-value-double-precision",
+			compareOptions: []CompareMetricsOption{
+				IgnoreMetricFloatPrecision(3),
+			},
+			withoutOptions: errors.New(`resource "map[]": scope "": metric "gauge.one": datapoint "map[]": double value doesn't match expected: 654.321110, actual: 654.321000`),
+		},
+		{
 			name: "ignore-data-point-value-int-mismatch",
 			compareOptions: []CompareMetricsOption{
 				IgnoreMetricValues(),
@@ -378,10 +387,10 @@ func TestCompareMetrics(t *testing.T) {
 				IgnoreMetricsOrder(),
 			},
 			withoutOptions: multierr.Combine(
-				errors.New(`resource "map[namespace:test]": scope "otelcol/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.memory.free" expected at index 0, found at index 2`),
-				errors.New(`resource "map[namespace:test]": scope "otelcol/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.memory.usage" expected at index 1, found at index 3`),
-				errors.New(`resource "map[namespace:test]": scope "otelcol/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.disk.available" expected at index 2, found at index 1`),
-				errors.New(`resource "map[namespace:test]": scope "otelcol/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.scan.count" expected at index 3, found at index 0`),
+				errors.New(`resource "map[namespace:test]": scope "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.memory.free" expected at index 0, found at index 2`),
+				errors.New(`resource "map[namespace:test]": scope "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.memory.usage" expected at index 1, found at index 3`),
+				errors.New(`resource "map[namespace:test]": scope "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.disk.available" expected at index 2, found at index 1`),
+				errors.New(`resource "map[namespace:test]": scope "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/aerospikereceiver": metrics are out of order: metric "aerospike.namespace.scan.count" expected at index 3, found at index 0`),
 			),
 			withOptions: nil,
 		},
@@ -391,9 +400,9 @@ func TestCompareMetrics(t *testing.T) {
 				IgnoreMetricDataPointsOrder(),
 			},
 			withoutOptions: multierr.Combine(
-				errors.New(`resource "map[namespace:test]": scope "otelcol/aerospikereceiver": metric "aerospike.namespace.scan.count": datapoints are out of order: datapoint "map[result:complete type:aggr]" expected at index 1, found at index 2`),
-				errors.New(`resource "map[namespace:test]": scope "otelcol/aerospikereceiver": metric "aerospike.namespace.scan.count": datapoints are out of order: datapoint "map[result:error type:aggr]" expected at index 2, found at index 3`),
-				errors.New(`resource "map[namespace:test]": scope "otelcol/aerospikereceiver": metric "aerospike.namespace.scan.count": datapoints are out of order: datapoint "map[result:abort type:basic]" expected at index 3, found at index 1`),
+				errors.New(`resource "map[namespace:test]": scope "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/aerospikereceiver": metric "aerospike.namespace.scan.count": datapoints are out of order: datapoint "map[result:complete type:aggr]" expected at index 1, found at index 2`),
+				errors.New(`resource "map[namespace:test]": scope "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/aerospikereceiver": metric "aerospike.namespace.scan.count": datapoints are out of order: datapoint "map[result:error type:aggr]" expected at index 2, found at index 3`),
+				errors.New(`resource "map[namespace:test]": scope "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/aerospikereceiver": metric "aerospike.namespace.scan.count": datapoints are out of order: datapoint "map[result:abort type:basic]" expected at index 3, found at index 1`),
 			),
 			withOptions: nil,
 		},
@@ -457,7 +466,7 @@ func TestCompareMetrics(t *testing.T) {
 			if tc.withoutOptions == nil {
 				assert.NoError(t, err)
 			} else {
-				assert.EqualError(t, tc.withoutOptions, err.Error())
+				assert.EqualError(t, err, tc.withoutOptions.Error())
 			}
 
 			if tc.compareOptions == nil {
@@ -472,4 +481,113 @@ func TestCompareMetrics(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompareMetricsEntityRefs(t *testing.T) {
+	t.Run("equal-entity-refs", func(t *testing.T) {
+		expected := pmetric.NewMetrics()
+		actual := pmetric.NewMetrics()
+
+		eRes := expected.ResourceMetrics().AppendEmpty().Resource()
+		aRes := actual.ResourceMetrics().AppendEmpty().Resource()
+
+		eRef := entity.ResourceEntityRefs(eRes).AppendEmpty()
+		eRef.SetType("k8s.namespace")
+		eRef.IdKeys().Append("k8s.namespace.uid")
+		eRef.DescriptionKeys().Append("k8s.namespace.name")
+
+		aRef := entity.ResourceEntityRefs(aRes).AppendEmpty()
+		aRef.SetType("k8s.namespace")
+		aRef.IdKeys().Append("k8s.namespace.uid")
+		aRef.DescriptionKeys().Append("k8s.namespace.name")
+
+		assert.NoError(t, CompareMetrics(expected, actual))
+	})
+
+	t.Run("entity-ref-count-mismatch", func(t *testing.T) {
+		expected := pmetric.NewMetrics()
+		actual := pmetric.NewMetrics()
+
+		eRes := expected.ResourceMetrics().AppendEmpty().Resource()
+		actual.ResourceMetrics().AppendEmpty()
+
+		eRef := entity.ResourceEntityRefs(eRes).AppendEmpty()
+		eRef.SetType("k8s.namespace")
+
+		err := CompareMetrics(expected, actual)
+		assert.EqualError(t, err, `resource "map[]": number of entity refs doesn't match expected: 1, actual: 0`)
+	})
+
+	t.Run("entity-ref-type-mismatch", func(t *testing.T) {
+		expected := pmetric.NewMetrics()
+		actual := pmetric.NewMetrics()
+
+		eRes := expected.ResourceMetrics().AppendEmpty().Resource()
+		aRes := actual.ResourceMetrics().AppendEmpty().Resource()
+
+		eRef := entity.ResourceEntityRefs(eRes).AppendEmpty()
+		eRef.SetType("k8s.namespace")
+
+		aRef := entity.ResourceEntityRefs(aRes).AppendEmpty()
+		aRef.SetType("k8s.node")
+
+		err := CompareMetrics(expected, actual)
+		assert.EqualError(t, err, `resource "map[]": entity ref 0 type doesn't match expected: k8s.namespace, actual: k8s.node`)
+	})
+
+	t.Run("entity-ref-id-keys-mismatch", func(t *testing.T) {
+		expected := pmetric.NewMetrics()
+		actual := pmetric.NewMetrics()
+
+		eRes := expected.ResourceMetrics().AppendEmpty().Resource()
+		aRes := actual.ResourceMetrics().AppendEmpty().Resource()
+
+		eRef := entity.ResourceEntityRefs(eRes).AppendEmpty()
+		eRef.SetType("k8s.namespace")
+		eRef.IdKeys().Append("k8s.namespace.uid")
+
+		aRef := entity.ResourceEntityRefs(aRes).AppendEmpty()
+		aRef.SetType("k8s.namespace")
+		aRef.IdKeys().Append("k8s.namespace.name")
+
+		err := CompareMetrics(expected, actual)
+		assert.EqualError(t, err, `resource "map[]": entity ref 0 id keys don't match expected: [k8s.namespace.uid], actual: [k8s.namespace.name]`)
+	})
+
+	t.Run("entity-ref-description-keys-mismatch", func(t *testing.T) {
+		expected := pmetric.NewMetrics()
+		actual := pmetric.NewMetrics()
+
+		eRes := expected.ResourceMetrics().AppendEmpty().Resource()
+		aRes := actual.ResourceMetrics().AppendEmpty().Resource()
+
+		eRef := entity.ResourceEntityRefs(eRes).AppendEmpty()
+		eRef.SetType("k8s.namespace")
+		eRef.DescriptionKeys().Append("k8s.namespace.name")
+
+		aRef := entity.ResourceEntityRefs(aRes).AppendEmpty()
+		aRef.SetType("k8s.namespace")
+		aRef.DescriptionKeys().Append("other.key")
+
+		err := CompareMetrics(expected, actual)
+		assert.EqualError(t, err, `resource "map[]": entity ref 0 description keys don't match expected: [k8s.namespace.name], actual: [other.key]`)
+	})
+
+	t.Run("ignore-entity-refs", func(t *testing.T) {
+		expected := pmetric.NewMetrics()
+		actual := pmetric.NewMetrics()
+
+		eRes := expected.ResourceMetrics().AppendEmpty().Resource()
+		actual.ResourceMetrics().AppendEmpty()
+
+		eRef := entity.ResourceEntityRefs(eRes).AppendEmpty()
+		eRef.SetType("k8s.namespace")
+		eRef.IdKeys().Append("k8s.namespace.uid")
+
+		err := CompareMetrics(expected, actual)
+		assert.Error(t, err)
+
+		err = CompareMetrics(expected, actual, IgnoreResourceEntityRefs())
+		assert.NoError(t, err)
+	})
 }

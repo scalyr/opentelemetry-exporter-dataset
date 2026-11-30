@@ -4,6 +4,7 @@
 package finder
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/featuregate"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/metadata"
 )
 
 func TestValidate(t *testing.T) {
@@ -56,11 +60,12 @@ func TestValidate(t *testing.T) {
 
 func TestFindFiles(t *testing.T) {
 	cases := []struct {
-		name     string
-		files    []string
-		include  []string
-		exclude  []string
-		expected []string
+		name                       string
+		files                      []string
+		include                    []string
+		exclude                    []string
+		expected                   []string
+		caseInsensitiveFeaturegate bool
 	}{
 		{
 			name:     "IncludeOne",
@@ -165,21 +170,43 @@ func TestFindFiles(t *testing.T) {
 			include:  []string{filepath.Join("**", "*")},
 			expected: []string{"a1.log", "a2.txt", filepath.Join("b", "b1.log"), filepath.Join("b", "b2.txt"), filepath.Join("b", "c", "c1.csv")},
 		},
+		{
+			name:                       "CaseSensitivity_WithFeaturegate",
+			files:                      []string{"a.log", "B.LOG", "c.Log", "my_file.txt", "CaSe_FIle.TXT"},
+			include:                    []string{"*.log", "*.txt"},
+			caseInsensitiveFeaturegate: true,
+			expected: func() []string {
+				if runtime.GOOS == "windows" {
+					return []string{"a.log", "B.LOG", "c.Log", "my_file.txt", "CaSe_FIle.TXT"}
+				}
+				return []string{"a.log", "my_file.txt"}
+			}(),
+		},
+		{
+			name:                       "CaseSensitivity_WithoutFeaturegate",
+			files:                      []string{"a.log", "B.LOG", "c.Log", "my_file.txt", "CaSe_FIle.TXT"},
+			include:                    []string{"*.log", "*.txt"},
+			caseInsensitiveFeaturegate: false,
+			expected: func() []string {
+				return []string{"a.log", "my_file.txt"}
+			}(),
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cwd, err := os.Getwd()
-			require.NoError(t, err)
-			require.NoError(t, os.Chdir(t.TempDir()))
-			defer func() {
-				require.NoError(t, os.Chdir(cwd))
-			}()
+			t.Chdir(t.TempDir())
+			if tc.caseInsensitiveFeaturegate {
+				require.NoError(t, featuregate.GlobalRegistry().Set(metadata.FilelogWindowsCaseInsensitiveFeatureGate.ID(), true))
+				t.Cleanup(func() {
+					require.NoError(t, featuregate.GlobalRegistry().Set(metadata.FilelogWindowsCaseInsensitiveFeatureGate.ID(), false))
+				})
+			}
 			for _, f := range tc.files {
-				require.NoError(t, os.MkdirAll(filepath.Dir(f), 0700))
+				require.NoError(t, os.MkdirAll(filepath.Dir(f), 0o700))
 
 				var file *os.File
-				file, err = os.OpenFile(f, os.O_CREATE|os.O_RDWR, 0600)
+				file, err := os.OpenFile(f, os.O_CREATE|os.O_RDWR, 0o600)
 				require.NoError(t, err)
 
 				_, err = file.WriteString(filepath.Base(f))
@@ -188,7 +215,7 @@ func TestFindFiles(t *testing.T) {
 			}
 			files, err := FindFiles(tc.include, tc.exclude)
 			assert.NoError(t, err)
-			assert.Equal(t, tc.expected, files)
+			assert.ElementsMatch(t, tc.expected, files)
 		})
 	}
 }
@@ -197,12 +224,7 @@ func TestFindFilesWithIOErrors(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("permissions test not valid on windows")
 	}
-	cwd, err := os.Getwd()
-	require.NoError(t, err)
-	require.NoError(t, os.Chdir(t.TempDir()))
-	defer func() {
-		require.NoError(t, os.Chdir(cwd))
-	}()
+	t.Chdir(t.TempDir())
 
 	for _, f := range []string{
 		"1.log",
@@ -212,15 +234,15 @@ func TestFindFilesWithIOErrors(t *testing.T) {
 		filepath.Join("dir1", "1.log"),
 		filepath.Join("dir1", "2.log"),
 	} {
-		require.NoError(t, os.MkdirAll(filepath.Dir(f), 0700))
+		require.NoError(t, os.MkdirAll(filepath.Dir(f), 0o700))
 
-		_, err = os.OpenFile(f, os.O_CREATE|os.O_RDWR, 0600)
+		_, err := os.OpenFile(f, os.O_CREATE|os.O_RDWR, 0o600)
 		require.NoError(t, err)
 	}
 
-	require.NoError(t, os.Chmod("no_permission", 0000))
+	require.NoError(t, os.Chmod("no_permission", 0o000))
 	defer func() {
-		require.NoError(t, os.Chmod("no_permission", 0700))
+		require.NoError(t, os.Chmod("no_permission", 0o700))
 	}()
 
 	cases := []struct {
@@ -251,7 +273,38 @@ func TestFindFilesWithIOErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			files, err := FindFiles(tc.include, []string{})
 			assert.ErrorContains(t, err, tc.failedMsg)
-			assert.Equal(t, tc.expected, files)
+			assert.ElementsMatch(t, tc.expected, files)
 		})
 	}
+}
+
+// benchResult is package level variable that store the result of the benchmark.
+// It is used to prevent go from optimizing out the benchmarked code.
+var benchResult []string
+
+func BenchmarkFind10kFiles(b *testing.B) {
+	numFiles := 10000
+	tmpDir := b.TempDir()
+
+	// Create a bunch of files for benchmarking
+	for i := range numFiles {
+		path := filepath.Join(tmpDir, fmt.Sprintf("log-%05d.log", i))
+		f, err := os.Create(path)
+		require.NoError(b, err)
+		require.NoError(b, f.Close())
+	}
+
+	includeGlobs := []string{
+		filepath.Join(tmpDir, "log-*.log"),
+	}
+
+	excludeGlobs := []string{}
+
+	var r []string
+
+	for b.Loop() {
+		r, _ = FindFiles(includeGlobs, excludeGlobs)
+	}
+
+	benchResult = r
 }

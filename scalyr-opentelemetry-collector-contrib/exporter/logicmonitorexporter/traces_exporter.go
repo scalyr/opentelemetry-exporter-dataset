@@ -34,19 +34,20 @@ func newTracesExporter(_ context.Context, cfg component.Config, set exporter.Set
 }
 
 func (e *tracesExporter) start(ctx context.Context, host component.Host) error {
-	client, err := e.config.ClientConfig.ToClient(ctx, host, e.settings)
+	client, err := e.config.ClientConfig.ToClient(ctx, host.GetExtensions(), e.settings)
 	if err != nil {
 		return fmt.Errorf("failed to create http client: %w", err)
 	}
 
+	authHeader, _ := e.config.ClientConfig.Headers.Get("Authorization")
 	authParams := utils.AuthParams{
 		AccessID:    e.config.APIToken.AccessID,
 		AccessKey:   string(e.config.APIToken.AccessKey),
-		BearerToken: string(e.config.Headers["Authorization"]),
+		BearerToken: string(authHeader),
 	}
 
 	ctx, e.cancel = context.WithCancel(ctx)
-	e.sender, err = traces.NewSender(ctx, e.config.Endpoint, client, authParams, e.settings.Logger)
+	e.sender, err = traces.NewSender(ctx, e.config.ClientConfig.Endpoint, client, authParams, e.settings.Logger)
 	if err != nil {
 		return err
 	}

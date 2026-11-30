@@ -20,7 +20,7 @@ func TestDBSQLClient_SingleRow(t *testing.T) {
 		Logger: zap.NewNop(),
 		SQL:    "",
 	}
-	rows, err := cl.QueryRows(context.Background())
+	rows, err := cl.QueryRows(t.Context())
 	require.NoError(t, err)
 	assert.Len(t, rows, 1)
 	assert.EqualValues(t, map[string]string{
@@ -41,7 +41,7 @@ func TestDBSQLClient_MultiRow(t *testing.T) {
 		Logger: zap.NewNop(),
 		SQL:    "",
 	}
-	rows, err := cl.QueryRows(context.Background())
+	rows, err := cl.QueryRows(t.Context())
 	require.NoError(t, err)
 	assert.Len(t, rows, 2)
 	assert.EqualValues(t, map[string]string{
@@ -68,9 +68,9 @@ func TestDBSQLClient_Nulls(t *testing.T) {
 		Logger: zap.NewNop(),
 		SQL:    "",
 	}
-	rows, err := cl.QueryRows(context.Background())
+	rows, err := cl.QueryRows(t.Context())
 	assert.Error(t, err)
-	assert.True(t, errors.Is(err, ErrNullValueWarning))
+	assert.ErrorIs(t, err, ErrNullValueWarning)
 	assert.Len(t, rows, 1)
 	assert.EqualValues(t, map[string]string{
 		"col_0": "42",
@@ -87,7 +87,7 @@ func TestDBSQLClient_Nulls_MultiRow(t *testing.T) {
 		Logger: zap.NewNop(),
 		SQL:    "",
 	}
-	rows, err := cl.QueryRows(context.Background())
+	rows, err := cl.QueryRows(t.Context())
 	assert.Error(t, err)
 
 	var e interface{ Unwrap() []error }
@@ -96,7 +96,7 @@ func TestDBSQLClient_Nulls_MultiRow(t *testing.T) {
 		assert.Len(t, uw, 2)
 
 		for _, err := range uw {
-			assert.True(t, errors.Is(err, ErrNullValueWarning))
+			assert.ErrorIs(t, err, ErrNullValueWarning)
 		}
 	}
 	assert.Len(t, rows, 2)
@@ -139,6 +139,10 @@ func (r *fakeRows) Scan(dest ...any) error {
 		*ptr = r.vals[r.row][i]
 	}
 	r.row++
+	return nil
+}
+
+func (*fakeRows) Close() error {
 	return nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,7 +20,6 @@ import (
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/pdata/plog"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/expr"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterottl"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottllog"
@@ -34,7 +34,7 @@ const (
 
 type marker struct {
 	Marker
-	logBoolExpr expr.BoolExpr[ottllog.TransformContext]
+	logBoolExpr *ottl.ConditionSequence[*ottllog.TransformContext]
 }
 
 type honeycombLogsExporter struct {
@@ -49,13 +49,13 @@ type honeycombLogsExporter struct {
 
 func newHoneycombLogsExporter(set exporter.Settings, config *Config) (*honeycombLogsExporter, error) {
 	if config == nil {
-		return nil, fmt.Errorf("unable to create honeycombLogsExporter without config")
+		return nil, errors.New("unable to create honeycombLogsExporter without config")
 	}
 
 	telemetrySettings := set.TelemetrySettings
 	markers := make([]marker, len(config.Markers))
 	for i, m := range config.Markers {
-		matchLogConditions, err := filterottl.NewBoolExprForLog(m.Rules.LogConditions, filterottl.StandardLogFuncs(), ottl.PropagateError, telemetrySettings)
+		matchLogConditions, err := filterottl.NewBoolExprForLogWithPathContextNames(m.Rules.LogConditions, filterottl.StandardLogFuncs(), ottl.PropagateError, telemetrySettings)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse log conditions: %w", err)
 		}
@@ -83,20 +83,22 @@ func (e *honeycombLogsExporter) exportMarkers(ctx context.Context, ld plog.Logs)
 			logs := slogs.LogRecords()
 			for k := 0; k < logs.Len(); k++ {
 				logRecord := logs.At(k)
-				tCtx := ottllog.NewTransformContext(logRecord, slogs.Scope(), rlogs.Resource(), slogs, rlogs)
+				tCtx := ottllog.NewTransformContext(rlogs, slogs, logRecord)
 				for _, m := range e.markers {
 					match, err := m.logBoolExpr.Eval(ctx, tCtx)
 					if err != nil {
+						tCtx.Close()
 						return err
 					}
 					if match {
-						err := e.sendMarker(ctx, m, logRecord)
+						err = e.sendMarker(ctx, m, logRecord)
 						if err != nil {
+							tCtx.Close()
 							return err
 						}
 					}
 				}
-
+				tCtx.Close()
 			}
 		}
 	}
@@ -104,8 +106,18 @@ func (e *honeycombLogsExporter) exportMarkers(ctx context.Context, ld plog.Logs)
 }
 
 func (e *honeycombLogsExporter) sendMarker(ctx context.Context, m marker, logRecord plog.LogRecord) error {
-	requestMap := map[string]string{
+	requestMap := map[string]any{
 		"type": m.Type,
+	}
+
+	timestamp := logRecord.Timestamp()
+
+	if timestamp == 0 {
+		timestamp = logRecord.ObservedTimestamp()
+	}
+
+	if timestamp != 0 {
+		requestMap["start_time"] = timestamp.AsTime().Unix()
 	}
 
 	messageValue, found := logRecord.Attributes().Get(m.MessageKey)
@@ -159,8 +171,7 @@ func (e *honeycombLogsExporter) sendMarker(ctx context.Context, m marker, logRec
 }
 
 func (e *honeycombLogsExporter) start(ctx context.Context, host component.Host) (err error) {
-	client, err := e.httpClientSettings.ToClient(ctx, host, e.set)
-
+	client, err := e.httpClientSettings.ToClient(ctx, host.GetExtensions(), e.set)
 	if err != nil {
 		return err
 	}

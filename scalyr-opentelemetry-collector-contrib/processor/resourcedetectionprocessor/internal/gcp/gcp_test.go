@@ -5,29 +5,57 @@ package gcp // import "github.com/open-telemetry/opentelemetry-collector-contrib
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"regexp"
 	"testing"
 
+	computepb "cloud.google.com/go/compute/apiv1/computepb"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp"
 	"github.com/stretchr/testify/assert"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourcedetectionprocessor/internal"
 	localMetadata "github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourcedetectionprocessor/internal/gcp/internal/metadata"
 )
 
-func TestDetect(t *testing.T) {
-	// Set this before all tests to ensure metadata.onGCE() returns true
-	t.Setenv("GCE_METADATA_HOST", "169.254.169.254")
+type mockInstancesClient struct {
+	labels map[string]string
+	err    error
+}
 
+func (m *mockInstancesClient) Get(_ context.Context, _ *computepb.GetInstanceRequest) (*computepb.Instance, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &computepb.Instance{Labels: m.labels}, nil
+}
+
+func (*mockInstancesClient) Close() error { return nil }
+
+type mockInstancesBuilder struct {
+	client instancesAPI
+	err    error
+}
+
+func (b *mockInstancesBuilder) buildClient(_ context.Context) (instancesAPI, error) {
+	return b.client, b.err
+}
+
+func mustRe(p string) *regexp.Regexp {
+	r, err := regexp.Compile(p)
+	if err != nil {
+		panic(err)
+	}
+	return r
+}
+
+func TestDetect(t *testing.T) {
 	for _, tc := range []struct {
 		desc             string
 		detector         internal.Detector
 		expectErr        bool
 		expectedResource map[string]any
-		addFaasID        bool
 	}{
 		{
 			desc: "zonal GKE cluster",
@@ -36,17 +64,66 @@ func TestDetect(t *testing.T) {
 				cloudPlatform:       gcp.GKE,
 				gceHostName:         "my-gke-node-1234",
 				gkeHostID:           "1472385723456792345",
+				gkeHostType:         "e2-standard-4",
 				gkeClusterName:      "my-cluster",
 				gkeAvailabilityZone: "us-central1-c",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID:        "my-project",
-				conventions.AttributeCloudPlatform:         conventions.AttributeCloudPlatformGCPKubernetesEngine,
-				conventions.AttributeK8SClusterName:        "my-cluster",
-				conventions.AttributeCloudAvailabilityZone: "us-central1-c",
-				conventions.AttributeHostID:                "1472385723456792345",
-				conventions.AttributeHostName:              "my-gke-node-1234",
+				"cloud.provider":          "gcp",
+				"cloud.account.id":        "my-project",
+				"cloud.platform":          "gcp_kubernetes_engine",
+				"k8s.cluster.name":        "my-cluster",
+				"cloud.availability_zone": "us-central1-c",
+				"cloud.region":            "us-central1",
+				"host.id":                 "1472385723456792345",
+				"host.name":               "my-gke-node-1234",
+				"host.type":               "e2-standard-4",
+			},
+		},
+		{
+			desc: "zonal GKE cluster with host.type disabled",
+			detector: newTestDetector(&fakeGCPDetector{
+				projectID:           "my-project",
+				cloudPlatform:       gcp.GKE,
+				gceHostName:         "my-gke-node-1234",
+				gkeHostID:           "1472385723456792345",
+				gkeHostType:         "e2-standard-4",
+				gkeClusterName:      "my-cluster",
+				gkeAvailabilityZone: "us-central1-c",
+			}, func(cfg *localMetadata.ResourceAttributesConfig) {
+				cfg.HostType.Enabled = false
+			}),
+			expectedResource: map[string]any{
+				"cloud.provider":          "gcp",
+				"cloud.account.id":        "my-project",
+				"cloud.platform":          "gcp_kubernetes_engine",
+				"k8s.cluster.name":        "my-cluster",
+				"cloud.availability_zone": "us-central1-c",
+				"cloud.region":            "us-central1",
+				"host.id":                 "1472385723456792345",
+				"host.name":               "my-gke-node-1234",
+			},
+		},
+		{
+			desc: "zonal GKE cluster with host type fetch error",
+			detector: newTestDetector(&fakeGCPDetector{
+				projectID:           "my-project",
+				cloudPlatform:       gcp.GKE,
+				gceHostName:         "my-gke-node-1234",
+				gkeHostID:           "1472385723456792345",
+				gkeHostTypeErr:      errors.New("compute instances.get returned 403 Forbidden"),
+				gkeClusterName:      "my-cluster",
+				gkeAvailabilityZone: "us-central1-c",
+			}),
+			expectedResource: map[string]any{
+				"cloud.provider":          "gcp",
+				"cloud.account.id":        "my-project",
+				"cloud.platform":          "gcp_kubernetes_engine",
+				"k8s.cluster.name":        "my-cluster",
+				"cloud.availability_zone": "us-central1-c",
+				"cloud.region":            "us-central1",
+				"host.id":                 "1472385723456792345",
+				"host.name":               "my-gke-node-1234",
 			},
 		},
 		{
@@ -56,17 +133,18 @@ func TestDetect(t *testing.T) {
 				cloudPlatform:  gcp.GKE,
 				gceHostName:    "my-gke-node-1234",
 				gkeHostID:      "1472385723456792345",
+				gkeHostTypeErr: errors.New("compute instances.get returned 403 Forbidden"),
 				gkeClusterName: "my-cluster",
 				gkeRegion:      "us-central1",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPKubernetesEngine,
-				conventions.AttributeK8SClusterName: "my-cluster",
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeHostID:         "1472385723456792345",
-				conventions.AttributeHostName:       "my-gke-node-1234",
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
+				"cloud.platform":   "gcp_kubernetes_engine",
+				"k8s.cluster.name": "my-cluster",
+				"cloud.region":     "us-central1",
+				"host.id":          "1472385723456792345",
+				"host.name":        "my-gke-node-1234",
 			},
 		},
 		{
@@ -74,18 +152,19 @@ func TestDetect(t *testing.T) {
 			detector: newTestDetector(&fakeGCPDetector{
 				projectID:      "my-project",
 				cloudPlatform:  gcp.GKE,
-				gceHostNameErr: fmt.Errorf("metadata endpoint is concealed"),
+				gceHostNameErr: errors.New("metadata endpoint is concealed"),
 				gkeHostID:      "1472385723456792345",
+				gkeHostTypeErr: errors.New("compute instances.get returned 403 Forbidden"),
 				gkeClusterName: "my-cluster",
 				gkeRegion:      "us-central1",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPKubernetesEngine,
-				conventions.AttributeK8SClusterName: "my-cluster",
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeHostID:         "1472385723456792345",
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
+				"cloud.platform":   "gcp_kubernetes_engine",
+				"k8s.cluster.name": "my-cluster",
+				"cloud.region":     "us-central1",
+				"host.id":          "1472385723456792345",
 			},
 		},
 		{
@@ -102,14 +181,14 @@ func TestDetect(t *testing.T) {
 				gcpGceInstanceName:     "my-gke-node-1234",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID:        "my-project",
-				conventions.AttributeCloudPlatform:         conventions.AttributeCloudPlatformGCPComputeEngine,
-				conventions.AttributeHostID:                "1472385723456792345",
-				conventions.AttributeHostName:              "my-gke-node-1234",
-				conventions.AttributeHostType:              "n1-standard1",
-				conventions.AttributeCloudRegion:           "us-central1",
-				conventions.AttributeCloudAvailabilityZone: "us-central1-c",
+				"cloud.provider":          "gcp",
+				"cloud.account.id":        "my-project",
+				"cloud.platform":          "gcp_compute_engine",
+				"host.id":                 "1472385723456792345",
+				"host.name":               "my-gke-node-1234",
+				"host.type":               "n1-standard1",
+				"cloud.region":            "us-central1",
+				"cloud.availability_zone": "us-central1-c",
 			},
 		},
 		{
@@ -129,16 +208,47 @@ func TestDetect(t *testing.T) {
 				cfg.GcpGceInstanceName.Enabled = true
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID:        "my-project",
-				conventions.AttributeCloudPlatform:         conventions.AttributeCloudPlatformGCPComputeEngine,
-				conventions.AttributeHostID:                "1472385723456792345",
-				conventions.AttributeHostName:              "my-gke-node-1234",
-				conventions.AttributeHostType:              "n1-standard1",
-				conventions.AttributeCloudRegion:           "us-central1",
-				conventions.AttributeCloudAvailabilityZone: "us-central1-c",
-				"gcp.gce.instance.hostname":                "custom.dns.example.com",
-				"gcp.gce.instance.name":                    "my-gke-node-1234",
+				"cloud.provider":            "gcp",
+				"cloud.account.id":          "my-project",
+				"cloud.platform":            "gcp_compute_engine",
+				"host.id":                   "1472385723456792345",
+				"host.name":                 "my-gke-node-1234",
+				"host.type":                 "n1-standard1",
+				"cloud.region":              "us-central1",
+				"cloud.availability_zone":   "us-central1-c",
+				"gcp.gce.instance.hostname": "custom.dns.example.com",
+				"gcp.gce.instance.name":     "my-gke-node-1234",
+			},
+		},
+		{
+			desc: "GCE with MIG",
+			detector: newTestDetector(&fakeGCPDetector{
+				projectID:              "my-project",
+				cloudPlatform:          gcp.GCE,
+				gceHostID:              "1472385723456792345",
+				gceHostName:            "my-gke-node-1234",
+				gceHostType:            "n1-standard1",
+				gceAvailabilityZone:    "us-central1-c",
+				gceRegion:              "us-central1",
+				gcpGceInstanceHostname: "custom.dns.example.com",
+				gcpGceInstanceName:     "my-gke-node-1234",
+				gcpGceManagedInstanceGroup: gcp.ManagedInstanceGroup{
+					Name:     "my-gke-node",
+					Location: "us-central1",
+					Type:     gcp.Region,
+				},
+			}),
+			expectedResource: map[string]any{
+				"cloud.provider":                        "gcp",
+				"cloud.account.id":                      "my-project",
+				"cloud.platform":                        "gcp_compute_engine",
+				"host.id":                               "1472385723456792345",
+				"host.name":                             "my-gke-node-1234",
+				"host.type":                             "n1-standard1",
+				"cloud.region":                          "us-central1",
+				"cloud.availability_zone":               "us-central1-c",
+				"gcp.gce.instance_group_manager.name":   "my-gke-node",
+				"gcp.gce.instance_group_manager.region": "us-central1",
 			},
 		},
 		{
@@ -152,36 +262,34 @@ func TestDetect(t *testing.T) {
 				faaSVersion:     "123456",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPCloudRun,
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeFaaSName:       "my-service",
-				conventions.AttributeFaaSVersion:    "123456",
-				conventions.AttributeFaaSInstance:   "1472385723456792345",
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
+				"cloud.platform":   "gcp_cloud_run",
+				"cloud.region":     "us-central1",
+				"faas.name":        "my-service",
+				"faas.version":     "123456",
+				"faas.instance":    "1472385723456792345",
 			},
 		},
 		{
-			desc: "Cloud Run with feature gate disabled",
+			desc: "Cloud Run Worker Pool",
 			detector: newTestDetector(&fakeGCPDetector{
 				projectID:       "my-project",
-				cloudPlatform:   gcp.CloudRun,
+				cloudPlatform:   gcp.CloudRunWorkerPool,
 				faaSID:          "1472385723456792345",
 				faaSCloudRegion: "us-central1",
 				faaSName:        "my-service",
 				faaSVersion:     "123456",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPCloudRun,
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeFaaSName:       "my-service",
-				conventions.AttributeFaaSVersion:    "123456",
-				conventions.AttributeFaaSInstance:   "1472385723456792345",
-				conventions.AttributeFaaSID:         "1472385723456792345",
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
+				"cloud.platform":   "gcp_cloud_run",
+				"cloud.region":     "us-central1",
+				"faas.name":        "my-service",
+				"faas.version":     "123456",
+				"faas.instance":    "1472385723456792345",
 			},
-			addFaasID: true,
 		},
 		{
 			desc: "Cloud Run Job",
@@ -195,18 +303,18 @@ func TestDetect(t *testing.T) {
 				gcpCloudRunJobTaskIndex: "2",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPCloudRun,
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeFaaSName:       "my-service",
-				conventions.AttributeFaaSInstance:   "1472385723456792345",
-				"gcp.cloud_run.job.execution":       "my-service-ajg89",
-				"gcp.cloud_run.job.task_index":      "2",
+				"cloud.provider":               "gcp",
+				"cloud.account.id":             "my-project",
+				"cloud.platform":               "gcp_cloud_run",
+				"cloud.region":                 "us-central1",
+				"faas.name":                    "my-service",
+				"faas.instance":                "1472385723456792345",
+				"gcp.cloud_run.job.execution":  "my-service-ajg89",
+				"gcp.cloud_run.job.task_index": int64(2),
 			},
 		},
 		{
-			desc: "Cloud Run Job with feature gate disabled",
+			desc: "Cloud Run Job invalid task index",
 			detector: newTestDetector(&fakeGCPDetector{
 				projectID:               "my-project",
 				cloudPlatform:           gcp.CloudRunJob,
@@ -214,20 +322,17 @@ func TestDetect(t *testing.T) {
 				faaSCloudRegion:         "us-central1",
 				faaSName:                "my-service",
 				gcpCloudRunJobExecution: "my-service-ajg89",
-				gcpCloudRunJobTaskIndex: "2",
+				gcpCloudRunJobTaskIndex: "not-a-number",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPCloudRun,
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeFaaSName:       "my-service",
-				conventions.AttributeFaaSInstance:   "1472385723456792345",
-				conventions.AttributeFaaSID:         "1472385723456792345",
-				"gcp.cloud_run.job.execution":       "my-service-ajg89",
-				"gcp.cloud_run.job.task_index":      "2",
+				"cloud.provider":              "gcp",
+				"cloud.account.id":            "my-project",
+				"cloud.platform":              "gcp_cloud_run",
+				"cloud.region":                "us-central1",
+				"faas.name":                   "my-service",
+				"faas.instance":               "1472385723456792345",
+				"gcp.cloud_run.job.execution": "my-service-ajg89",
 			},
-			addFaasID: true,
 		},
 		{
 			desc: "Cloud Functions",
@@ -240,36 +345,14 @@ func TestDetect(t *testing.T) {
 				faaSVersion:     "123456",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPCloudFunctions,
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeFaaSName:       "my-service",
-				conventions.AttributeFaaSVersion:    "123456",
-				conventions.AttributeFaaSInstance:   "1472385723456792345",
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
+				"cloud.platform":   "gcp_cloud_functions",
+				"cloud.region":     "us-central1",
+				"faas.name":        "my-service",
+				"faas.version":     "123456",
+				"faas.instance":    "1472385723456792345",
 			},
-		},
-		{
-			desc: "Cloud Functions with feature gate disabled",
-			detector: newTestDetector(&fakeGCPDetector{
-				projectID:       "my-project",
-				cloudPlatform:   gcp.CloudFunctions,
-				faaSID:          "1472385723456792345",
-				faaSCloudRegion: "us-central1",
-				faaSName:        "my-service",
-				faaSVersion:     "123456",
-			}),
-			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  conventions.AttributeCloudPlatformGCPCloudFunctions,
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeFaaSName:       "my-service",
-				conventions.AttributeFaaSVersion:    "123456",
-				conventions.AttributeFaaSInstance:   "1472385723456792345",
-				conventions.AttributeFaaSID:         "1472385723456792345",
-			},
-			addFaasID: true,
 		},
 		{
 			desc: "App Engine Standard",
@@ -283,39 +366,15 @@ func TestDetect(t *testing.T) {
 				appEngineServiceVersion:   "123456",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID:        "my-project",
-				conventions.AttributeCloudPlatform:         conventions.AttributeCloudPlatformGCPAppEngine,
-				conventions.AttributeCloudRegion:           "us-central1",
-				conventions.AttributeCloudAvailabilityZone: "us-central1-c",
-				conventions.AttributeFaaSName:              "my-service",
-				conventions.AttributeFaaSVersion:           "123456",
-				conventions.AttributeFaaSInstance:          "1472385723456792345",
+				"cloud.provider":          "gcp",
+				"cloud.account.id":        "my-project",
+				"cloud.platform":          "gcp_app_engine",
+				"cloud.region":            "us-central1",
+				"cloud.availability_zone": "us-central1-c",
+				"faas.name":               "my-service",
+				"faas.version":            "123456",
+				"faas.instance":           "1472385723456792345",
 			},
-		},
-		{
-			desc: "App Engine Standard with feature gate disabled",
-			detector: newTestDetector(&fakeGCPDetector{
-				projectID:                 "my-project",
-				cloudPlatform:             gcp.AppEngineStandard,
-				appEngineServiceInstance:  "1472385723456792345",
-				appEngineAvailabilityZone: "us-central1-c",
-				appEngineRegion:           "us-central1",
-				appEngineServiceName:      "my-service",
-				appEngineServiceVersion:   "123456",
-			}),
-			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID:        "my-project",
-				conventions.AttributeCloudPlatform:         conventions.AttributeCloudPlatformGCPAppEngine,
-				conventions.AttributeCloudRegion:           "us-central1",
-				conventions.AttributeCloudAvailabilityZone: "us-central1-c",
-				conventions.AttributeFaaSName:              "my-service",
-				conventions.AttributeFaaSVersion:           "123456",
-				conventions.AttributeFaaSInstance:          "1472385723456792345",
-				conventions.AttributeFaaSID:                "1472385723456792345",
-			},
-			addFaasID: true,
 		},
 		{
 			desc: "App Engine Flex",
@@ -329,39 +388,15 @@ func TestDetect(t *testing.T) {
 				appEngineServiceVersion:   "123456",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID:        "my-project",
-				conventions.AttributeCloudPlatform:         conventions.AttributeCloudPlatformGCPAppEngine,
-				conventions.AttributeCloudRegion:           "us-central1",
-				conventions.AttributeCloudAvailabilityZone: "us-central1-c",
-				conventions.AttributeFaaSName:              "my-service",
-				conventions.AttributeFaaSVersion:           "123456",
-				conventions.AttributeFaaSInstance:          "1472385723456792345",
+				"cloud.provider":          "gcp",
+				"cloud.account.id":        "my-project",
+				"cloud.platform":          "gcp_app_engine",
+				"cloud.region":            "us-central1",
+				"cloud.availability_zone": "us-central1-c",
+				"faas.name":               "my-service",
+				"faas.version":            "123456",
+				"faas.instance":           "1472385723456792345",
 			},
-		},
-		{
-			desc: "App Engine Flex with feature gate disabled",
-			detector: newTestDetector(&fakeGCPDetector{
-				projectID:                 "my-project",
-				cloudPlatform:             gcp.AppEngineFlex,
-				appEngineServiceInstance:  "1472385723456792345",
-				appEngineAvailabilityZone: "us-central1-c",
-				appEngineRegion:           "us-central1",
-				appEngineServiceName:      "my-service",
-				appEngineServiceVersion:   "123456",
-			}),
-			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID:        "my-project",
-				conventions.AttributeCloudPlatform:         conventions.AttributeCloudPlatformGCPAppEngine,
-				conventions.AttributeCloudRegion:           "us-central1",
-				conventions.AttributeCloudAvailabilityZone: "us-central1-c",
-				conventions.AttributeFaaSName:              "my-service",
-				conventions.AttributeFaaSVersion:           "123456",
-				conventions.AttributeFaaSInstance:          "1472385723456792345",
-				conventions.AttributeFaaSID:                "1472385723456792345",
-			},
-			addFaasID: true,
 		},
 		{
 			desc: "Bare Metal Solution",
@@ -373,11 +408,40 @@ func TestDetect(t *testing.T) {
 				gcpBareMetalSolutionProjectID:   "my-project",
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
-				conventions.AttributeCloudPlatform:  "gcp_bare_metal_solution",
-				conventions.AttributeCloudRegion:    "us-central1",
-				conventions.AttributeHostName:       "1472385723456792345",
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
+				"cloud.platform":   "gcp_bare_metal_solution",
+				"cloud.region":     "us-central1",
+				"host.name":        "1472385723456792345",
+			},
+		},
+		{
+			desc: "Bare Metal Solution with unknown cloud platform",
+			detector: newTestDetector(&fakeGCPDetector{
+				projectID:                       "my-project",
+				cloudPlatform:                   gcp.UnknownPlatform,
+				gcpBareMetalSolutionCloudRegion: "us-central1",
+				gcpBareMetalSolutionInstanceID:  "1472385723456792345",
+				gcpBareMetalSolutionProjectID:   "my-project",
+			}),
+			expectedResource: map[string]any{
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
+				"cloud.platform":   "gcp_bare_metal_solution",
+				"cloud.region":     "us-central1",
+				"host.name":        "1472385723456792345",
+			},
+		},
+		{
+			desc: "Bare Metal Solution with incomplete environment",
+			detector: newTestDetector(&fakeGCPDetector{
+				projectID:                     "my-project",
+				cloudPlatform:                 gcp.UnknownPlatform,
+				gcpBareMetalSolutionProjectID: "my-project",
+			}),
+			expectedResource: map[string]any{
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
 			},
 		},
 		{
@@ -387,33 +451,80 @@ func TestDetect(t *testing.T) {
 				cloudPlatform: gcp.UnknownPlatform,
 			}),
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider:  conventions.AttributeCloudProviderGCP,
-				conventions.AttributeCloudAccountID: "my-project",
+				"cloud.provider":   "gcp",
+				"cloud.account.id": "my-project",
 			},
 		},
 		{
+			// With fail_on_missing_metadata off (the default), partial metadata must not
+			// propagate an error: doing so fails collector startup rather than degrading.
 			desc: "error",
 			detector: newTestDetector(&fakeGCPDetector{
-				err: fmt.Errorf("failed to get metadata"),
+				err: errors.New("failed to get metadata"),
 			}),
-			expectErr: true,
 			expectedResource: map[string]any{
-				conventions.AttributeCloudProvider: conventions.AttributeCloudProviderGCP,
+				"cloud.provider": "gcp",
 			},
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			defer testutil.SetFeatureGateForTest(t, removeGCPFaasID, !tc.addFaasID)()
-			res, schema, err := tc.detector.Detect(context.TODO())
+			res, schema, err := tc.detector.Detect(t.Context())
 			if tc.expectErr {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
 			}
-			assert.Equal(t, conventions.SchemaURL, schema)
+			assert.Contains(t, schema, "https://opentelemetry.io/schemas/")
 			assert.Equal(t, tc.expectedResource, res.Attributes().AsRaw(), "Resource object returned is incorrect")
 		})
 	}
+}
+
+func TestDetectSkipsPlatformWhenContextIsDone(t *testing.T) {
+	fake := &fakeGCPDetector{
+		projectID:     "my-project",
+		cloudPlatform: gcp.GCE,
+	}
+	d := newTestDetector(fake)
+	d.onGCE = func(ctx context.Context) bool {
+		return ctx.Err() == nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	res, schema, err := d.Detect(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, schema)
+	assert.Equal(t, 0, res.Attributes().Len())
+	assert.False(t, fake.cloudPlatformCalled)
+}
+
+func TestDetectFailOnMissingMetadata(t *testing.T) {
+	d := newTestDetector(&fakeGCPDetector{
+		err: errors.New("failed to get metadata"),
+	})
+	d.failOnMissingMetadata = true
+
+	res, schema, err := d.Detect(t.Context())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "failed to get metadata")
+	assert.Empty(t, schema)
+	assert.Equal(t, 0, res.Attributes().Len())
+}
+
+func TestDetectFailOnInvalidTaskIndex(t *testing.T) {
+	d := newTestDetector(&fakeGCPDetector{
+		projectID:               "my-project",
+		cloudPlatform:           gcp.CloudRunJob,
+		gcpCloudRunJobTaskIndex: "not-a-number",
+	})
+	d.failOnMissingMetadata = true
+
+	res, schema, err := d.Detect(t.Context())
+	require.ErrorContains(t, err, `parsing "not-a-number"`)
+	assert.Empty(t, schema)
+	assert.Equal(t, 0, res.Attributes().Len())
 }
 
 func newTestDetector(gcpDetector *fakeGCPDetector, opts ...func(*localMetadata.ResourceAttributesConfig)) *detector {
@@ -422,9 +533,11 @@ func newTestDetector(gcpDetector *fakeGCPDetector, opts ...func(*localMetadata.R
 		opt(&cfg)
 	}
 	return &detector{
-		logger:   zap.NewNop(),
-		detector: gcpDetector,
-		rb:       localMetadata.NewResourceBuilder(cfg),
+		logger:          zap.NewNop(),
+		detector:        gcpDetector,
+		onGCE:           func(context.Context) bool { return true },
+		rb:              localMetadata.NewResourceBuilder(cfg),
+		hostTypeEnabled: cfg.HostType.Enabled,
 	}
 }
 
@@ -433,10 +546,13 @@ type fakeGCPDetector struct {
 	err                             error
 	projectID                       string
 	cloudPlatform                   gcp.Platform
+	cloudPlatformCalled             bool
 	gkeAvailabilityZone             string
 	gkeRegion                       string
 	gkeClusterName                  string
 	gkeHostID                       string
+	gkeHostType                     string
+	gkeHostTypeErr                  error
 	faaSName                        string
 	faaSVersion                     string
 	faaSID                          string
@@ -456,9 +572,113 @@ type fakeGCPDetector struct {
 	gcpCloudRunJobTaskIndex         string
 	gcpGceInstanceName              string
 	gcpGceInstanceHostname          string
+	gcpGceManagedInstanceGroup      gcp.ManagedInstanceGroup
 	gcpBareMetalSolutionInstanceID  string
 	gcpBareMetalSolutionCloudRegion string
 	gcpBareMetalSolutionProjectID   string
+}
+
+func TestGCELabels(t *testing.T) {
+	tests := []struct {
+		name            string
+		instanceLabels  map[string]string
+		instanceErr     error
+		builderErr      error
+		labelRegexes    []*regexp.Regexp
+		expectedPresent map[string]string
+		expectedAbsent  []string
+	}{
+		{
+			name: "success case two labels matched",
+			instanceLabels: map[string]string{
+				"tag1":  "val1",
+				"tag2":  "val2",
+				"other": "nope",
+			},
+			labelRegexes: []*regexp.Regexp{mustRe("^tag1$"), mustRe("^tag2$")},
+			expectedPresent: map[string]string{
+				"tag1": "val1",
+				"tag2": "val2",
+			},
+			expectedAbsent: []string{"other"},
+		},
+		{
+			name:            "error case in Get",
+			instanceErr:     errors.New("compute API is not available"),
+			labelRegexes:    []*regexp.Regexp{mustRe("^tag1$")},
+			expectedPresent: map[string]string{},
+			expectedAbsent:  []string{"tag1"},
+		},
+		{
+			name:            "buildClient error",
+			builderErr:      errors.New("failed to create compute client"),
+			labelRegexes:    []*regexp.Regexp{mustRe("^tag1$")},
+			expectedPresent: map[string]string{},
+			expectedAbsent:  []string{"tag1"},
+		},
+		{
+			name: "no labels match regexes",
+			instanceLabels: map[string]string{
+				"foo": "bar",
+				"baz": "qux",
+			},
+			labelRegexes:    []*regexp.Regexp{mustRe("^nomatch$")},
+			expectedPresent: map[string]string{},
+			expectedAbsent:  []string{"foo", "baz"},
+		},
+		{
+			name: "wildcard regex matches multiple",
+			instanceLabels: map[string]string{
+				"env_prod": "1",
+				"env_dev":  "0",
+				"other":    "x",
+			},
+			labelRegexes: []*regexp.Regexp{mustRe("^env_")},
+			expectedPresent: map[string]string{
+				"env_prod": "1",
+				"env_dev":  "0",
+			},
+			expectedAbsent: []string{"other"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newTestDetector(&fakeGCPDetector{
+				projectID:           "test-proj",
+				cloudPlatform:       gcp.GCE,
+				gceAvailabilityZone: "us-central1-a",
+				gceRegion:           "us-central1",
+				gcpGceInstanceName:  "test-vm",
+				gceHostID:           "1234567890",
+				gceHostName:         "test-vm",
+				gceHostType:         "n2-standard-2",
+			})
+
+			d.labelKeyRegexes = tt.labelRegexes
+			d.gceClientBuilder = &mockInstancesBuilder{
+				client: &mockInstancesClient{
+					labels: tt.instanceLabels,
+					err:    tt.instanceErr,
+				},
+				err: tt.builderErr,
+			}
+
+			res, _, err := d.Detect(t.Context())
+			assert.NoError(t, err)
+
+			attrs := res.Attributes()
+			for k, v := range tt.expectedPresent {
+				val, ok := attrs.Get(gceLabelPrefix + k)
+				assert.True(t, ok, "expected %s to be present", k)
+				assert.Equal(t, v, val.Str())
+			}
+			for _, k := range tt.expectedAbsent {
+				_, ok := attrs.Get(gceLabelPrefix + k)
+				assert.False(t, ok, "did not expect %s to be present", k)
+			}
+		})
+	}
 }
 
 func (f *fakeGCPDetector) ProjectID() (string, error) {
@@ -469,6 +689,7 @@ func (f *fakeGCPDetector) ProjectID() (string, error) {
 }
 
 func (f *fakeGCPDetector) CloudPlatform() gcp.Platform {
+	f.cloudPlatformCalled = true
 	return f.cloudPlatform
 }
 
@@ -494,6 +715,16 @@ func (f *fakeGCPDetector) GKEHostID() (string, error) {
 		return "", f.err
 	}
 	return f.gkeHostID, nil
+}
+
+func (f *fakeGCPDetector) GKEHostType() (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.gkeHostTypeErr != nil {
+		return "", f.gkeHostTypeErr
+	}
+	return f.gkeHostType, nil
 }
 
 func (f *fakeGCPDetector) FaaSName() (string, error) {
@@ -622,6 +853,13 @@ func (f *fakeGCPDetector) GCEInstanceHostname() (string, error) {
 	return f.gcpGceInstanceHostname, nil
 }
 
+func (f *fakeGCPDetector) GCEManagedInstanceGroup() (gcp.ManagedInstanceGroup, error) {
+	if f.err != nil {
+		return gcp.ManagedInstanceGroup{}, f.err
+	}
+	return f.gcpGceManagedInstanceGroup, nil
+}
+
 func (f *fakeGCPDetector) BareMetalSolutionInstanceID() (string, error) {
 	if f.err != nil {
 		return "", f.err
@@ -641,4 +879,47 @@ func (f *fakeGCPDetector) BareMetalSolutionProjectID() (string, error) {
 		return "", f.err
 	}
 	return f.gcpBareMetalSolutionProjectID, nil
+}
+
+func TestCompileLabelRegexes(t *testing.T) {
+	tests := []struct {
+		name        string
+		labels      []string
+		expectError bool
+	}{
+		{
+			name:        "valid regexes",
+			labels:      []string{"^tag1$", "^env_"},
+			expectError: false,
+		},
+		{
+			name:        "empty labels",
+			labels:      []string{},
+			expectError: false,
+		},
+		{
+			name:        "invalid regex in config",
+			labels:      []string{"[invalid"},
+			expectError: true,
+		},
+		{
+			name:        "invalid regex among valid ones",
+			labels:      []string{"^valid$", "[also-invalid", "^another-valid$"},
+			expectError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Labels: tt.labels}
+			regexes, err := compileLabelRegexes(cfg)
+			if tt.expectError {
+				assert.Error(t, err)
+				assert.Nil(t, regexes)
+			} else {
+				assert.NoError(t, err)
+				assert.Len(t, regexes, len(tt.labels))
+			}
+		})
+	}
 }

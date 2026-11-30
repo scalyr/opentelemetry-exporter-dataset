@@ -4,7 +4,6 @@
 package azureblobreceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/azureblobreceiver"
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,6 +11,8 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/azureblobreceiver/internal/metadata"
 )
 
 func TestNewFactory(t *testing.T) {
@@ -20,21 +21,21 @@ func TestNewFactory(t *testing.T) {
 	assert.NotNil(t, f)
 }
 
-func TestCreateTracesReceiver(t *testing.T) {
+func TestCreateTraces(t *testing.T) {
 	f := NewFactory()
-	ctx := context.Background()
-	params := receivertest.NewNopSettings()
-	receiver, err := f.CreateTracesReceiver(ctx, params, getConfig(), consumertest.NewNop())
+	ctx := t.Context()
+	params := receivertest.NewNopSettings(metadata.Type)
+	receiver, err := f.CreateTraces(ctx, params, getConfig(), consumertest.NewNop())
 
 	require.NoError(t, err)
 	assert.NotNil(t, receiver)
 }
 
-func TestCreateLogsReceiver(t *testing.T) {
+func TestCreateLogs(t *testing.T) {
 	f := NewFactory()
-	ctx := context.Background()
-	params := receivertest.NewNopSettings()
-	receiver, err := f.CreateLogsReceiver(ctx, params, getConfig(), consumertest.NewNop())
+	ctx := t.Context()
+	params := receivertest.NewNopSettings(metadata.Type)
+	receiver, err := f.CreateLogs(ctx, params, getConfig(), consumertest.NewNop())
 
 	require.NoError(t, err)
 	assert.NotNil(t, receiver)
@@ -42,13 +43,13 @@ func TestCreateLogsReceiver(t *testing.T) {
 
 func TestTracesAndLogsReceiversAreSame(t *testing.T) {
 	f := NewFactory()
-	ctx := context.Background()
-	params := receivertest.NewNopSettings()
+	ctx := t.Context()
+	params := receivertest.NewNopSettings(metadata.Type)
 	config := getConfig()
-	logsReceiver, err := f.CreateLogsReceiver(ctx, params, config, consumertest.NewNop())
+	logsReceiver, err := f.CreateLogs(ctx, params, config, consumertest.NewNop())
 	require.NoError(t, err)
 
-	tracesReceiver, err := f.CreateTracesReceiver(ctx, params, config, consumertest.NewNop())
+	tracesReceiver, err := f.CreateTraces(ctx, params, config, consumertest.NewNop())
 	require.NoError(t, err)
 
 	assert.Equal(t, logsReceiver, tracesReceiver)
@@ -58,7 +59,7 @@ func getConfig() component.Config {
 	return &Config{
 		Authentication:   "connection_string",
 		ConnectionString: goodConnectionString,
-		Logs:             LogsConfig{ContainerName: logsContainerName},
-		Traces:           TracesConfig{ContainerName: tracesContainerName},
+		Logs:             LogsConfig{ContainerName: logsContainerName, Encoding: EncodingOTLPJSON},
+		Traces:           TracesConfig{ContainerName: tracesContainerName, Encoding: EncodingOTLPJSON},
 	}
 }

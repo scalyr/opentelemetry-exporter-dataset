@@ -39,7 +39,7 @@ func TestDecodeEvent(t *testing.T) {
 
 func TestDecodeMetrics(t *testing.T) {
 	metrics := pmetric.NewMetrics()
-	scopeMemtrics := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+	scopeMetrics := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 	jsonData, err := os.ReadFile(filepath.Join("testdata", "collectd.json"))
 	require.NoError(t, err)
 
@@ -48,16 +48,12 @@ func TestDecodeMetrics(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, cdr := range records {
-		err = cdr.appendToMetrics(zap.NewNop(), scopeMemtrics, map[string]string{})
+		err = cdr.appendToMetrics(zap.NewNop(), scopeMetrics, map[string]string{})
 		assert.NoError(t, err)
 	}
 	assert.Equal(t, 10, metrics.MetricCount())
 
 	assertMetricsEqual(t, metrics)
-}
-
-func createPtrFloat64(v float64) *float64 {
-	return &v
 }
 
 func TestStartTimestamp(t *testing.T) {
@@ -70,8 +66,8 @@ func TestStartTimestamp(t *testing.T) {
 		{
 			name: "metric type cumulative distribution",
 			record: collectDRecord{
-				Time:     createPtrFloat64(10),
-				Interval: createPtrFloat64(5),
+				Time:     new(float64(10)),
+				Interval: new(float64(5)),
 			},
 			metricDescriptorType: "cumulative",
 			wantStartTimestamp:   pcommon.NewTimestampFromTime(time.Unix(5, 0)),
@@ -79,8 +75,8 @@ func TestStartTimestamp(t *testing.T) {
 		{
 			name: "metric type cumulative double",
 			record: collectDRecord{
-				Time:     createPtrFloat64(10),
-				Interval: createPtrFloat64(5),
+				Time:     new(float64(10)),
+				Interval: new(float64(5)),
 			},
 			metricDescriptorType: "cumulative",
 			wantStartTimestamp:   pcommon.NewTimestampFromTime(time.Unix(5, 0)),
@@ -88,8 +84,8 @@ func TestStartTimestamp(t *testing.T) {
 		{
 			name: "metric type cumulative int64",
 			record: collectDRecord{
-				Time:     createPtrFloat64(10),
-				Interval: createPtrFloat64(5),
+				Time:     new(float64(10)),
+				Interval: new(float64(5)),
 			},
 			metricDescriptorType: "cumulative",
 			wantStartTimestamp:   pcommon.NewTimestampFromTime(time.Unix(5, 0)),
@@ -97,8 +93,8 @@ func TestStartTimestamp(t *testing.T) {
 		{
 			name: "metric type non-cumulative gauge distribution",
 			record: collectDRecord{
-				Time:     createPtrFloat64(0),
-				Interval: createPtrFloat64(0),
+				Time:     new(float64(0)),
+				Interval: new(float64(0)),
 			},
 			metricDescriptorType: "gauge",
 			wantStartTimestamp:   pcommon.NewTimestampFromTime(time.Unix(0, 0)),
@@ -106,8 +102,8 @@ func TestStartTimestamp(t *testing.T) {
 		{
 			name: "metric type non-cumulative gauge int64",
 			record: collectDRecord{
-				Time:     createPtrFloat64(0),
-				Interval: createPtrFloat64(0),
+				Time:     new(float64(0)),
+				Interval: new(float64(0)),
 			},
 			metricDescriptorType: "gauge",
 			wantStartTimestamp:   pcommon.NewTimestampFromTime(time.Unix(0, 0)),
@@ -115,8 +111,8 @@ func TestStartTimestamp(t *testing.T) {
 		{
 			name: "metric type non-cumulativegauge double",
 			record: collectDRecord{
-				Time:     createPtrFloat64(0),
-				Interval: createPtrFloat64(0),
+				Time:     new(float64(0)),
+				Interval: new(float64(0)),
 			},
 			metricDescriptorType: "gauge",
 			wantStartTimestamp:   pcommon.NewTimestampFromTime(time.Unix(0, 0)),

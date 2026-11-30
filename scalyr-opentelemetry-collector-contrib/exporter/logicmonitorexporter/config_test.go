@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
@@ -22,6 +23,18 @@ import (
 )
 
 func TestConfigValidation(t *testing.T) {
+	emptyEndpointClientConfig := confighttp.NewDefaultClientConfig()
+	emptyEndpointClientConfig.Endpoint = ""
+
+	missingSchemeClientConfig := confighttp.NewDefaultClientConfig()
+	missingSchemeClientConfig.Endpoint = "test.com/dummy"
+
+	invalidFormatClientConfig := confighttp.NewDefaultClientConfig()
+	invalidFormatClientConfig.Endpoint = "invalid.com@#$%"
+
+	validClientConfig := confighttp.NewDefaultClientConfig()
+	validClientConfig.Endpoint = "http://validurl.com/rest"
+
 	testcases := []struct {
 		name         string
 		cfg          *Config
@@ -31,9 +44,7 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name: "empty endpoint",
 			cfg: &Config{
-				ClientConfig: confighttp.ClientConfig{
-					Endpoint: "",
-				},
+				ClientConfig: emptyEndpointClientConfig,
 			},
 			wantErr:      true,
 			errorMessage: "endpoint should not be empty",
@@ -41,9 +52,7 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name: "missing http scheme",
 			cfg: &Config{
-				ClientConfig: confighttp.ClientConfig{
-					Endpoint: "test.com/dummy",
-				},
+				ClientConfig: missingSchemeClientConfig,
 			},
 			wantErr:      true,
 			errorMessage: "endpoint must be valid",
@@ -51,9 +60,7 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name: "invalid endpoint format",
 			cfg: &Config{
-				ClientConfig: confighttp.ClientConfig{
-					Endpoint: "invalid.com@#$%",
-				},
+				ClientConfig: invalidFormatClientConfig,
 			},
 			wantErr:      true,
 			errorMessage: "endpoint must be valid",
@@ -61,9 +68,7 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name: "valid config",
 			cfg: &Config{
-				ClientConfig: confighttp.ClientConfig{
-					Endpoint: "http://validurl.com/rest",
-				},
+				ClientConfig: validClientConfig,
 			},
 			wantErr:      false,
 			errorMessage: "",
@@ -79,7 +84,7 @@ func TestConfigValidation(t *testing.T) {
 			}
 			if tc.wantErr {
 				assert.Error(t, err)
-				if len(tc.errorMessage) != 0 {
+				if tc.errorMessage != "" {
 					assert.Equal(t, errors.New(tc.errorMessage), err, "Error messages must match")
 				}
 				return
@@ -95,6 +100,21 @@ func TestLoadConfig(t *testing.T) {
 	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
 	require.NoError(t, err)
 
+	apitokenClientConfig := confighttp.NewDefaultClientConfig()
+	apitokenClientConfig.Endpoint = "https://company.logicmonitor.com/rest"
+
+	bearertokenClientConfig := confighttp.NewDefaultClientConfig()
+	bearertokenClientConfig.Endpoint = "https://company.logicmonitor.com/rest"
+	bearertokenClientConfig.Headers = configopaque.MapList{
+		{Name: "Authorization", Value: "Bearer <token>"},
+	}
+
+	resourceMappingClientConfig := confighttp.NewDefaultClientConfig()
+	resourceMappingClientConfig.Endpoint = "https://company.logicmonitor.com/rest"
+	resourceMappingClientConfig.Headers = configopaque.MapList{
+		{Name: "Authorization", Value: "Bearer <token>"},
+	}
+
 	tests := []struct {
 		id       component.ID
 		expected component.Config
@@ -103,10 +123,8 @@ func TestLoadConfig(t *testing.T) {
 			id: component.NewIDWithName(metadata.Type, "apitoken"),
 			expected: &Config{
 				BackOffConfig: configretry.NewDefaultBackOffConfig(),
-				QueueSettings: exporterhelper.NewDefaultQueueSettings(),
-				ClientConfig: confighttp.ClientConfig{
-					Endpoint: "https://company.logicmonitor.com/rest",
-				},
+				QueueSettings: configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
+				ClientConfig:  apitokenClientConfig,
 				APIToken: APIToken{
 					AccessID:  "accessid",
 					AccessKey: "accesskey",
@@ -117,26 +135,16 @@ func TestLoadConfig(t *testing.T) {
 			id: component.NewIDWithName(metadata.Type, "bearertoken"),
 			expected: &Config{
 				BackOffConfig: configretry.NewDefaultBackOffConfig(),
-				QueueSettings: exporterhelper.NewDefaultQueueSettings(),
-				ClientConfig: confighttp.ClientConfig{
-					Endpoint: "https://company.logicmonitor.com/rest",
-					Headers: map[string]configopaque.String{
-						"Authorization": "Bearer <token>",
-					},
-				},
+				QueueSettings: configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
+				ClientConfig:  bearertokenClientConfig,
 			},
 		},
 		{
 			id: component.NewIDWithName(metadata.Type, "resource-mapping-op"),
 			expected: &Config{
 				BackOffConfig: configretry.NewDefaultBackOffConfig(),
-				QueueSettings: exporterhelper.NewDefaultQueueSettings(),
-				ClientConfig: confighttp.ClientConfig{
-					Endpoint: "https://company.logicmonitor.com/rest",
-					Headers: map[string]configopaque.String{
-						"Authorization": "Bearer <token>",
-					},
-				},
+				QueueSettings: configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
+				ClientConfig:  resourceMappingClientConfig,
 				Logs: LogsConfig{
 					ResourceMappingOperation: "or",
 				},
@@ -153,7 +161,7 @@ func TestLoadConfig(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sub.Unmarshal(cfg))
 
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}
@@ -173,7 +181,7 @@ func TestUnmarshal(t *testing.T) {
 					"resource_mapping_op": "invalid_op",
 				},
 			}),
-			err: "'logs.resource_mapping_op': unsupported mapping operation \"invalid_op\"",
+			err: "'logs.resource_mapping_op' unsupported mapping operation \"invalid_op\"",
 		},
 	}
 

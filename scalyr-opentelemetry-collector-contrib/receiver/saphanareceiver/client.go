@@ -11,7 +11,7 @@ import (
 	"fmt"
 
 	sapdriver "github.com/SAP/go-hdb/driver"
-	"go.opentelemetry.io/collector/receiver/scrapererror"
+	"go.opentelemetry.io/collector/scraper/scrapererror"
 )
 
 // Interface for a SAP HANA client. Implementation can be faked for testing.
@@ -79,8 +79,8 @@ type sapHanaConnectionFactory interface {
 
 type defaultConnectionFactory struct{}
 
-func (f *defaultConnectionFactory) getConnection(c driver.Connector) dbWrapper {
-	wrapper := standardDBWrapper{db: sql.OpenDB((c))}
+func (*defaultConnectionFactory) getConnection(c driver.Connector) dbWrapper {
+	wrapper := standardDBWrapper{db: sql.OpenDB(c)}
 	return &wrapper
 }
 
@@ -102,7 +102,7 @@ func newSapHanaClient(cfg *Config, factory sapHanaConnectionFactory) client {
 }
 
 func (c *sapHanaClient) Connect(ctx context.Context) error {
-	connector, err := sapdriver.NewDSNConnector(fmt.Sprintf("hdb://%s:%s@%s", c.receiverConfig.Username, string(c.receiverConfig.Password), c.receiverConfig.TCPAddrConfig.Endpoint))
+	connectorConfig, err := sapdriver.ParseDSNConfig(fmt.Sprintf("hdb://%s:%s@%s", c.receiverConfig.Username, string(c.receiverConfig.Password), c.receiverConfig.TCPAddrConfig.Endpoint))
 	if err != nil {
 		return fmt.Errorf("error generating DSN for SAP HANA connection: %w", err)
 	}
@@ -111,8 +111,13 @@ func (c *sapHanaClient) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("error generating TLS config for SAP HANA connection: %w", err)
 	}
-	connector.SetTLSConfig(tls)
-	connector.SetApplicationName("OpenTelemetry Collector")
+	connectorConfig.TLSConfig = tls
+	connectorConfig.ApplicationName = "OpenTelemetry Collector"
+
+	connector, err := sapdriver.NewConfigConnector(connectorConfig)
+	if err != nil {
+		return fmt.Errorf("error creating SAP HANA connector: %w", err)
+	}
 
 	client := c.connectionFactory.getConnection(connector)
 

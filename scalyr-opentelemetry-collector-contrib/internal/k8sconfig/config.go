@@ -5,6 +5,7 @@ package k8sconfig // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	k8s "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
@@ -27,7 +29,7 @@ import (
 
 func init() {
 	k8sruntime.ReallyCrash = false
-	k8sruntime.PanicHandlers = []func(any){}
+	k8sruntime.PanicHandlers = []func(context.Context, any){}
 }
 
 // AuthType describes the type of authentication to use for the K8s API
@@ -48,6 +50,15 @@ const (
 	AuthTypeTLS AuthType = "tls"
 )
 
+const (
+	// DefaultKubeAPIQPS is the default number of queries per second to the Kubernetes API.
+	// Matches client-go's built-in default.
+	DefaultKubeAPIQPS float32 = 5
+	// DefaultKubeAPIBurst is the default burst limit for requests to the Kubernetes API.
+	// Matches client-go's built-in default.
+	DefaultKubeAPIBurst int = 10
+)
+
 var authTypes = map[AuthType]bool{
 	AuthTypeNone:           true,
 	AuthTypeServiceAccount: true,
@@ -65,12 +76,28 @@ type APIConfig struct {
 
 	// When using auth_type `kubeConfig`, override the current context.
 	Context string `mapstructure:"context"`
+
+	// KubeAPIQPS is the maximum number of queries per second to the Kubernetes API.
+	// Uses client-go's default (5) if unset. Increase if you see client-side throttling warnings.
+	KubeAPIQPS float32 `mapstructure:"kube_api_qps"`
+
+	// KubeAPIBurst is the maximum burst of requests to the Kubernetes API.
+	// Uses client-go's default (10) if unset. Increase if you see client-side throttling warnings.
+	KubeAPIBurst int `mapstructure:"kube_api_burst"`
 }
 
 // Validate validates the K8s API config
 func (c APIConfig) Validate() error {
 	if !authTypes[c.AuthType] {
 		return fmt.Errorf("invalid authType for kubernetes: %v", c.AuthType)
+	}
+
+	if c.KubeAPIQPS < 0 {
+		return errors.New("kube_api_qps must be greater than 0")
+	}
+
+	if c.KubeAPIBurst < 0 {
+		return errors.New("kube_api_burst must be greater than 0")
 	}
 
 	return nil
@@ -86,8 +113,8 @@ func CreateRestConfig(apiConf APIConfig) (*rest.Config, error) {
 	var k8sHost string
 	if authType != AuthTypeKubeConfig {
 		host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
-		if len(host) == 0 || len(port) == 0 {
-			return nil, fmt.Errorf("unable to load k8s config, KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT must be defined")
+		if host == "" || port == "" {
+			return nil, errors.New("unable to load k8s config, KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT must be defined")
 		}
 		k8sHost = "https://" + net.JoinHostPort(host, port)
 	}
@@ -100,8 +127,8 @@ func CreateRestConfig(apiConf APIConfig) (*rest.Config, error) {
 			configOverrides.CurrentContext = apiConf.Context
 		}
 		authConf, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
-			loadingRules, configOverrides).ClientConfig()
-
+			loadingRules, configOverrides,
+		).ClientConfig()
 		if err != nil {
 			return nil, fmt.Errorf("error connecting to k8s with auth_type=%s: %w", AuthTypeKubeConfig, err)
 		}
@@ -118,13 +145,15 @@ func CreateRestConfig(apiConf APIConfig) (*rest.Config, error) {
 		}
 	}
 
-	authConf.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
-		// Don't use system proxy settings since the API is local to the
-		// cluster
-		if t, ok := rt.(*http.Transport); ok {
-			t.Proxy = nil
-		}
-		return rt
+	// Don't use system proxy settings since the API is local to the
+	// cluster
+	authConf.Proxy = http.ProxyURL(nil)
+
+	if apiConf.KubeAPIQPS > 0 {
+		authConf.QPS = apiConf.KubeAPIQPS
+	}
+	if apiConf.KubeAPIBurst > 0 {
+		authConf.Burst = apiConf.KubeAPIBurst
 	}
 
 	return authConf, nil
@@ -147,6 +176,46 @@ func MakeClient(apiConf APIConfig) (k8s.Interface, error) {
 	}
 
 	return client, nil
+}
+
+// ClientBundle groups the two Kubernetes clients:
+//
+//   - K8s (typed client): kubernetes.Interface for full resource objects
+//     (spec/status/metadata). Use when you need complete data or typed informers.
+//
+//   - Meta (metadata client): metadata.Interface for PartialObjectMetadata
+//     (name/namespace/UID/labels/annotations/ownerRefs). Use for lightweight
+//     list/watch when only metadata is needed (e.g., high-churn resources).
+type ClientBundle struct {
+	K8s  k8s.Interface
+	Meta metadata.Interface
+}
+
+// MakeClientBundle builds both clients from a single RestConfig,
+// ensuring shared auth/transport. In unit tests, inject a fake
+// metadata client (metadata/fake) to avoid network calls, while
+// typed resources can use kubernetes/fake.
+func MakeClientBundle(apiConf APIConfig) (ClientBundle, error) {
+	if err := apiConf.Validate(); err != nil {
+		return ClientBundle{}, err
+	}
+
+	rc, err := CreateRestConfig(apiConf)
+	if err != nil {
+		return ClientBundle{}, err
+	}
+
+	kc, err := k8s.NewForConfig(rc)
+	if err != nil {
+		return ClientBundle{}, err
+	}
+
+	mc, err := metadata.NewForConfig(rc)
+	if err != nil {
+		return ClientBundle{}, err
+	}
+
+	return ClientBundle{K8s: kc, Meta: mc}, nil
 }
 
 // MakeDynamicClient can take configuration if needed for other types of auth
@@ -191,17 +260,17 @@ func MakeOpenShiftQuotaClient(apiConf APIConfig) (quotaclientset.Interface, erro
 func NewNodeSharedInformer(client k8s.Interface, nodeName string, watchSyncPeriod time.Duration) cache.SharedInformer {
 	informer := cache.NewSharedInformer(
 		&cache.ListWatch{
-			ListFunc: func(opts metav1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 				if nodeName != "" {
 					opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", nodeName).String()
 				}
-				return client.CoreV1().Nodes().List(context.Background(), opts)
+				return client.CoreV1().Nodes().List(ctx, opts)
 			},
-			WatchFunc: func(opts metav1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 				if nodeName != "" {
 					opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", nodeName).String()
 				}
-				return client.CoreV1().Nodes().Watch(context.Background(), opts)
+				return client.CoreV1().Nodes().Watch(ctx, opts)
 			},
 		},
 		&api_v1.Node{},

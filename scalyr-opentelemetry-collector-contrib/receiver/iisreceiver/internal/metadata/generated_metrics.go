@@ -3,16 +3,34 @@
 package metadata
 
 import (
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/filter"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/strmatch"
 )
 
-// AttributeDirection specifies the a value direction attribute.
+const (
+	AggregationStrategySum = "sum"
+	AggregationStrategyAvg = "avg"
+	AggregationStrategyMin = "min"
+	AggregationStrategyMax = "max"
+)
+
+// dataPointKey hashes dp's attributes and timestamps for O(1) dedup lookup.
+func dataPointKey(dp pmetric.NumberDataPoint) uint64 {
+	return xhash.Hash64(
+		xhash.WithMap(dp.Attributes()),
+		xhash.WithUint64(uint64(dp.StartTimestamp())),
+		xhash.WithUint64(uint64(dp.Timestamp())),
+	)
+}
+
+// AttributeDirection specifies the value direction attribute.
 type AttributeDirection int
 
 const (
@@ -38,7 +56,7 @@ var MapAttributeDirection = map[string]AttributeDirection{
 	"received": AttributeDirectionReceived,
 }
 
-// AttributeRequest specifies the a value request attribute.
+// AttributeRequest specifies the value request attribute.
 type AttributeRequest int
 
 const (
@@ -84,10 +102,180 @@ var MapAttributeRequest = map[string]AttributeRequest{
 	"trace":   AttributeRequestTrace,
 }
 
+var MetricsInfo = metricsInfo{
+	IisApplicationPoolState: metricInfo{
+		Name: "iis.application_pool.state",
+	},
+	IisApplicationPoolUptime: metricInfo{
+		Name: "iis.application_pool.uptime",
+	},
+	IisConnectionActive: metricInfo{
+		Name: "iis.connection.active",
+	},
+	IisConnectionAnonymous: metricInfo{
+		Name: "iis.connection.anonymous",
+	},
+	IisConnectionAttemptCount: metricInfo{
+		Name: "iis.connection.attempt.count",
+	},
+	IisNetworkBlocked: metricInfo{
+		Name: "iis.network.blocked",
+	},
+	IisNetworkFileCount: metricInfo{
+		Name:       "iis.network.file.count",
+		Attributes: []string{"direction"},
+	},
+	IisNetworkIo: metricInfo{
+		Name:       "iis.network.io",
+		Attributes: []string{"direction"},
+	},
+	IisRequestCount: metricInfo{
+		Name:       "iis.request.count",
+		Attributes: []string{"request"},
+	},
+	IisRequestQueueAgeMax: metricInfo{
+		Name: "iis.request.queue.age.max",
+	},
+	IisRequestQueueCount: metricInfo{
+		Name: "iis.request.queue.count",
+	},
+	IisRequestRejected: metricInfo{
+		Name: "iis.request.rejected",
+	},
+	IisThreadActive: metricInfo{
+		Name: "iis.thread.active",
+	},
+	IisUptime: metricInfo{
+		Name: "iis.uptime",
+	},
+}
+
+type metricsInfo struct {
+	IisApplicationPoolState   metricInfo
+	IisApplicationPoolUptime  metricInfo
+	IisConnectionActive       metricInfo
+	IisConnectionAnonymous    metricInfo
+	IisConnectionAttemptCount metricInfo
+	IisNetworkBlocked         metricInfo
+	IisNetworkFileCount       metricInfo
+	IisNetworkIo              metricInfo
+	IisRequestCount           metricInfo
+	IisRequestQueueAgeMax     metricInfo
+	IisRequestQueueCount      metricInfo
+	IisRequestRejected        metricInfo
+	IisThreadActive           metricInfo
+	IisUptime                 metricInfo
+}
+
+type metricInfo struct {
+	Name       string
+	Attributes []string
+}
+
+type metricIisApplicationPoolState struct {
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   IisApplicationPoolStateMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
+}
+
+// init fills iis.application_pool.state metric with initial data.
+func (m *metricIisApplicationPoolState) init() {
+	m.data.SetName("iis.application_pool.state")
+	m.data.SetDescription("The current status of the application pool (1 - Uninitialized, 2 - Initialized, 3 - Running, 4 - Disabling, 5 - Disabled, 6 - Shutdown Pending, 7 - Delete Pending).")
+	m.data.SetUnit("{state}")
+	m.data.SetEmptyGauge()
+}
+
+func (m *metricIisApplicationPoolState) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Gauge().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetIntValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricIisApplicationPoolState) updateCapacity() {
+	if m.data.Gauge().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Gauge().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricIisApplicationPoolState) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricIisApplicationPoolState(cfg IisApplicationPoolStateMetricConfig) metricIisApplicationPoolState {
+	m := metricIisApplicationPoolState{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricIisApplicationPoolUptime struct {
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   IisApplicationPoolUptimeMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
+}
+
+// init fills iis.application_pool.uptime metric with initial data.
+func (m *metricIisApplicationPoolUptime) init() {
+	m.data.SetName("iis.application_pool.uptime")
+	m.data.SetDescription("The application pools uptime period since the last restart.")
+	m.data.SetUnit("{ms}")
+	m.data.SetEmptyGauge()
+}
+
+func (m *metricIisApplicationPoolUptime) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Gauge().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetIntValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricIisApplicationPoolUptime) updateCapacity() {
+	if m.data.Gauge().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Gauge().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricIisApplicationPoolUptime) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricIisApplicationPoolUptime(cfg IisApplicationPoolUptimeMetricConfig) metricIisApplicationPoolUptime {
+	m := metricIisApplicationPoolUptime{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
 type metricIisConnectionActive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                  // data buffer for generated metric.
+	config   IisConnectionActiveMetricConfig // metric config provided by user.
+	capacity int                             // max observed number of data points added to the metric.
 }
 
 // init fills iis.connection.active metric with initial data.
@@ -126,8 +314,9 @@ func (m *metricIisConnectionActive) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisConnectionActive(cfg MetricConfig) metricIisConnectionActive {
+func newMetricIisConnectionActive(cfg IisConnectionActiveMetricConfig) metricIisConnectionActive {
 	m := metricIisConnectionActive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -136,9 +325,9 @@ func newMetricIisConnectionActive(cfg MetricConfig) metricIisConnectionActive {
 }
 
 type metricIisConnectionAnonymous struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   IisConnectionAnonymousMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills iis.connection.anonymous metric with initial data.
@@ -177,8 +366,9 @@ func (m *metricIisConnectionAnonymous) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisConnectionAnonymous(cfg MetricConfig) metricIisConnectionAnonymous {
+func newMetricIisConnectionAnonymous(cfg IisConnectionAnonymousMetricConfig) metricIisConnectionAnonymous {
 	m := metricIisConnectionAnonymous{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -187,9 +377,9 @@ func newMetricIisConnectionAnonymous(cfg MetricConfig) metricIisConnectionAnonym
 }
 
 type metricIisConnectionAttemptCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   IisConnectionAttemptCountMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills iis.connection.attempt.count metric with initial data.
@@ -228,8 +418,9 @@ func (m *metricIisConnectionAttemptCount) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisConnectionAttemptCount(cfg MetricConfig) metricIisConnectionAttemptCount {
+func newMetricIisConnectionAttemptCount(cfg IisConnectionAttemptCountMetricConfig) metricIisConnectionAttemptCount {
 	m := metricIisConnectionAttemptCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -238,9 +429,9 @@ func newMetricIisConnectionAttemptCount(cfg MetricConfig) metricIisConnectionAtt
 }
 
 type metricIisNetworkBlocked struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                // data buffer for generated metric.
+	config   IisNetworkBlockedMetricConfig // metric config provided by user.
+	capacity int                           // max observed number of data points added to the metric.
 }
 
 // init fills iis.network.blocked metric with initial data.
@@ -279,8 +470,9 @@ func (m *metricIisNetworkBlocked) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisNetworkBlocked(cfg MetricConfig) metricIisNetworkBlocked {
+func newMetricIisNetworkBlocked(cfg IisNetworkBlockedMetricConfig) metricIisNetworkBlocked {
 	m := metricIisNetworkBlocked{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -289,9 +481,11 @@ func newMetricIisNetworkBlocked(cfg MetricConfig) metricIisNetworkBlocked {
 }
 
 type metricIisNetworkFileCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                  // data buffer for generated metric.
+	config        IisNetworkFileCountMetricConfig // metric config provided by user.
+	capacity      int                             // max observed number of data points added to the metric.
+	aggDataPoints []int64                         // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                  // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills iis.network.file.count metric with initial data.
@@ -303,17 +497,49 @@ func (m *metricIisNetworkFileCount) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricIisNetworkFileCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, directionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, IisNetworkFileCountMetricAttributeKeyDirection) {
+		dp.Attributes().PutStr("direction", directionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", directionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -326,14 +552,20 @@ func (m *metricIisNetworkFileCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricIisNetworkFileCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricIisNetworkFileCount(cfg MetricConfig) metricIisNetworkFileCount {
+func newMetricIisNetworkFileCount(cfg IisNetworkFileCountMetricConfig) metricIisNetworkFileCount {
 	m := metricIisNetworkFileCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -342,9 +574,11 @@ func newMetricIisNetworkFileCount(cfg MetricConfig) metricIisNetworkFileCount {
 }
 
 type metricIisNetworkIo struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric           // data buffer for generated metric.
+	config        IisNetworkIoMetricConfig // metric config provided by user.
+	capacity      int                      // max observed number of data points added to the metric.
+	aggDataPoints []int64                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills iis.network.io metric with initial data.
@@ -356,17 +590,49 @@ func (m *metricIisNetworkIo) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricIisNetworkIo) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, directionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, IisNetworkIoMetricAttributeKeyDirection) {
+		dp.Attributes().PutStr("direction", directionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", directionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -379,14 +645,20 @@ func (m *metricIisNetworkIo) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricIisNetworkIo) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricIisNetworkIo(cfg MetricConfig) metricIisNetworkIo {
+func newMetricIisNetworkIo(cfg IisNetworkIoMetricConfig) metricIisNetworkIo {
 	m := metricIisNetworkIo{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -395,9 +667,11 @@ func newMetricIisNetworkIo(cfg MetricConfig) metricIisNetworkIo {
 }
 
 type metricIisRequestCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric              // data buffer for generated metric.
+	config        IisRequestCountMetricConfig // metric config provided by user.
+	capacity      int                         // max observed number of data points added to the metric.
+	aggDataPoints []int64                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int              // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills iis.request.count metric with initial data.
@@ -409,17 +683,49 @@ func (m *metricIisRequestCount) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricIisRequestCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, requestAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, IisRequestCountMetricAttributeKeyRequest) {
+		dp.Attributes().PutStr("request", requestAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("request", requestAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -432,14 +738,20 @@ func (m *metricIisRequestCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricIisRequestCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricIisRequestCount(cfg MetricConfig) metricIisRequestCount {
+func newMetricIisRequestCount(cfg IisRequestCountMetricConfig) metricIisRequestCount {
 	m := metricIisRequestCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -448,9 +760,9 @@ func newMetricIisRequestCount(cfg MetricConfig) metricIisRequestCount {
 }
 
 type metricIisRequestQueueAgeMax struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                    // data buffer for generated metric.
+	config   IisRequestQueueAgeMaxMetricConfig // metric config provided by user.
+	capacity int                               // max observed number of data points added to the metric.
 }
 
 // init fills iis.request.queue.age.max metric with initial data.
@@ -487,8 +799,9 @@ func (m *metricIisRequestQueueAgeMax) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisRequestQueueAgeMax(cfg MetricConfig) metricIisRequestQueueAgeMax {
+func newMetricIisRequestQueueAgeMax(cfg IisRequestQueueAgeMaxMetricConfig) metricIisRequestQueueAgeMax {
 	m := metricIisRequestQueueAgeMax{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -497,9 +810,9 @@ func newMetricIisRequestQueueAgeMax(cfg MetricConfig) metricIisRequestQueueAgeMa
 }
 
 type metricIisRequestQueueCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                   // data buffer for generated metric.
+	config   IisRequestQueueCountMetricConfig // metric config provided by user.
+	capacity int                              // max observed number of data points added to the metric.
 }
 
 // init fills iis.request.queue.count metric with initial data.
@@ -538,8 +851,9 @@ func (m *metricIisRequestQueueCount) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisRequestQueueCount(cfg MetricConfig) metricIisRequestQueueCount {
+func newMetricIisRequestQueueCount(cfg IisRequestQueueCountMetricConfig) metricIisRequestQueueCount {
 	m := metricIisRequestQueueCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -548,9 +862,9 @@ func newMetricIisRequestQueueCount(cfg MetricConfig) metricIisRequestQueueCount 
 }
 
 type metricIisRequestRejected struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                 // data buffer for generated metric.
+	config   IisRequestRejectedMetricConfig // metric config provided by user.
+	capacity int                            // max observed number of data points added to the metric.
 }
 
 // init fills iis.request.rejected metric with initial data.
@@ -589,8 +903,9 @@ func (m *metricIisRequestRejected) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisRequestRejected(cfg MetricConfig) metricIisRequestRejected {
+func newMetricIisRequestRejected(cfg IisRequestRejectedMetricConfig) metricIisRequestRejected {
 	m := metricIisRequestRejected{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -599,9 +914,9 @@ func newMetricIisRequestRejected(cfg MetricConfig) metricIisRequestRejected {
 }
 
 type metricIisThreadActive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric              // data buffer for generated metric.
+	config   IisThreadActiveMetricConfig // metric config provided by user.
+	capacity int                         // max observed number of data points added to the metric.
 }
 
 // init fills iis.thread.active metric with initial data.
@@ -640,8 +955,9 @@ func (m *metricIisThreadActive) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisThreadActive(cfg MetricConfig) metricIisThreadActive {
+func newMetricIisThreadActive(cfg IisThreadActiveMetricConfig) metricIisThreadActive {
 	m := metricIisThreadActive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -650,9 +966,9 @@ func newMetricIisThreadActive(cfg MetricConfig) metricIisThreadActive {
 }
 
 type metricIisUptime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric        // data buffer for generated metric.
+	config   IisUptimeMetricConfig // metric config provided by user.
+	capacity int                   // max observed number of data points added to the metric.
 }
 
 // init fills iis.uptime metric with initial data.
@@ -689,8 +1005,9 @@ func (m *metricIisUptime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricIisUptime(cfg MetricConfig) metricIisUptime {
+func newMetricIisUptime(cfg IisUptimeMetricConfig) metricIisUptime {
 	m := metricIisUptime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -706,8 +1023,10 @@ type MetricsBuilder struct {
 	metricsCapacity                 int                  // maximum observed number of metrics per resource.
 	metricsBuffer                   pmetric.Metrics      // accumulates metrics data before emitting.
 	buildInfo                       component.BuildInfo  // contains version information.
-	resourceAttributeIncludeFilter  map[string]filter.Filter
-	resourceAttributeExcludeFilter  map[string]filter.Filter
+	resourceAttributeIncludeFilter  map[string]strmatch.Matcher
+	resourceAttributeExcludeFilter  map[string]strmatch.Matcher
+	metricIisApplicationPoolState   metricIisApplicationPoolState
+	metricIisApplicationPoolUptime  metricIisApplicationPoolUptime
 	metricIisConnectionActive       metricIisConnectionActive
 	metricIisConnectionAnonymous    metricIisConnectionAnonymous
 	metricIisConnectionAttemptCount metricIisConnectionAttemptCount
@@ -722,22 +1041,31 @@ type MetricsBuilder struct {
 	metricIisUptime                 metricIisUptime
 }
 
-// metricBuilderOption applies changes to default metrics builder.
-type metricBuilderOption func(*MetricsBuilder)
-
-// WithStartTime sets startTime on the metrics builder.
-func WithStartTime(startTime pcommon.Timestamp) metricBuilderOption {
-	return func(mb *MetricsBuilder) {
-		mb.startTime = startTime
-	}
+// MetricBuilderOption applies changes to default metrics builder.
+type MetricBuilderOption interface {
+	apply(*MetricsBuilder)
 }
 
-func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...metricBuilderOption) *MetricsBuilder {
+type metricBuilderOptionFunc func(mb *MetricsBuilder)
+
+func (mbof metricBuilderOptionFunc) apply(mb *MetricsBuilder) {
+	mbof(mb)
+}
+
+// WithStartTime sets startTime on the metrics builder.
+func WithStartTime(startTime pcommon.Timestamp) MetricBuilderOption {
+	return metricBuilderOptionFunc(func(mb *MetricsBuilder) {
+		mb.startTime = startTime
+	})
+}
+func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...MetricBuilderOption) *MetricsBuilder {
 	mb := &MetricsBuilder{
 		config:                          mbc,
 		startTime:                       pcommon.NewTimestampFromTime(time.Now()),
 		metricsBuffer:                   pmetric.NewMetrics(),
 		buildInfo:                       settings.BuildInfo,
+		metricIisApplicationPoolState:   newMetricIisApplicationPoolState(mbc.Metrics.IisApplicationPoolState),
+		metricIisApplicationPoolUptime:  newMetricIisApplicationPoolUptime(mbc.Metrics.IisApplicationPoolUptime),
 		metricIisConnectionActive:       newMetricIisConnectionActive(mbc.Metrics.IisConnectionActive),
 		metricIisConnectionAnonymous:    newMetricIisConnectionAnonymous(mbc.Metrics.IisConnectionAnonymous),
 		metricIisConnectionAttemptCount: newMetricIisConnectionAttemptCount(mbc.Metrics.IisConnectionAttemptCount),
@@ -750,24 +1078,24 @@ func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, opt
 		metricIisRequestRejected:        newMetricIisRequestRejected(mbc.Metrics.IisRequestRejected),
 		metricIisThreadActive:           newMetricIisThreadActive(mbc.Metrics.IisThreadActive),
 		metricIisUptime:                 newMetricIisUptime(mbc.Metrics.IisUptime),
-		resourceAttributeIncludeFilter:  make(map[string]filter.Filter),
-		resourceAttributeExcludeFilter:  make(map[string]filter.Filter),
+		resourceAttributeIncludeFilter:  make(map[string]strmatch.Matcher),
+		resourceAttributeExcludeFilter:  make(map[string]strmatch.Matcher),
 	}
 	if mbc.ResourceAttributes.IisApplicationPool.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["iis.application_pool"] = filter.CreateFilter(mbc.ResourceAttributes.IisApplicationPool.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["iis.application_pool"] = strmatch.New(mbc.ResourceAttributes.IisApplicationPool.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.IisApplicationPool.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["iis.application_pool"] = filter.CreateFilter(mbc.ResourceAttributes.IisApplicationPool.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["iis.application_pool"] = strmatch.New(mbc.ResourceAttributes.IisApplicationPool.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.IisSite.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["iis.site"] = filter.CreateFilter(mbc.ResourceAttributes.IisSite.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["iis.site"] = strmatch.New(mbc.ResourceAttributes.IisSite.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.IisSite.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["iis.site"] = filter.CreateFilter(mbc.ResourceAttributes.IisSite.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["iis.site"] = strmatch.New(mbc.ResourceAttributes.IisSite.MetricsExclude)
 	}
 
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 	return mb
 }
@@ -785,20 +1113,28 @@ func (mb *MetricsBuilder) updateCapacity(rm pmetric.ResourceMetrics) {
 }
 
 // ResourceMetricsOption applies changes to provided resource metrics.
-type ResourceMetricsOption func(pmetric.ResourceMetrics)
+type ResourceMetricsOption interface {
+	apply(pmetric.ResourceMetrics)
+}
+
+type resourceMetricsOptionFunc func(pmetric.ResourceMetrics)
+
+func (rmof resourceMetricsOptionFunc) apply(rm pmetric.ResourceMetrics) {
+	rmof(rm)
+}
 
 // WithResource sets the provided resource on the emitted ResourceMetrics.
 // It's recommended to use ResourceBuilder to create the resource.
 func WithResource(res pcommon.Resource) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		res.CopyTo(rm.Resource())
-	}
+	})
 }
 
 // WithStartTimeOverride overrides start time for all the resource metrics data points.
 // This option should be only used if different start time has to be set on metrics coming from different resources.
 func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		var dps pmetric.NumberDataPointSlice
 		metrics := rm.ScopeMetrics().At(0).Metrics()
 		for i := 0; i < metrics.Len(); i++ {
@@ -812,7 +1148,7 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 				dps.At(j).SetStartTimestamp(start)
 			}
 		}
-	}
+	})
 }
 
 // EmitForResource saves all the generated metrics under a new resource and updates the internal state to be ready for
@@ -820,12 +1156,14 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 // needs to emit metrics from several resources. Otherwise calling this function is not required,
 // just `Emit` function can be called instead.
 // Resource attributes should be provided as ResourceMetricsOption arguments.
-func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
+func (mb *MetricsBuilder) EmitForResource(options ...ResourceMetricsOption) {
 	rm := pmetric.NewResourceMetrics()
 	ils := rm.ScopeMetrics().AppendEmpty()
-	ils.Scope().SetName("otelcol/iisreceiver")
+	ils.Scope().SetName(ScopeName)
 	ils.Scope().SetVersion(mb.buildInfo.Version)
 	ils.Metrics().EnsureCapacity(mb.metricsCapacity)
+	mb.metricIisApplicationPoolState.emit(ils.Metrics())
+	mb.metricIisApplicationPoolUptime.emit(ils.Metrics())
 	mb.metricIisConnectionActive.emit(ils.Metrics())
 	mb.metricIisConnectionAnonymous.emit(ils.Metrics())
 	mb.metricIisConnectionAttemptCount.emit(ils.Metrics())
@@ -839,8 +1177,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricIisThreadActive.emit(ils.Metrics())
 	mb.metricIisUptime.emit(ils.Metrics())
 
-	for _, op := range rmo {
-		op(rm)
+	for _, op := range options {
+		op.apply(rm)
 	}
 	for attr, filter := range mb.resourceAttributeIncludeFilter {
 		if val, ok := rm.Resource().Attributes().Get(attr); ok && !filter.Matches(val.AsString()) {
@@ -862,11 +1200,21 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 // Emit returns all the metrics accumulated by the metrics builder and updates the internal state to be ready for
 // recording another set of metrics. This function will be responsible for applying all the transformations required to
 // produce metric representation defined in metadata and user config, e.g. delta or cumulative.
-func (mb *MetricsBuilder) Emit(rmo ...ResourceMetricsOption) pmetric.Metrics {
-	mb.EmitForResource(rmo...)
+func (mb *MetricsBuilder) Emit(options ...ResourceMetricsOption) pmetric.Metrics {
+	mb.EmitForResource(options...)
 	metrics := mb.metricsBuffer
 	mb.metricsBuffer = pmetric.NewMetrics()
 	return metrics
+}
+
+// RecordIisApplicationPoolStateDataPoint adds a data point to iis.application_pool.state metric.
+func (mb *MetricsBuilder) RecordIisApplicationPoolStateDataPoint(ts pcommon.Timestamp, val int64) {
+	mb.metricIisApplicationPoolState.recordDataPoint(mb.startTime, ts, val)
+}
+
+// RecordIisApplicationPoolUptimeDataPoint adds a data point to iis.application_pool.uptime metric.
+func (mb *MetricsBuilder) RecordIisApplicationPoolUptimeDataPoint(ts pcommon.Timestamp, val int64) {
+	mb.metricIisApplicationPoolUptime.recordDataPoint(mb.startTime, ts, val)
 }
 
 // RecordIisConnectionActiveDataPoint adds a data point to iis.connection.active metric.
@@ -931,9 +1279,9 @@ func (mb *MetricsBuilder) RecordIisUptimeDataPoint(ts pcommon.Timestamp, val int
 
 // Reset resets metrics builder to its initial state. It should be used when external metrics source is restarted,
 // and metrics builder should update its startTime and reset it's internal state accordingly.
-func (mb *MetricsBuilder) Reset(options ...metricBuilderOption) {
+func (mb *MetricsBuilder) Reset(options ...MetricBuilderOption) {
 	mb.startTime = pcommon.NewTimestampFromTime(time.Now())
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 }

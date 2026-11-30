@@ -5,86 +5,104 @@ package metadata
 import (
 	"context"
 	"errors"
-
-	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/metric/noop"
-	"go.opentelemetry.io/otel/trace"
+	"sync"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configtelemetry"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/embedded"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func Meter(settings component.TelemetrySettings) metric.Meter {
-	return settings.MeterProvider.Meter("otelcol/grafanacloud")
+	return settings.MeterProvider.Meter("github.com/open-telemetry/opentelemetry-collector-contrib/connector/grafanacloudconnector")
 }
 
 func Tracer(settings component.TelemetrySettings) trace.Tracer {
-	return settings.TracerProvider.Tracer("otelcol/grafanacloud")
+	return settings.TracerProvider.Tracer("github.com/open-telemetry/opentelemetry-collector-contrib/connector/grafanacloudconnector")
 }
 
 // TelemetryBuilder provides an interface for components to report telemetry
 // as defined in metadata and user config.
 type TelemetryBuilder struct {
-	meter                        metric.Meter
-	GrafanacloudDatapointCount   metric.Int64Counter
-	GrafanacloudFlushCount       metric.Int64Counter
-	GrafanacloudHostCount        metric.Int64ObservableGauge
-	observeGrafanacloudHostCount func(context.Context, metric.Observer) error
-	level                        configtelemetry.Level
+	meter                      metric.Meter
+	mu                         sync.Mutex
+	registrations              []metric.Registration
+	GrafanacloudDatapointCount metric.Int64Counter
+	GrafanacloudFlushCount     metric.Int64Counter
+	GrafanacloudHostCount      metric.Int64ObservableGauge
 }
 
-// telemetryBuilderOption applies changes to default builder.
-type telemetryBuilderOption func(*TelemetryBuilder)
+// TelemetryBuilderOption applies changes to default builder.
+type TelemetryBuilderOption interface {
+	apply(*TelemetryBuilder)
+}
 
-// WithLevel sets the current telemetry level for the component.
-func WithLevel(lvl configtelemetry.Level) telemetryBuilderOption {
-	return func(builder *TelemetryBuilder) {
-		builder.level = lvl
+type telemetryBuilderOptionFunc func(mb *TelemetryBuilder)
+
+func (tbof telemetryBuilderOptionFunc) apply(mb *TelemetryBuilder) {
+	tbof(mb)
+}
+
+// RegisterGrafanacloudHostCountCallback sets callback for observable GrafanacloudHostCount metric.
+func (builder *TelemetryBuilder) RegisterGrafanacloudHostCountCallback(cb metric.Int64Callback) error {
+	reg, err := builder.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		cb(ctx, &observerInt64{inst: builder.GrafanacloudHostCount, obs: o})
+		return nil
+	}, builder.GrafanacloudHostCount)
+	if err != nil {
+		return err
 	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	builder.registrations = append(builder.registrations, reg)
+	return nil
 }
 
-// WithGrafanacloudHostCountCallback sets callback for observable GrafanacloudHostCount metric.
-func WithGrafanacloudHostCountCallback(cb func() int64, opts ...metric.ObserveOption) telemetryBuilderOption {
-	return func(builder *TelemetryBuilder) {
-		builder.observeGrafanacloudHostCount = func(_ context.Context, o metric.Observer) error {
-			o.ObserveInt64(builder.GrafanacloudHostCount, cb(), opts...)
-			return nil
-		}
+type observerInt64 struct {
+	embedded.Int64Observer
+	inst metric.Int64Observable
+	obs  metric.Observer
+}
+
+func (oi *observerInt64) Observe(value int64, opts ...metric.ObserveOption) {
+	oi.obs.ObserveInt64(oi.inst, value, opts...)
+}
+
+// Shutdown unregister all registered callbacks for async instruments.
+func (builder *TelemetryBuilder) Shutdown() {
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	for _, reg := range builder.registrations {
+		reg.Unregister()
 	}
 }
 
 // NewTelemetryBuilder provides a struct with methods to update all internal telemetry
 // for a component
-func NewTelemetryBuilder(settings component.TelemetrySettings, options ...telemetryBuilderOption) (*TelemetryBuilder, error) {
-	builder := TelemetryBuilder{level: configtelemetry.LevelBasic}
+func NewTelemetryBuilder(settings component.TelemetrySettings, options ...TelemetryBuilderOption) (*TelemetryBuilder, error) {
+	builder := TelemetryBuilder{}
 	for _, op := range options {
-		op(&builder)
+		op.apply(&builder)
 	}
+	builder.meter = Meter(settings)
 	var err, errs error
-	if builder.level >= configtelemetry.LevelBasic {
-		builder.meter = Meter(settings)
-	} else {
-		builder.meter = noop.Meter{}
-	}
 	builder.GrafanacloudDatapointCount, err = builder.meter.Int64Counter(
 		"otelcol_grafanacloud_datapoint_count",
-		metric.WithDescription("Number of datapoints sent to Grafana Cloud"),
+		metric.WithDescription("Number of datapoints sent to Grafana Cloud [Development]"),
 		metric.WithUnit("1"),
 	)
 	errs = errors.Join(errs, err)
 	builder.GrafanacloudFlushCount, err = builder.meter.Int64Counter(
 		"otelcol_grafanacloud_flush_count",
-		metric.WithDescription("Number of metrics flushes"),
+		metric.WithDescription("Number of metrics flushes [Development]"),
 		metric.WithUnit("1"),
 	)
 	errs = errors.Join(errs, err)
 	builder.GrafanacloudHostCount, err = builder.meter.Int64ObservableGauge(
 		"otelcol_grafanacloud_host_count",
-		metric.WithDescription("Number of unique hosts"),
+		metric.WithDescription("Number of unique hosts [Development]"),
 		metric.WithUnit("1"),
 	)
-	errs = errors.Join(errs, err)
-	_, err = builder.meter.RegisterCallback(builder.observeGrafanacloudHostCount, builder.GrafanacloudHostCount)
 	errs = errors.Join(errs, err)
 	return &builder, errs
 }

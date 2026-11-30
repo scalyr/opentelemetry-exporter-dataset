@@ -4,6 +4,7 @@ resourceMetrics:
         - key: k8s.node.name
           value:
             stringValue: minikube
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -16,14 +17,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Node CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.165737329
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.node.cpu.utilization
-            unit: "1"
+            name: k8s.node.cpu.usage
+            unit: "{cpu}"
           - description: Node filesystem available
             gauge:
               dataPoints:
@@ -151,7 +152,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -164,6 +165,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 42ad382b-ed0b-446d-9aab-3fdce8b4f9e2
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -176,14 +178,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -311,7 +313,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -324,6 +326,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: eb632b33-62c6-4a80-9575-a97ab363ad7f
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -336,14 +339,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.003494461
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -471,7 +474,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -484,6 +487,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 0adffe8e-9849-4e05-b4cd-92d2d1e1f1c3
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -496,14 +500,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.003430175
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -631,7 +635,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -644,6 +648,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 5a5fbd34cfb43ee7bee976798370c910
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -656,14 +661,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.019806671
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -791,7 +796,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -804,6 +809,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 3bef16d65fa74d46458df57d8f6f59af
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -816,14 +822,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.046223592
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -951,7 +957,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -964,6 +970,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 3016593d20758bbfe68aba26604a8e3d
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -976,14 +983,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.018113404
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -1111,7 +1118,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -1124,6 +1131,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 0a6d6b05-0e8d-4920-8a38-926a33164d45
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -1136,14 +1144,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.000276428
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -1271,7 +1279,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -1284,6 +1292,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 5795d0c442cb997ff93c49feeb9f6386
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -1296,14 +1305,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.003620103
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -1431,7 +1440,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -1444,6 +1453,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 14bf95e0-9451-4192-b111-807b03163670
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -1456,14 +1466,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Pod CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.000378421
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: k8s.pod.cpu.utilization
-            unit: "1"
+            name: k8s.pod.cpu.usage
+            unit: "{cpu}"
           - description: Pod filesystem available
             gauge:
               dataPoints:
@@ -1591,7 +1601,7 @@ resourceMetrics:
               isMonotonic: true
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -1607,6 +1617,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: eb632b33-62c6-4a80-9575-a97ab363ad7f
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -1619,14 +1630,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.004558032
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -1700,7 +1711,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -1716,6 +1727,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 0adffe8e-9849-4e05-b4cd-92d2d1e1f1c3
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -1728,14 +1740,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.003508506
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -1809,7 +1821,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -1825,6 +1837,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 5a5fbd34cfb43ee7bee976798370c910
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -1837,14 +1850,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.019865291
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -1918,7 +1931,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -1934,6 +1947,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 3bef16d65fa74d46458df57d8f6f59af
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -1946,14 +1960,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.046144879
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -2027,7 +2041,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2043,6 +2057,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 3016593d20758bbfe68aba26604a8e3d
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -2055,14 +2070,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.018247146
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -2136,7 +2151,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2152,6 +2167,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 0a6d6b05-0e8d-4920-8a38-926a33164d45
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -2164,14 +2180,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.000396945
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -2245,7 +2261,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2261,6 +2277,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 5795d0c442cb997ff93c49feeb9f6386
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -2273,14 +2290,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.003438625
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -2354,7 +2371,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2370,6 +2387,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 42ad382b-ed0b-446d-9aab-3fdce8b4f9e2
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -2382,14 +2400,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -2463,7 +2481,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2479,6 +2497,7 @@ resourceMetrics:
         - key: k8s.pod.uid
           value:
             stringValue: 14bf95e0-9451-4192-b111-807b03163670
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: Total cumulative CPU time (sum of all cores) spent by the container/pod/node since its creation
@@ -2491,14 +2510,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: s
-          - description: Container CPU utilization
+          - description: Total CPU usage (sum of all cores per second) averaged over the sample window
             gauge:
               dataPoints:
                 - asDouble: 0.00032689
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            name: container.cpu.utilization
-            unit: "1"
+            name: container.cpu.usage
+            unit: "{cpu}"
           - description: Container filesystem available
             gauge:
               dataPoints:
@@ -2572,7 +2591,7 @@ resourceMetrics:
             name: container.memory.working_set
             unit: By
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2588,6 +2607,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: default-token-wgfsl
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -2631,7 +2651,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2647,6 +2667,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: config-volume
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -2690,7 +2711,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2706,6 +2727,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: coredns-token-dzc5t
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -2749,7 +2771,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2765,6 +2787,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: config-volume
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -2808,7 +2831,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2824,6 +2847,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: coredns-token-dzc5t
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -2867,7 +2891,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2883,6 +2907,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: kube-proxy
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -2926,7 +2951,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -2942,6 +2967,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: kube-proxy-token-2z27z
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -2985,7 +3011,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -3001,6 +3027,7 @@ resourceMetrics:
         - key: k8s.volume.name
           value:
             stringValue: storage-provisioner-token-qzlx6
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -3044,5 +3071,5 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest

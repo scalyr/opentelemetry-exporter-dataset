@@ -12,19 +12,19 @@ import (
 	"go.opentelemetry.io/collector/receiver"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/aws/proxy"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/localhostgate"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/awsxrayreceiver/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/awsxrayreceiver/internal/udppoller"
 )
 
-const defaultPort = 2000
+const defaultEndpoint = "localhost:2000"
 
 // NewFactory creates a factory for AWS receiver.
 func NewFactory() receiver.Factory {
 	return receiver.NewFactory(
 		metadata.Type,
 		createDefaultConfig,
-		receiver.WithTraces(createTracesReceiver, metadata.TracesStability))
+		receiver.WithTraces(createTracesReceiver, metadata.TracesStability),
+	)
 }
 
 func createDefaultConfig() component.Config {
@@ -33,7 +33,7 @@ func createDefaultConfig() component.Config {
 	// https://github.com/aws/aws-xray-daemon/blob/master/pkg/cfg/cfg.go#L99
 	return &Config{
 		AddrConfig: confignet.AddrConfig{
-			Endpoint:  localhostgate.EndpointForPort(defaultPort),
+			Endpoint:  defaultEndpoint,
 			Transport: udppoller.Transport,
 		},
 		ProxyServer: proxy.DefaultConfig(),
@@ -44,7 +44,8 @@ func createTracesReceiver(
 	_ context.Context,
 	params receiver.Settings,
 	cfg component.Config,
-	consumer consumer.Traces) (receiver.Traces, error) {
+	consumer consumer.Traces,
+) (receiver.Traces, error) {
 	rcfg := cfg.(*Config)
 	return newReceiver(rcfg, consumer, params)
 }

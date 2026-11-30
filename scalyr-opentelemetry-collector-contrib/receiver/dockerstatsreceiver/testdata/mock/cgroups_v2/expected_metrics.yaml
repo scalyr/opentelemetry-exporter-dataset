@@ -1,4 +1,66 @@
 resourceMetrics:
+  - resource: {}
+    schemaUrl: https://opentelemetry.io/schemas/1.43.0
+    scopeMetrics:
+      - metrics:
+          - description: Number of containers in a given state. State is one of - created, running, paused, restarting, removing, exited and dead
+            name: container.state.status
+            sum:
+              aggregationTemporality: 2
+              dataPoints:
+                - asInt: "0"
+                  attributes:
+                    - key: container.state.status
+                      value:
+                        stringValue: created
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
+                - asInt: "1"
+                  attributes:
+                    - key: container.state.status
+                      value:
+                        stringValue: running
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
+                - asInt: "0"
+                  attributes:
+                    - key: container.state.status
+                      value:
+                        stringValue: paused
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
+                - asInt: "0"
+                  attributes:
+                    - key: container.state.status
+                      value:
+                        stringValue: restarting
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
+                - asInt: "0"
+                  attributes:
+                    - key: container.state.status
+                      value:
+                        stringValue: removing
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
+                - asInt: "0"
+                  attributes:
+                    - key: container.state.status
+                      value:
+                        stringValue: exited
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
+                - asInt: "0"
+                  attributes:
+                    - key: container.state.status
+                      value:
+                        stringValue: dead
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
+            unit: '{status}'
+        scope:
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/dockerstatsreceiver
+          version: latest
   - resource:
       attributes:
         - key: container.hostname
@@ -16,7 +78,7 @@ resourceMetrics:
         - key: container.runtime
           value:
             stringValue: docker
-    schemaUrl: https://opentelemetry.io/schemas/1.6.1
+    schemaUrl: https://opentelemetry.io/schemas/1.43.0
     scopeMetrics:
       - metrics:
           - description: Number of bytes transferred to/from the disk by the group and descendant groups.
@@ -52,14 +114,14 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: By
-          - description: 'Number of cores available to the container.'
+          - description: Number of cores available to the container.
             gauge:
               dataPoints:
-                - asInt: 2
-                  startTimeUnixNano: "1687762436124732000"
-                  timeUnixNano: "1687762436137493000"
+                - asInt: "2"
+                  startTimeUnixNano: "1000000"
+                  timeUnixNano: "2000000"
             name: container.cpu.logical.count
-            unit: "{cpus}"
+            unit: '{cpus}'
           - description: CPU shares set for the container.
             gauge:
               dataPoints:
@@ -173,16 +235,16 @@ resourceMetrics:
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
             unit: By
-          - description: 'Number of times the memory limit was hit.'
+          - description: Number of times the memory limit was hit.
             name: container.memory.fails
             sum:
-              isMonotonic: true
               aggregationTemporality: 2
               dataPoints:
                 - asInt: "1"
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
-            unit: "{fails}"
+              isMonotonic: true
+            unit: '{fails}'
           - description: Amount of memory used to cache filesystem data, including tmpfs and shared memory (Only available with cgroups v2).
             name: container.memory.file
             sum:
@@ -210,7 +272,7 @@ resourceMetrics:
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
             unit: By
-          - description: Percentage of memory used.
+          - description: Percentage of memory used. Not supported on Windows.
             gauge:
               dataPoints:
                 - asDouble: 87.41302490234375
@@ -247,7 +309,7 @@ resourceMetrics:
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
             unit: By
-          - description: Memory limit of the container.
+          - description: Memory limit of the container. Not supported on Windows.
             name: container.memory.usage.limit
             sum:
               aggregationTemporality: 2
@@ -302,7 +364,7 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: '{packets}'
-          - description: Received errors.
+          - description: Received errors. Not supported on Windows.
             name: container.network.io.usage.rx_errors
             sum:
               aggregationTemporality: 2
@@ -358,7 +420,7 @@ resourceMetrics:
                   timeUnixNano: "2000000"
               isMonotonic: true
             unit: '{packets}'
-          - description: Sent errors.
+          - description: Sent errors. Not supported on Windows.
             name: container.network.io.usage.tx_errors
             sum:
               aggregationTemporality: 2
@@ -417,11 +479,11 @@ resourceMetrics:
           - description: Time elapsed since container start time.
             gauge:
               dataPoints:
-                - asDouble: 1.5026932099271942e+07
+                - asDouble: 1.0453227284680101e+08
                   startTimeUnixNano: "1000000"
                   timeUnixNano: "2000000"
             name: container.uptime
             unit: s
         scope:
-          name: otelcol/dockerstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/dockerstatsreceiver
           version: latest

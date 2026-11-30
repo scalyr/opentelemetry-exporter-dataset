@@ -16,6 +16,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: secret
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -59,7 +60,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -78,6 +79,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: configMap
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -121,7 +123,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -140,6 +142,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: configMap
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -183,7 +186,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -202,6 +205,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: secret
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -245,7 +249,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -264,6 +268,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: secret
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -307,7 +312,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -329,6 +334,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: persistentVolumeClaim
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -372,7 +378,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -394,6 +400,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: persistentVolumeClaim
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -437,7 +444,7 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest
   - resource:
       attributes:
@@ -459,6 +466,7 @@ resourceMetrics:
         - key: k8s.volume.type
           value:
             stringValue: persistentVolumeClaim
+    schemaUrl: https://opentelemetry.io/schemas/1.45.0
     scopeMetrics:
       - metrics:
           - description: The number of available bytes in the volume.
@@ -502,5 +510,5 @@ resourceMetrics:
             name: k8s.volume.inodes.used
             unit: "1"
         scope:
-          name: otelcol/kubeletstatsreceiver
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver
           version: latest

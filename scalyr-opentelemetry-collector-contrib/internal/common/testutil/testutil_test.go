@@ -4,11 +4,24 @@
 package testutil
 
 import (
+	"fmt"
 	"net"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestGetAvailablePort(t *testing.T) {
+	port := GetAvailablePort(t)
+
+	// Endpoint should be free.
+	ln0, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	require.NoError(t, err)
+	require.NotNil(t, ln0)
+	t.Cleanup(func() {
+		require.NoError(t, ln0.Close())
+	})
+}
 
 func TestGetAvailableLocalAddress(t *testing.T) {
 	addr := GetAvailableLocalAddress(t)
@@ -26,6 +39,7 @@ func TestGetAvailableLocalAddress(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, ln1)
 }
+
 func TestGetAvailableLocalUDPAddress(t *testing.T) {
 	addr := GetAvailableLocalNetworkAddress(t, "udp")
 	// Endpoint should be free.
@@ -40,6 +54,10 @@ func TestGetAvailableLocalUDPAddress(t *testing.T) {
 	ln1, err := net.ListenPacket("udp", addr)
 	require.Error(t, err)
 	require.Nil(t, ln1)
+}
+
+func TestEndpointForPort(t *testing.T) {
+	require.Equal(t, "localhost:22", EndpointForPort(22))
 }
 
 func TestCreateExclusionsList(t *testing.T) {
@@ -63,8 +81,13 @@ Start Port    End Port
 * - Administered port exclusions.
 `
 	exclusions := createExclusionsList(t, exclusionsText)
-	require.Equal(t, len(exclusions), 2)
+	require.Len(t, exclusions, 2)
 
 	emptyExclusions := createExclusionsList(t, emptyExclusionsText)
-	require.Equal(t, len(emptyExclusions), 0)
+	require.Empty(t, emptyExclusions)
+}
+
+func TestTempDir(t *testing.T) {
+	folder := TempDir(t)
+	require.NotEmpty(t, folder)
 }

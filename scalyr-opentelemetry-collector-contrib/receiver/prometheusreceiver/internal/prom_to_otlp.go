@@ -5,26 +5,17 @@ package internal // import "github.com/open-telemetry/opentelemetry-collector-co
 
 import (
 	"net"
+	"strings"
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
-	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
-	conventions "go.opentelemetry.io/collector/semconv/v1.25.0"
-	oldconventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver/internal/metadata"
 )
 
-const removeOldSemconvFeatureGateID = "receiver.prometheusreceiver.RemoveLegacyResourceAttributes"
-
-var removeOldSemconvFeatureGate = featuregate.GlobalRegistry().MustRegister(
-	removeOldSemconvFeatureGateID,
-	featuregate.StageAlpha,
-	featuregate.WithRegisterFromVersion("v0.101.0"),
-	featuregate.WithRegisterDescription("When enabled, the net.host.name, net.host.port, and http.scheme resource attributes are no longer added to metrics. Use server.address, server.port, and url.scheme instead."),
-	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/32814"),
-)
-
-// isDiscernibleHost checks if a host can be used as a value for the 'host.name' key.
+// isDiscernibleHost checks if a host can be used as a value for the 'server.address' key.
 // localhost-like hosts and unspecified (0.0.0.0) hosts are not discernible.
 func isDiscernibleHost(host string) bool {
 	ip := net.ParseIP(host)
@@ -44,27 +35,46 @@ func isDiscernibleHost(host string) bool {
 }
 
 // CreateResource creates the resource data added to OTLP payloads.
-func CreateResource(job, instance string, serviceDiscoveryLabels labels.Labels) pcommon.Resource {
-	host, port, err := net.SplitHostPort(instance)
-	if err != nil {
-		host = instance
-	}
+func CreateResource(job, instance, targetAddress, targetScheme string, serviceDiscoveryLabels labels.Labels) pcommon.Resource {
 	resource := pcommon.NewResource()
 	attrs := resource.Attributes()
-	attrs.PutStr(conventions.AttributeServiceName, job)
-	if isDiscernibleHost(host) {
-		if !removeOldSemconvFeatureGate.IsEnabled() {
-			attrs.PutStr(oldconventions.AttributeNetHostName, host)
+	attrs.PutStr(string(conventions.ServiceNameKey), job)
+	attrs.PutStr(string(conventions.ServiceInstanceIDKey), instance)
+
+	if metadata.ReceiverPrometheusUseTargetURLForServerAddressFeatureGate.IsEnabled() {
+		var host, port string
+		if targetAddress != "" {
+			var err error
+			host, port, err = net.SplitHostPort(targetAddress)
+			if err != nil {
+				if strings.HasPrefix(targetAddress, "[") && strings.HasSuffix(targetAddress, "]") {
+					host = targetAddress[1 : len(targetAddress)-1]
+				} else {
+					host = targetAddress
+				}
+			}
 		}
-		attrs.PutStr(conventions.AttributeServerAddress, host)
+		if host != "" && isDiscernibleHost(host) {
+			attrs.PutStr(string(conventions.ServerAddressKey), host)
+		}
+		if port != "" {
+			attrs.PutStr(string(conventions.ServerPortKey), port)
+		}
+		scheme := targetScheme
+		if scheme != "" {
+			attrs.PutStr(string(conventions.URLSchemeKey), scheme)
+		}
+	} else {
+		host, port, err := net.SplitHostPort(instance)
+		if err != nil {
+			host = instance
+		}
+		if isDiscernibleHost(host) {
+			attrs.PutStr(string(conventions.ServerAddressKey), host)
+		}
+		attrs.PutStr(string(conventions.ServerPortKey), port)
+		attrs.PutStr(string(conventions.URLSchemeKey), serviceDiscoveryLabels.Get(model.SchemeLabel))
 	}
-	attrs.PutStr(conventions.AttributeServiceInstanceID, instance)
-	if !removeOldSemconvFeatureGate.IsEnabled() {
-		attrs.PutStr(conventions.AttributeNetHostPort, port)
-		attrs.PutStr(conventions.AttributeHTTPScheme, serviceDiscoveryLabels.Get(model.SchemeLabel))
-	}
-	attrs.PutStr(conventions.AttributeServerPort, port)
-	attrs.PutStr(conventions.AttributeURLScheme, serviceDiscoveryLabels.Get(model.SchemeLabel))
 
 	addKubernetesResource(attrs, serviceDiscoveryLabels)
 
@@ -75,14 +85,14 @@ func CreateResource(job, instance string, serviceDiscoveryLabels labels.Labels) 
 // through the kubernetes implementation of service discovery to opentelemetry
 // resource attribute keys.
 var kubernetesDiscoveryToResourceAttributes = map[string]string{
-	"__meta_kubernetes_pod_name":           conventions.AttributeK8SPodName,
-	"__meta_kubernetes_pod_uid":            conventions.AttributeK8SPodUID,
-	"__meta_kubernetes_pod_container_name": conventions.AttributeK8SContainerName,
-	"__meta_kubernetes_namespace":          conventions.AttributeK8SNamespaceName,
+	"__meta_kubernetes_pod_name":           string(conventions.K8SPodNameKey),
+	"__meta_kubernetes_pod_uid":            string(conventions.K8SPodUIDKey),
+	"__meta_kubernetes_pod_container_name": string(conventions.K8SContainerNameKey),
+	"__meta_kubernetes_namespace":          string(conventions.K8SNamespaceNameKey),
 	// Only one of the node name service discovery labels will be present
-	"__meta_kubernetes_pod_node_name":      conventions.AttributeK8SNodeName,
-	"__meta_kubernetes_node_name":          conventions.AttributeK8SNodeName,
-	"__meta_kubernetes_endpoint_node_name": conventions.AttributeK8SNodeName,
+	"__meta_kubernetes_pod_node_name":      string(conventions.K8SNodeNameKey),
+	"__meta_kubernetes_node_name":          string(conventions.K8SNodeNameKey),
+	"__meta_kubernetes_endpoint_node_name": string(conventions.K8SNodeNameKey),
 }
 
 // addKubernetesResource adds resource information detected by prometheus'
@@ -98,15 +108,15 @@ func addKubernetesResource(attrs pcommon.Map, serviceDiscoveryLabels labels.Labe
 	if controllerKind != "" && controllerName != "" {
 		switch controllerKind {
 		case "ReplicaSet":
-			attrs.PutStr(conventions.AttributeK8SReplicaSetName, controllerName)
+			attrs.PutStr(string(conventions.K8SReplicaSetNameKey), controllerName)
 		case "DaemonSet":
-			attrs.PutStr(conventions.AttributeK8SDaemonSetName, controllerName)
+			attrs.PutStr(string(conventions.K8SDaemonSetNameKey), controllerName)
 		case "StatefulSet":
-			attrs.PutStr(conventions.AttributeK8SStatefulSetName, controllerName)
+			attrs.PutStr(string(conventions.K8SStatefulSetNameKey), controllerName)
 		case "Job":
-			attrs.PutStr(conventions.AttributeK8SJobName, controllerName)
+			attrs.PutStr(string(conventions.K8SJobNameKey), controllerName)
 		case "CronJob":
-			attrs.PutStr(conventions.AttributeK8SCronJobName, controllerName)
+			attrs.PutStr(string(conventions.K8SCronJobNameKey), controllerName)
 		}
 	}
 }

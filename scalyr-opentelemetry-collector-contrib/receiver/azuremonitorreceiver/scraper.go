@@ -4,23 +4,21 @@
 package azuremonitorreceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/azuremonitorreceiver"
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/monitor/armmonitor"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/v4"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armsubscriptions/v2"
+	"github.com/huandu/go-clone"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -55,221 +53,327 @@ const (
 	attributeName          = "name"
 	attributeResourceGroup = "resource_group"
 	attributeResourceType  = "type"
+	attributeTimeGrain     = "timegrain"
 	metadataPrefix         = "metadata_"
 	tagPrefix              = "tags_"
+	truncateTimeGrain      = time.Minute
+	filterAllAggregations  = "*"
+	storageAccountType     = "Microsoft.Storage/storageAccounts"
 )
+
+// azureSubscription is an extract of armsubscriptions.Subscription.
+// It designates a common structure between complex structures retrieved from the AP
+// and simple subscriptions ids that you can find in config.
+type azureSubscription struct {
+	SubscriptionID   string
+	DisplayName      string
+	resourcesUpdated time.Time
+}
 
 type azureResource struct {
 	attributes                map[string]*string
 	metricsByCompositeKey     map[metricsCompositeKey]*azureResourceMetrics
 	metricsDefinitionsUpdated time.Time
 	tags                      map[string]*string
+	resourceType              *string
 }
 
 type metricsCompositeKey struct {
-	dimensions string // comma separated sorted dimensions
-	timeGrain  string
+	namespace    string
+	dimensions   string // comma separated sorted dimensions
+	aggregations string // comma separated sorted aggregations
+	timeGrain    string
 }
 
 type azureResourceMetrics struct {
-	metrics              []string
-	metricsValuesUpdated time.Time
+	metrics               []string
+	metricsValuesUpdated  time.Time
+	lastEmittedTimestamps map[string]time.Time
 }
 
 type void struct{}
 
+type timeNowIface interface {
+	Now() time.Time
+}
+
+type timeWrapper struct{}
+
+func (*timeWrapper) Now() time.Time {
+	return time.Now()
+}
+
+func logDataPointDelay(logger *zap.Logger, resourceID, metricName string, collectionTime, dataPointTimestamp time.Time) {
+	logger.Debug(
+		"Emitting Azure Metric data point",
+		zap.String("resource_id", resourceID),
+		zap.String("metric_name", metricName),
+		zap.Time("collection_time", collectionTime),
+		zap.Time("data_point_timestamp", dataPointTimestamp),
+		zap.Duration("data_point_delay", collectionTime.Sub(dataPointTimestamp)),
+	)
+}
+
+type storageAccountSpecificConfig struct {
+	askedBlobServices  bool
+	askedFileServices  bool
+	askedQueueServices bool
+	askedTableServices bool
+}
+
+func newStorageAccountSpecificConfig(services []string) storageAccountSpecificConfig {
+	return storageAccountSpecificConfig{
+		askedBlobServices:  slices.IndexFunc(services, func(s string) bool { return strings.EqualFold(s, "Microsoft.Storage/storageAccounts/blobServices") }) != -1,
+		askedFileServices:  slices.IndexFunc(services, func(s string) bool { return strings.EqualFold(s, "Microsoft.Storage/storageAccounts/fileServices") }) != -1,
+		askedQueueServices: slices.IndexFunc(services, func(s string) bool { return strings.EqualFold(s, "Microsoft.Storage/storageAccounts/queueServices") }) != -1,
+		askedTableServices: slices.IndexFunc(services, func(s string) bool { return strings.EqualFold(s, "Microsoft.Storage/storageAccounts/tableServices") }) != -1,
+	}
+}
+
 func newScraper(conf *Config, settings receiver.Settings) *azureScraper {
 	return &azureScraper{
-		cfg:                             conf,
-		settings:                        settings.TelemetrySettings,
-		mb:                              metadata.NewMetricsBuilder(conf.MetricsBuilderConfig, settings),
-		azDefaultCredentialsFunc:        azidentity.NewDefaultAzureCredential,
-		azIDCredentialsFunc:             azidentity.NewClientSecretCredential,
-		azIDWorkloadFunc:                azidentity.NewWorkloadIdentityCredential,
-		azManagedIdentityFunc:           azidentity.NewManagedIdentityCredential,
-		armClientFunc:                   armresources.NewClient,
-		armMonitorDefinitionsClientFunc: armmonitor.NewMetricDefinitionsClient,
-		armMonitorMetricsClientFunc:     armmonitor.NewMetricsClient,
-		mutex:                           &sync.Mutex{},
+		cfg:                          conf,
+		settings:                     settings.TelemetrySettings,
+		mb:                           metadata.NewMetricsBuilder(conf.MetricsBuilderConfig, settings),
+		mutex:                        &sync.Mutex{},
+		time:                         &timeWrapper{},
+		clientOptionsResolver:        newClientOptionsResolver(conf.Cloud),
+		storageAccountSpecificConfig: newStorageAccountSpecificConfig(conf.Services),
 	}
 }
 
 type azureScraper struct {
 	cred azcore.TokenCredential
 
-	clientResources          armClient
-	clientMetricsDefinitions metricsDefinitionsClientInterface
-	clientMetricsValues      metricsValuesClient
+	cfg      *Config
+	settings component.TelemetrySettings
+	// resources on which we'll collect metrics. Stored by resource id and subscription id.
+	resources map[string]map[string]*azureResource
+	// subscriptions on which we'll look up resources. Stored by subscription id.
+	subscriptions        map[string]*azureSubscription
+	subscriptionsUpdated time.Time
+	mb                   *metadata.MetricsBuilder
 
-	cfg                             *Config
-	settings                        component.TelemetrySettings
-	resources                       map[string]*azureResource
-	resourcesUpdated                time.Time
-	mb                              *metadata.MetricsBuilder
-	azDefaultCredentialsFunc        func(options *azidentity.DefaultAzureCredentialOptions) (*azidentity.DefaultAzureCredential, error)
-	azIDCredentialsFunc             func(string, string, string, *azidentity.ClientSecretCredentialOptions) (*azidentity.ClientSecretCredential, error)
-	azIDWorkloadFunc                func(options *azidentity.WorkloadIdentityCredentialOptions) (*azidentity.WorkloadIdentityCredential, error)
-	azManagedIdentityFunc           func(options *azidentity.ManagedIdentityCredentialOptions) (*azidentity.ManagedIdentityCredential, error)
-	armClientOptions                *arm.ClientOptions
-	armClientFunc                   func(string, azcore.TokenCredential, *arm.ClientOptions) (*armresources.Client, error)
-	armMonitorDefinitionsClientFunc func(string, azcore.TokenCredential, *arm.ClientOptions) (*armmonitor.MetricDefinitionsClient, error)
-	armMonitorMetricsClientFunc     func(string, azcore.TokenCredential, *arm.ClientOptions) (*armmonitor.MetricsClient, error)
-	mutex                           *sync.Mutex
+	mutex                        *sync.Mutex
+	time                         timeNowIface
+	clientOptionsResolver        ClientOptionsResolver
+	storageAccountSpecificConfig storageAccountSpecificConfig
 }
 
-type armClient interface {
-	NewListPager(options *armresources.ClientListOptions) *runtime.Pager[armresources.ClientListResponse]
-}
-
-func (s *azureScraper) getArmClientOptions() *arm.ClientOptions {
-	var cloudToUse cloud.Configuration
-	switch s.cfg.Cloud {
-	case azureGovernmentCloud:
-		cloudToUse = cloud.AzureGovernment
-	default:
-		cloudToUse = cloud.AzurePublic
-	}
-	options := arm.ClientOptions{
-		ClientOptions: azcore.ClientOptions{
-			Cloud: cloudToUse,
-		},
-	}
-
-	return &options
-}
-
-func (s *azureScraper) getArmClient() (armClient, error) {
-	client, err := s.armClientFunc(s.cfg.SubscriptionID, s.cred, s.armClientOptions)
-	return client, err
-}
-
-type metricsDefinitionsClientInterface interface {
-	NewListPager(resourceURI string, options *armmonitor.MetricDefinitionsClientListOptions) *runtime.Pager[armmonitor.MetricDefinitionsClientListResponse]
-}
-
-func (s *azureScraper) getMetricsDefinitionsClient() (metricsDefinitionsClientInterface, error) {
-	client, err := s.armMonitorDefinitionsClientFunc(s.cfg.SubscriptionID, s.cred, s.armClientOptions)
-	return client, err
-}
-
-type metricsValuesClient interface {
-	List(ctx context.Context, resourceURI string, options *armmonitor.MetricsClientListOptions) (
-		armmonitor.MetricsClientListResponse, error,
-	)
-}
-
-func (s *azureScraper) GetMetricsValuesClient() (metricsValuesClient, error) {
-	client, err := s.armMonitorMetricsClientFunc(s.cfg.SubscriptionID, s.cred, s.armClientOptions)
-	return client, err
-}
-
-func (s *azureScraper) start(_ context.Context, _ component.Host) (err error) {
-	if err = s.loadCredentials(); err != nil {
+func (s *azureScraper) start(_ context.Context, host component.Host) (err error) {
+	if s.cred, err = loadCredentials(s.settings.Logger, s.cfg, host); err != nil {
 		return err
 	}
 
-	s.armClientOptions = s.getArmClientOptions()
-	s.clientResources, err = s.getArmClient()
-	if err != nil {
-		return err
-	}
-	s.clientMetricsDefinitions, err = s.getMetricsDefinitionsClient()
-	if err != nil {
-		return err
-	}
-	s.clientMetricsValues, err = s.GetMetricsValuesClient()
-	if err != nil {
-		return err
-	}
+	s.subscriptions = map[string]*azureSubscription{}
+	s.resources = map[string]map[string]*azureResource{}
 
-	s.resources = map[string]*azureResource{}
-
-	return
+	return err
 }
 
-func (s *azureScraper) loadCredentials() (err error) {
-	switch s.cfg.Authentication {
-	case defaultCredentials:
-		if s.cred, err = s.azDefaultCredentialsFunc(nil); err != nil {
-			return err
-		}
-	case servicePrincipal:
-		if s.cred, err = s.azIDCredentialsFunc(s.cfg.TenantID, s.cfg.ClientID, s.cfg.ClientSecret, nil); err != nil {
-			return err
-		}
-	case workloadIdentity:
-		if s.cred, err = s.azIDWorkloadFunc(nil); err != nil {
-			return err
-		}
-	case managedIdentity:
-		var options *azidentity.ManagedIdentityCredentialOptions
-		if s.cfg.ClientID != "" {
-			options = &azidentity.ManagedIdentityCredentialOptions{
-				ID: azidentity.ClientID(s.cfg.ClientID),
-			}
-		}
-		if s.cred, err = s.azManagedIdentityFunc(options); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("unknown authentication %v", s.cfg.Authentication)
+func (s *azureScraper) loadSubscription(sub azureSubscription) {
+	s.resources[sub.SubscriptionID] = make(map[string]*azureResource)
+	s.subscriptions[sub.SubscriptionID] = &azureSubscription{
+		SubscriptionID: sub.SubscriptionID,
+		DisplayName:    sub.DisplayName,
 	}
-	return nil
+}
+
+func (s *azureScraper) unloadSubscription(id string) {
+	s.settings.Logger.Debug("Unloading subscription", zap.String("subscription_id", id))
+	delete(s.resources, id)
+	delete(s.subscriptions, id)
 }
 
 func (s *azureScraper) scrape(ctx context.Context) (pmetric.Metrics, error) {
+	s.loadSubscriptions(ctx)
 
-	s.getResources(ctx)
-	resourcesIDsWithDefinitions := make(chan string)
+	for subscriptionID, subscription := range s.subscriptions {
+		s.loadResources(ctx, subscriptionID)
 
-	go func() {
-		defer close(resourcesIDsWithDefinitions)
-		for resourceID := range s.resources {
-			s.getResourceMetricsDefinitions(ctx, resourceID)
-			resourcesIDsWithDefinitions <- resourceID
+		resourcesIDsWithDefinitions := make(chan string)
+		go func(subscriptionID string) {
+			defer close(resourcesIDsWithDefinitions)
+			for resourceID, res := range s.resources[subscriptionID] {
+				s.loadMetricsDefinitions(ctx, subscriptionID, resourceID, res.resourceType)
+				resourcesIDsWithDefinitions <- resourceID
+			}
+		}(subscriptionID)
+
+		var wg sync.WaitGroup
+		for resourceID := range resourcesIDsWithDefinitions {
+			wg.Add(1)
+			go func(subscriptionID, resourceID string) {
+				defer wg.Done()
+				s.loadMetricsValues(ctx, subscriptionID, resourceID)
+			}(subscriptionID, resourceID)
 		}
-	}()
 
-	var wg sync.WaitGroup
-	for resourceID := range resourcesIDsWithDefinitions {
-		wg.Add(1)
-		go func(resourceID string) {
-			defer wg.Done()
-			s.getResourceMetricsValues(ctx, resourceID)
-		}(resourceID)
+		wg.Wait()
+
+		// Once all metrics has been collected for one subscription, we move to the next.
+		// We need to keep it synchronous to have the subscription id in resource attributes and not metrics attributes.
+		// It can be revamped later if we need to parallelize more, but currently, resource emit is not thread safe.
+		rb := s.mb.NewResourceBuilder()
+		rb.SetAzuremonitorTenantID(s.cfg.TenantID)
+		rb.SetAzuremonitorSubscriptionID(subscriptionID)
+		rb.SetAzuremonitorSubscription(subscription.DisplayName)
+		s.mb.EmitForResource(metadata.WithResource(rb.Emit()))
 	}
-	wg.Wait()
-
-	return s.mb.Emit(
-		metadata.WithAzureMonitorSubscriptionID(s.cfg.SubscriptionID),
-		metadata.WithAzureMonitorTenantID(s.cfg.TenantID),
-	), nil
+	return s.mb.Emit(), nil
 }
 
-func (s *azureScraper) getResources(ctx context.Context) {
-	if time.Since(s.resourcesUpdated).Seconds() < s.cfg.CacheResources {
+func (s *azureScraper) loadSubscriptions(ctx context.Context) {
+	s.settings.Logger.Debug("Loading the list of Azure Subscriptions", zap.Bool("discover_subscriptions", s.cfg.DiscoverSubscriptions))
+	if time.Since(s.subscriptionsUpdated).Seconds() < s.cfg.CacheResources {
+		s.settings.Logger.Debug("Azure subscriptions are cached, skipping refresh")
 		return
 	}
+
+	// Subscriptions discovery enabled or not, we'll need a client.
+	// - If enabled, to get the subscription list
+	// - If not, to get more info about the subscription
+	// The only case where it won't be needed is when we don't want the subscription name in resource attributes.
+	armSubscriptionClient, clientErr := armsubscriptions.NewClient(s.cred, s.clientOptionsResolver.GetArmSubscriptionsClientOptions())
+	if clientErr != nil {
+		s.settings.Logger.Error("Failed to initialize the client for Azure Subscriptions",
+			zap.Error(clientErr))
+		return
+	}
+
+	// Make a special case for when we only have subscription ids configured (discovery disabled)
+	if !s.cfg.DiscoverSubscriptions {
+		for _, subID := range s.cfg.SubscriptionIDs {
+			// we don't need additional info,
+			// => It simply load the subscription id
+			if !s.cfg.MetricsBuilderConfig.ResourceAttributes.AzuremonitorSubscription.Enabled {
+				s.loadSubscription(azureSubscription{
+					SubscriptionID: subID,
+				})
+				continue
+			}
+
+			// We need additional info,
+			// => It makes some get requests
+			resp, err := armSubscriptionClient.Get(ctx, subID, &armsubscriptions.ClientGetOptions{})
+			logFields := []zap.Field{zap.String("subscription_id", subID)}
+			if err != nil {
+				logFields = append(logFields, zap.Error(err))
+				s.settings.Logger.Error("Failed to collect Subscription info from Azure", logFields...)
+				return
+			}
+			logFields = append(logFields, zap.String("subscription_display_name", *resp.DisplayName))
+			s.settings.Logger.Debug("Collected Subscription info from Azure", logFields...)
+			s.loadSubscription(azureSubscription{
+				SubscriptionID: *resp.SubscriptionID,
+				DisplayName:    *resp.DisplayName,
+			})
+		}
+		s.subscriptionsUpdated = time.Now()
+		s.settings.Logger.Info("Loaded the list of Azure Subscriptions",
+			zap.Int("subscriptions_count", len(s.subscriptions)))
+		return
+	}
+
+	// Prepare a map of existing subscriptions to detect removed ones later
+	existingSubscriptions := map[string]void{}
+	for id := range s.subscriptions {
+		existingSubscriptions[id] = void{}
+	}
+
+	opts := &armsubscriptions.ClientListOptions{}
+	pager := armSubscriptionClient.NewListPager(opts)
+	page := 0
+	for pager.More() {
+		nextResult, err := pager.NextPage(ctx)
+		logFields := []zap.Field{zap.Int("page", page)}
+		if err != nil {
+			logFields = append(logFields, zap.Error(err))
+			s.settings.Logger.Error("Failed to collect Subscription list from Azure", logFields...)
+			return
+		}
+		logFields = append(logFields, zap.Int("subscriptions_count", len(nextResult.Value)))
+		s.settings.Logger.Debug("Collected Subscription list page from Azure", logFields...)
+		page++
+
+		for _, subscription := range nextResult.Value {
+			s.loadSubscription(azureSubscription{
+				SubscriptionID: *subscription.SubscriptionID,
+				DisplayName:    *subscription.DisplayName,
+			})
+			delete(existingSubscriptions, *subscription.SubscriptionID)
+		}
+	}
+
+	// Unload subscriptions that are no longer present
+	if len(existingSubscriptions) > 0 {
+		for idToDelete := range existingSubscriptions {
+			s.unloadSubscription(idToDelete)
+		}
+	}
+
+	s.subscriptionsUpdated = time.Now()
+	s.settings.Logger.Info("Loaded the list of Azure Subscriptions",
+		zap.Int("subscriptions_count", len(s.subscriptions)),
+		zap.Int("deleted_subscriptions_count", len(existingSubscriptions)))
+}
+
+func (s *azureScraper) loadResources(ctx context.Context, subscriptionID string) {
+	s.settings.Logger.Debug("Loading the list of Azure Resources",
+		zap.String("subscription_id", subscriptionID))
+	if time.Since(s.subscriptions[subscriptionID].resourcesUpdated).Seconds() < s.cfg.CacheResources {
+		s.settings.Logger.Debug("Azure Resources are cached, skipping refresh",
+			zap.String("subscription_id", subscriptionID))
+		return
+	}
+
+	clientResources, clientErr := armresources.NewClient(subscriptionID, s.cred, s.clientOptionsResolver.GetArmResourceClientOptions(subscriptionID))
+	if clientErr != nil {
+		s.settings.Logger.Error("Failed to initialize the client for Azure Resources",
+			zap.String("subscription_id", subscriptionID),
+			zap.Error(clientErr))
+		return
+	}
+
+	// Prepare a map of existing resources to detect removed ones later
 	existingResources := map[string]void{}
-	for id := range s.resources {
+	for id := range s.resources[subscriptionID] {
 		existingResources[id] = void{}
 	}
 
+	// Prepare the tags filter to apply on resources later on.
+	// TODO: We don't need to do it per subscription. It can be done upper in the code to improve performances.
+	tagsFilterMap := getTagsFilterMap(s.cfg.AppendTagsAsAttributes)
+
+	// Prepare the options to get the resource list.
 	filter := s.getResourcesFilter()
 	opts := &armresources.ClientListOptions{
 		Filter: &filter,
 	}
 
-	pager := s.clientResources.NewListPager(opts)
-
+	pager := clientResources.NewListPager(opts)
+	page := 0
 	for pager.More() {
 		nextResult, err := pager.NextPage(ctx)
+
+		logFields := []zap.Field{
+			zap.String("subscription_id", subscriptionID),
+			zap.String("filter", filter),
+			zap.Int("page", page),
+		}
 		if err != nil {
-			s.settings.Logger.Error("failed to get Azure Resources data", zap.Error(err))
+			logFields = append(logFields, zap.Error(err))
+			s.settings.Logger.Error("Failed to collect Resource list from Azure", logFields...)
 			return
 		}
-		for _, resource := range nextResult.Value {
-			if _, ok := s.resources[*resource.ID]; !ok {
+		logFields = append(logFields, zap.Int("resources_count", len(nextResult.Value)))
+		s.settings.Logger.Debug("Collected Resource list from Azure", logFields...)
+		page++
+
+		resources := filterResourcesByTags(nextResult.Value, s.cfg.ResourceTags)
+
+		for _, resource := range s.processResources(resources) {
+			if _, ok := s.resources[subscriptionID][*resource.ID]; !ok {
 				resourceGroup := getResourceGroupFromID(*resource.ID)
 				attributes := map[string]*string{
 					attributeName:          resource.Name,
@@ -279,25 +383,79 @@ func (s *azureScraper) getResources(ctx context.Context) {
 				if resource.Location != nil {
 					attributes[attributeLocation] = resource.Location
 				}
-				s.resources[*resource.ID] = &azureResource{
-					attributes: attributes,
-					tags:       resource.Tags,
+				s.resources[subscriptionID][*resource.ID] = &azureResource{
+					attributes:   attributes,
+					tags:         filterResourceTags(tagsFilterMap, resource.Tags),
+					resourceType: resource.Type,
 				}
 			}
 			delete(existingResources, *resource.ID)
 		}
 	}
+
+	// Unload resources that are no longer present
 	if len(existingResources) > 0 {
 		for idToDelete := range existingResources {
-			delete(s.resources, idToDelete)
+			delete(s.resources[subscriptionID], idToDelete)
 		}
 	}
 
-	s.resourcesUpdated = time.Now()
+	s.subscriptions[subscriptionID].resourcesUpdated = time.Now()
+	s.settings.Logger.Info("Loaded the list of Azure Resources",
+		zap.String("subscription_id", subscriptionID),
+		zap.Int("resources_count", len(s.resources[subscriptionID])),
+		zap.Int("deleted_resources_count", len(existingResources)))
+}
+
+// processResources is a workaround specially done for the storageAccount metrics.
+// Every StorageAccount resources have some implicit sub resources (/blobServices/default, fileServices/default, etc...) that are not returned by the API.
+// We need to add them manually to the resources and resourceTypes map.
+// Note that we do that hack only if the user has asked the sub resource types explicitly in the services config.
+// Example:
+// For each resource with id .../Microsoft.Storage/storageAccount/myResource of type Microsoft.Storage/storageAccount,
+// It will create a fake resource with id .../Microsoft.Storage/storageAccount/myResource/blobServices/default of type Microsoft.Storage/storageAccounts/blobServices.
+// TODO: duplicate
+func (s *azureScraper) processResources(resources []*armresources.GenericResourceExpanded) []*armresources.GenericResourceExpanded {
+	var subTypeResources []*armresources.GenericResourceExpanded
+	for _, resource := range resources {
+		subTypeResources = append(subTypeResources, resource)
+		if resource != nil && resource.Type != nil && *resource.Type == storageAccountType {
+			if s.storageAccountSpecificConfig.askedBlobServices {
+				if r := buildSubTypeResource(*resource, "Microsoft.Storage/storageAccounts/blobServices", fmt.Sprintf("%s/blobServices/default", *resource.ID)); r != nil {
+					subTypeResources = append(subTypeResources, r)
+				}
+			}
+			if s.storageAccountSpecificConfig.askedFileServices {
+				if r := buildSubTypeResource(*resource, "Microsoft.Storage/storageAccounts/fileServices", fmt.Sprintf("%s/fileServices/default", *resource.ID)); r != nil {
+					subTypeResources = append(subTypeResources, r)
+				}
+			}
+			if s.storageAccountSpecificConfig.askedQueueServices {
+				if r := buildSubTypeResource(*resource, "Microsoft.Storage/storageAccounts/queueServices", fmt.Sprintf("%s/queueServices/default", *resource.ID)); r != nil {
+					subTypeResources = append(subTypeResources, r)
+				}
+			}
+			if s.storageAccountSpecificConfig.askedTableServices {
+				if r := buildSubTypeResource(*resource, "Microsoft.Storage/storageAccounts/tableServices", fmt.Sprintf("%s/tableServices/default", *resource.ID)); r != nil {
+					subTypeResources = append(subTypeResources, r)
+				}
+			}
+		}
+	}
+	return subTypeResources
+}
+
+// buildSubTypeResource creates a virtual new resource with given type and ID.
+// The rest of the attributes (location, tags, etc...) are copied from the original resource.
+func buildSubTypeResource(orig armresources.GenericResourceExpanded, newType, newID string) *armresources.GenericResourceExpanded {
+	cloned := clone.Clone(orig).(armresources.GenericResourceExpanded)
+	cloned.ID = &newID
+	cloned.Type = &newType
+	return &cloned
 }
 
 func getResourceGroupFromID(id string) string {
-	var s = regexp.MustCompile(`\/resourcegroups/([^\/]+)\/`)
+	s := regexp.MustCompile(`/resourcegroups/([^/]+)/`)
 	match := s.FindStringSubmatch(strings.ToLower(id))
 
 	if len(match) == 2 {
@@ -320,154 +478,267 @@ func (s *azureScraper) getResourcesFilter() string {
 	return fmt.Sprintf("(resourceType eq '%s')%s", resourcesTypeFilter, resourcesGroupFilterString)
 }
 
-func (s *azureScraper) getResourceMetricsDefinitions(ctx context.Context, resourceID string) {
-
-	if time.Since(s.resources[resourceID].metricsDefinitionsUpdated).Seconds() < s.cfg.CacheResourcesDefinitions {
+func (s *azureScraper) loadMetricsDefinitions(ctx context.Context, subscriptionID, resourceID string, resourceType *string) {
+	s.settings.Logger.Debug("Loading the list of Azure Metrics Definitions",
+		zap.String("resource_id", resourceID),
+		zap.String("subscription_id", subscriptionID))
+	if time.Since(s.resources[subscriptionID][resourceID].metricsDefinitionsUpdated).Seconds() < s.cfg.CacheResourcesDefinitions {
+		s.settings.Logger.Debug("Azure Metrics Definitions are cached, skipping refresh",
+			zap.String("resource_id", resourceID),
+			zap.String("subscription_id", subscriptionID))
 		return
 	}
 
-	s.resources[resourceID].metricsByCompositeKey = map[metricsCompositeKey]*azureResourceMetrics{}
+	// Prepare the map of metrics by composite key.
+	s.resources[subscriptionID][resourceID].metricsByCompositeKey = map[metricsCompositeKey]*azureResourceMetrics{}
 
-	pager := s.clientMetricsDefinitions.NewListPager(resourceID, nil)
+	clientMetricsDefinitions, clientErr := armmonitor.NewMetricDefinitionsClient(subscriptionID, s.cred, s.clientOptionsResolver.GetArmMonitorClientOptions())
+	if clientErr != nil {
+		s.settings.Logger.Error("Failed to initialize the client for Azure Metrics definitions",
+			zap.Error(clientErr))
+		return
+	}
+
+	// discoveredNamespaces tracks namespaces returned by the default (no-filter) call
+	// so we can skip redundant namespace-filtered calls for those namespaces.
+	discoveredNamespaces := map[string]struct{}{}
+
+	s.collectMetricDefinitions(ctx, subscriptionID, resourceID, clientMetricsDefinitions, nil, discoveredNamespaces)
+
+	var resType string
+	if resourceType != nil {
+		resType = *resourceType
+	}
+
+	// The Azure Monitor MetricDefinitions API only returns custom metric namespace
+	// definitions (e.g. "azure.vm.linux.guestmetrics" published by AMA/MetricsExtension)
+	// when the metricnamespace query parameter is set explicitly. Make additional calls
+	// only for namespaces applicable to this resource that were not already returned
+	// by the default call above.
+	for _, configNamespace := range dedupAlreadyCollectedNamespaces(s.cfg.Metrics, discoveredNamespaces, resType) {
+		opts := &armmonitor.MetricDefinitionsClientListOptions{
+			Metricnamespace: new(configNamespace),
+		}
+		s.collectMetricDefinitions(ctx, subscriptionID, resourceID, clientMetricsDefinitions, opts, nil)
+	}
+
+	s.resources[subscriptionID][resourceID].metricsDefinitionsUpdated = time.Now()
+	s.settings.Logger.Info("Loaded the list of Azure Metrics Definitions",
+		zap.Int("metrics_definitions_count", len(s.resources[subscriptionID][resourceID].metricsByCompositeKey)),
+		zap.String("resource_id", resourceID),
+		zap.String("subscription_id", subscriptionID))
+}
+
+// collectMetricDefinitions pages through a MetricDefinitions pager and registers each
+// metric definition into the resource's metricsByCompositeKey map.
+// discoveredNamespaces, when non-nil, is populated with the lowercased namespaces seen in
+// the response so callers can skip redundant follow-up calls.
+func (s *azureScraper) collectMetricDefinitions(
+	ctx context.Context,
+	subscriptionID, resourceID string,
+	client *armmonitor.MetricDefinitionsClient,
+	opts *armmonitor.MetricDefinitionsClientListOptions,
+	discoveredNamespaces map[string]struct{},
+) {
+	pager := client.NewListPager(resourceID, opts)
+	page := 0
 	for pager.More() {
 		nextResult, err := pager.NextPage(ctx)
+
+		logFields := []zap.Field{
+			zap.String("resource_id", resourceID),
+			zap.String("subscription_id", subscriptionID),
+			zap.Int("page", page),
+		}
 		if err != nil {
-			s.settings.Logger.Error("failed to get Azure Metrics definitions data", zap.Error(err))
+			logFields = append(logFields, zap.Error(err))
+			s.settings.Logger.Error("Failed to collect Azure Definitions list from Azure", logFields...)
 			return
 		}
+		logFields = append(logFields, zap.Int("definitions_count", len(nextResult.Value)))
+		s.settings.Logger.Debug("Collected Azure Metrics Definitions list from Azure", logFields...)
+		page++
 
 		for _, v := range nextResult.Value {
+			metricName := *v.Name.Value
+			metricNamespace := *v.Namespace
 
-			timeGrain := *v.MetricAvailabilities[0].TimeGrain
-			name := *v.Name.Value
-			compositeKey := metricsCompositeKey{timeGrain: timeGrain}
-
-			if len(v.Dimensions) > 0 {
-				var dimensionsSlice []string
-				for _, dimension := range v.Dimensions {
-					if len(strings.TrimSpace(*dimension.Value)) > 0 {
-						dimensionsSlice = append(dimensionsSlice, *dimension.Value)
-					}
-				}
-				sort.Strings(dimensionsSlice)
-				compositeKey.dimensions = strings.Join(dimensionsSlice, ",")
+			if discoveredNamespaces != nil {
+				discoveredNamespaces[strings.ToLower(metricNamespace)] = struct{}{}
 			}
-			s.storeMetricsDefinition(resourceID, name, compositeKey)
+
+			metricAggregations := getMetricAggregations(metricNamespace, metricName, s.cfg.Metrics, convertAggregationsToStr(v.SupportedAggregationTypes))
+			if len(metricAggregations) == 0 {
+				continue
+			}
+
+			timeGrain := getMetricTimeGrain(metricNamespace, metricName, s.cfg.TimeGrainOverrides, *v.MetricAvailabilities[0].TimeGrain)
+			dimensions := filterDimensions(v.Dimensions, s.cfg.Dimensions, *s.resources[subscriptionID][resourceID].resourceType, metricName)
+			compositeKey := metricsCompositeKey{
+				namespace:    metricNamespace,
+				timeGrain:    timeGrain,
+				dimensions:   serializeDimensions(dimensions),
+				aggregations: strings.Join(metricAggregations, ","),
+			}
+			s.loadMetricsDefinition(subscriptionID, resourceID, metricName, compositeKey)
 		}
 	}
-	s.resources[resourceID].metricsDefinitionsUpdated = time.Now()
 }
 
-func (s *azureScraper) storeMetricsDefinition(resourceID, name string, compositeKey metricsCompositeKey) {
-	if _, ok := s.resources[resourceID].metricsByCompositeKey[compositeKey]; ok {
-		s.resources[resourceID].metricsByCompositeKey[compositeKey].metrics = append(
-			s.resources[resourceID].metricsByCompositeKey[compositeKey].metrics, name,
+func (s *azureScraper) loadMetricsDefinition(subscriptionID, resourceID, metricName string, compositeKey metricsCompositeKey) {
+	s.settings.Logger.Debug("Loading metric definition",
+		zap.String("dimensions", compositeKey.dimensions),
+		zap.String("aggregations", compositeKey.aggregations),
+		zap.String("timegrain", compositeKey.timeGrain),
+		zap.String("metric", metricName),
+		zap.String("resource_id", resourceID),
+		zap.String("subscription_id", subscriptionID))
+	if _, ok := s.resources[subscriptionID][resourceID].metricsByCompositeKey[compositeKey]; ok {
+		s.resources[subscriptionID][resourceID].metricsByCompositeKey[compositeKey].metrics = append(
+			s.resources[subscriptionID][resourceID].metricsByCompositeKey[compositeKey].metrics, metricName,
 		)
 	} else {
-		s.resources[resourceID].metricsByCompositeKey[compositeKey] = &azureResourceMetrics{metrics: []string{name}}
+		s.resources[subscriptionID][resourceID].metricsByCompositeKey[compositeKey] = &azureResourceMetrics{
+			metrics:               []string{metricName},
+			lastEmittedTimestamps: make(map[string]time.Time),
+		}
 	}
 }
 
-func (s *azureScraper) getResourceMetricsValues(ctx context.Context, resourceID string) {
-	res := *s.resources[resourceID]
+func (s *azureScraper) loadMetricsValues(ctx context.Context, subscriptionID, resourceID string) {
+	s.settings.Logger.Debug("Loading the Azure Metrics",
+		zap.String("resource_id", resourceID),
+		zap.String("subscription_id", subscriptionID))
+	res := *s.resources[subscriptionID][resourceID]
+	collectionTime := s.time.Now().UTC()
+	updatedAt := collectionTime.Truncate(truncateTimeGrain)
+
+	clientMetricsValues, clientErr := armmonitor.NewMetricsClient(subscriptionID, s.cred, s.clientOptionsResolver.GetArmMonitorClientOptions())
+	if clientErr != nil {
+		s.settings.Logger.Error("Failed to initialize the client for Azure Metrics",
+			zap.String("resource_id", resourceID),
+			zap.String("subscription_id", subscriptionID),
+			zap.Error(clientErr))
+		return
+	}
 
 	for compositeKey, metricsByGrain := range res.metricsByCompositeKey {
-
-		if time.Since(metricsByGrain.metricsValuesUpdated).Seconds() < float64(timeGrains[compositeKey.timeGrain]) {
+		if updatedAt.Sub(metricsByGrain.metricsValuesUpdated).Seconds() < float64(timeGrains[compositeKey.timeGrain]) {
 			continue
 		}
-		metricsByGrain.metricsValuesUpdated = time.Now()
+		metricsByGrain.metricsValuesUpdated = updatedAt
 
 		start := 0
 
 		for start < len(metricsByGrain.metrics) {
+			end := min(start+s.cfg.MaximumNumberOfMetricsInACall, len(metricsByGrain.metrics))
 
-			end := start + s.cfg.MaximumNumberOfMetricsInACall
-			if end > len(metricsByGrain.metrics) {
-				end = len(metricsByGrain.metrics)
-			}
-
-			opts := getResourceMetricsValuesRequestOptions(
+			opts := newResourceMetricsValuesRequestOptions(
 				metricsByGrain.metrics,
 				compositeKey.dimensions,
 				compositeKey.timeGrain,
+				compositeKey.aggregations,
+				compositeKey.namespace,
 				start,
 				end,
 				s.cfg.MaximumNumberOfRecordsPerResource,
 			)
-			start = end
 
-			result, err := s.clientMetricsValues.List(
+			result, err := clientMetricsValues.List(
 				ctx,
 				resourceID,
 				&opts,
 			)
+			logFields := []zap.Field{
+				zap.Any("metrics", metricsByGrain.metrics[start:end]),
+				zap.String("metrics_namespace", compositeKey.namespace),
+				zap.String("dimensions", compositeKey.dimensions),
+				zap.String("aggregations", compositeKey.aggregations),
+				zap.String("timegrain", compositeKey.timeGrain),
+				zap.String("resource_id", resourceID),
+				zap.String("subscription_id", subscriptionID),
+			}
 			if err != nil {
-				s.settings.Logger.Error("failed to get Azure Metrics values data", zap.Error(err))
+				logFields = append(logFields, zap.Error(err))
+				s.settings.Logger.Error("Failed to collect Azure Metrics values from Azure", logFields...)
 				return
 			}
 
+			start = end
+
+			logFields = append(logFields, zap.Int("metrics_count", len(result.Value)))
+			s.settings.Logger.Debug("Collected Azure Metrics values from Azure", logFields...)
+
+			if metricsByGrain.lastEmittedTimestamps == nil {
+				metricsByGrain.lastEmittedTimestamps = make(map[string]time.Time)
+			}
+
 			for _, metric := range result.Value {
-
 				for _, timeseriesElement := range metric.Timeseries {
+					if timeseriesElement.Data == nil {
+						continue
+					}
+					attributes := map[string]*string{}
+					maps.Copy(attributes, res.attributes)
+					for _, value := range timeseriesElement.Metadatavalues {
+						name := metadataPrefix + *value.Name.Value
+						attributes[name] = value.Value
+					}
+					for tagName, value := range res.tags {
+						name := tagPrefix + tagName
+						attributes[name] = value
+					}
+					attributes[attributeTimeGrain] = &compositeKey.timeGrain
 
-					if timeseriesElement.Data != nil {
-						attributes := map[string]*string{}
-						for name, value := range res.attributes {
-							attributes[name] = value
+					var metricName string
+					if metric.Name != nil && metric.Name.Value != nil {
+						metricName = *metric.Name.Value
+					}
+					tsKeyPrefix := resourceID + "#" + metricName + "#" + serializeArmMetadataValues(timeseriesElement.Metadatavalues)
+
+					for _, metricValue := range timeseriesElement.Data {
+						if metricValue == nil || metricValue.TimeStamp == nil {
+							continue
 						}
-						for _, value := range timeseriesElement.Metadatavalues {
-							name := metadataPrefix + *value.Name.Value
-							attributes[name] = value.Value
-						}
-						if s.cfg.AppendTagsAsAttributes {
-							for tagName, value := range res.tags {
-								name := tagPrefix + tagName
-								attributes[name] = value
-							}
-						}
-						for _, metricValue := range timeseriesElement.Data {
-							s.processTimeseriesData(resourceID, metric, metricValue, attributes)
+						t := *metricValue.TimeStamp
+
+						lastTime, exists := metricsByGrain.lastEmittedTimestamps[tsKeyPrefix]
+						if !exists || t.After(lastTime) {
+							s.processTimeseriesData(resourceID, metric, metricValue, attributes, collectionTime)
+							metricsByGrain.lastEmittedTimestamps[tsKeyPrefix] = t
 						}
 					}
 				}
 			}
 		}
 	}
+	s.settings.Logger.Info("Loaded the Azure Metrics",
+		zap.String("resource_id", resourceID),
+		zap.String("subscription_id", subscriptionID))
 }
 
-func getResourceMetricsValuesRequestOptions(
+func newResourceMetricsValuesRequestOptions(
 	metrics []string,
 	dimensionsStr string,
 	timeGrain string,
+	aggregationsStr string,
+	namespace string,
 	start int,
 	end int,
 	top int32,
 ) armmonitor.MetricsClientListOptions {
-	resType := strings.Join(metrics[start:end], ",")
-	filter := armmonitor.MetricsClientListOptions{
-		Metricnames: &resType,
-		Interval:    to.Ptr(timeGrain),
-		Timespan:    to.Ptr(timeGrain),
-		Aggregation: to.Ptr(strings.Join(aggregations, ",")),
-		Top:         to.Ptr(top),
+	opts := armmonitor.MetricsClientListOptions{
+		Metricnames: new(strings.Join(metrics[start:end], ",")),
+		Interval:    new(timeGrain),
+		Timespan:    new(timeGrain),
+		Aggregation: new(aggregationsStr),
+		Top:         new(top),
+		Filter:      buildDimensionsFilter(dimensionsStr),
 	}
-
-	if len(dimensionsStr) > 0 {
-		var dimensionsFilter bytes.Buffer
-		dimensions := strings.Split(dimensionsStr, ",")
-		for i, dimension := range dimensions {
-			dimensionsFilter.WriteString(dimension)
-			dimensionsFilter.WriteString(" eq '*' ")
-			if i < len(dimensions)-1 {
-				dimensionsFilter.WriteString(" and ")
-			}
-		}
-		dimensionFilterString := dimensionsFilter.String()
-		filter.Filter = &dimensionFilterString
+	if namespace != "" {
+		opts.Metricnamespace = new(namespace)
 	}
-
-	return filter
+	return opts
 }
 
 func (s *azureScraper) processTimeseriesData(
@@ -475,11 +746,15 @@ func (s *azureScraper) processTimeseriesData(
 	metric *armmonitor.Metric,
 	metricValue *armmonitor.MetricValue,
 	attributes map[string]*string,
+	collectionTime time.Time,
 ) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	ts := pcommon.NewTimestampFromTime(time.Now())
+	dataPointTimestamp := *metricValue.TimeStamp
+	ts := pcommon.NewTimestampFromTime(dataPointTimestamp)
+	metricName := *metric.Name.Value
+	loggedDelay := false
 
 	aggregationsData := []struct {
 		name  string
@@ -493,15 +768,167 @@ func (s *azureScraper) processTimeseriesData(
 	}
 	for _, aggregation := range aggregationsData {
 		if aggregation.value != nil {
+			if !loggedDelay {
+				logDataPointDelay(s.settings.Logger, resourceID, metricName, collectionTime, dataPointTimestamp)
+				loggedDelay = true
+			}
 			s.mb.AddDataPoint(
 				resourceID,
-				*metric.Name.Value,
+				metricName,
 				aggregation.name,
-				string(*metric.Unit),
+				convertUnitToUCUM(string(*metric.Unit)),
 				attributes,
 				ts,
 				*aggregation.value,
 			)
 		}
 	}
+}
+
+// getMetricAggregations returns a list of aggregations for a given namespace/metric.
+// Two parameters are considered to know the aggregation to choose
+// - a filter (given in configuration)
+// - a list of supported aggregations (given by the API)
+// If one namespace/metrics combination matches a provided filter,
+// > Then it returns the aggregations in the filter
+// > Otherwise it returns all supported aggregations.
+// Note that a special filter * is supported to return all supported aggregations explicitly.
+// /!\ It does not control the aggregations in the filters. If it's not in the supported list, it still lets it pass.
+func getMetricAggregations(metricNamespace, metricName string, filters NestedListAlias, supportedAggregations []string) []string {
+	// default behavior when no metric filters specified: pass all metrics with all aggregations
+	if len(filters) == 0 {
+		return supportedAggregations
+	}
+
+	metricsFilters, ok := mapFindInsensitive(filters, metricNamespace)
+	// metric namespace isn't found, or it's empty: pass all metrics from the namespace
+	if !ok || len(metricsFilters) == 0 {
+		return supportedAggregations
+	}
+
+	aggregationsFilters, ok := mapFindInsensitive(metricsFilters, metricName)
+	// if the target metric is absent in the metrics map: filter out metric
+	if !ok {
+		return []string{}
+	}
+	// allow all aggregations if others are not specified
+	if len(aggregationsFilters) == 0 || slices.Contains(aggregationsFilters, filterAllAggregations) {
+		return supportedAggregations
+	}
+
+	// collect known aggregations without filtering on supported
+	var out []string
+	for _, filter := range aggregationsFilters {
+		for _, aggregation := range aggregations {
+			if strings.EqualFold(aggregation, filter) {
+				out = append(out, aggregation)
+			}
+		}
+	}
+
+	return out
+}
+
+func getMetricTimeGrain(metricNamespace, metricName string, overrides MetricTimeGrainOverrides, defaultTimeGrain string) string {
+	namespaceOverrides, ok := mapFindInsensitive(overrides, metricNamespace)
+	if !ok {
+		return defaultTimeGrain
+	}
+
+	timeGrain, ok := mapFindInsensitive(namespaceOverrides, metricName)
+	if !ok {
+		return defaultTimeGrain
+	}
+
+	return strings.ToUpper(timeGrain)
+}
+
+func convertAggregationsToStr(aggregations []*armmonitor.AggregationType) []string {
+	var result []string
+	for _, aggr := range aggregations {
+		result = append(result, string(*aggr))
+	}
+	return result
+}
+
+func mapFindInsensitive[T any](m map[string]T, key string) (T, bool) {
+	for k, v := range m {
+		if strings.EqualFold(key, k) {
+			return v, true
+		}
+	}
+
+	var got T
+	return got, false
+}
+
+// getTagsFilterMap returns a map used to filter tags.
+// Each user-configured tag key is normalized to lowercase and added to the map for case-insensitive lookup.
+func getTagsFilterMap(appendTagsAsAttributes []string) (tagsFilterMap map[string]struct{}) {
+	tagsFilterMap = make(map[string]struct{}, len(appendTagsAsAttributes))
+	for _, v := range appendTagsAsAttributes {
+		tagsFilterMap[strings.ToLower(v)] = struct{}{}
+	}
+	return tagsFilterMap
+}
+
+// filterResourceTags filter out resource tags according to configured tag list (append_tags_as_attributes)
+func filterResourceTags(tagFilterList map[string]struct{}, resourceTags map[string]*string) map[string]*string {
+	if _, includeAll := tagFilterList["*"]; includeAll {
+		return resourceTags
+	}
+
+	// wildcard not found. include only configured tags
+	includedTags := make(map[string]*string, len(resourceTags))
+	for tagName, value := range resourceTags {
+		if _, ok := tagFilterList[strings.ToLower(tagName)]; ok {
+			includedTags[tagName] = value
+		}
+	}
+
+	return includedTags
+}
+
+func serializeArmMetadataValues(metadataValues []*armmonitor.MetadataValue) string {
+	if len(metadataValues) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(metadataValues))
+	for _, val := range metadataValues {
+		if val.Name != nil && val.Name.Value != nil && val.Value != nil {
+			parts = append(parts, *val.Name.Value+"="+*val.Value)
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
+
+// dedupAlreadyCollectedNamespaces returns configured metric namespaces that require an
+// explicit Definitions query for the given resourceType.
+//
+//  1. Namespaces already discovered by the default call are skipped.
+//  2. ARM resource types ("<provider>/<type>") for other services are skipped to prevent 400 BadRequest.
+//  3. Custom metric namespaces (e.g. "azure.vm.linux.guestmetrics", which do not contain '/')
+//     are retained because Azure Monitor only returns their definitions when explicitly requested.
+func dedupAlreadyCollectedNamespaces(metricsConfig NestedListAlias, discoveredNamespaces map[string]struct{}, resourceType string) []string {
+	resourceType = strings.TrimSpace(resourceType)
+	if resourceType == "" {
+		return nil
+	}
+
+	var toCollect []string
+	for configNamespace := range metricsConfig {
+		trimmed := strings.TrimSpace(configNamespace)
+		if trimmed == "" {
+			continue
+		}
+		if _, found := discoveredNamespaces[strings.ToLower(trimmed)]; found {
+			continue
+		}
+		if strings.Contains(trimmed, "/") && !strings.EqualFold(trimmed, resourceType) {
+			continue
+		}
+		toCollect = append(toCollect, configNamespace)
+	}
+	return toCollect
 }

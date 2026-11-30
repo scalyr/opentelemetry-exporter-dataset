@@ -16,7 +16,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/pdata/testdata"
 )
 
 func TestWriteMetrics(t *testing.T) {
@@ -25,7 +27,7 @@ func TestWriteMetrics(t *testing.T) {
 	metricslice.CopyTo(metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics())
 
 	actualFile := filepath.Join(t.TempDir(), "metrics.yaml")
-	require.NoError(t, writeMetrics(actualFile, metrics))
+	require.NoError(t, WriteMetricsToFile(actualFile, metrics))
 
 	actualBytes, err := os.ReadFile(actualFile)
 	require.NoError(t, err)
@@ -48,7 +50,7 @@ func TestWriteMetrics_SkipTimestampNormalization(t *testing.T) {
 	metricslice.CopyTo(metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics())
 
 	actualFile := filepath.Join(t.TempDir(), "metrics.yaml")
-	require.NoError(t, writeMetrics(actualFile, metrics, SkipMetricTimestampNormalization()))
+	require.NoError(t, WriteMetricsToFile(actualFile, metrics, SkipMetricTimestampNormalization()))
 
 	actualBytes, err := os.ReadFile(actualFile)
 	require.NoError(t, err)
@@ -82,7 +84,7 @@ func TestRoundTrip(t *testing.T) {
 	metricslice.CopyTo(expectedMetrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics())
 
 	tempDir := filepath.Join(t.TempDir(), "metrics.yaml")
-	require.NoError(t, writeMetrics(tempDir, expectedMetrics))
+	require.NoError(t, WriteMetricsToFile(tempDir, expectedMetrics))
 
 	actualMetrics, err := ReadMetrics(tempDir)
 	require.NoError(t, err)
@@ -141,7 +143,7 @@ func testMetrics() pmetric.MetricSlice {
 
 	dp = dps.AppendEmpty()
 	attributes = pcommon.NewMap()
-	setDPDoubleVal(dp, 2, attributes, time.Date(1997, 07, 27, 1, 1, 1, 1, &time.Location{}))
+	setDPDoubleVal(dp, 2, attributes, time.Date(1997, 0o7, 27, 1, 1, 1, 1, &time.Location{}))
 	return slice
 }
 
@@ -185,7 +187,7 @@ func TestWriteLogs(t *testing.T) {
 	logs := CreateTestLogs()
 
 	actualFile := filepath.Join(t.TempDir(), "logs.yaml")
-	require.NoError(t, writeLogs(actualFile, logs))
+	require.NoError(t, WriteLogsToFile(actualFile, logs))
 
 	actualBytes, err := os.ReadFile(actualFile)
 	require.NoError(t, err)
@@ -206,7 +208,7 @@ func TestLogsRoundTrip(t *testing.T) {
 	expectedLogs := CreateTestLogs()
 
 	tempDir := filepath.Join(t.TempDir(), "logs.yaml")
-	require.NoError(t, writeLogs(tempDir, expectedLogs))
+	require.NoError(t, WriteLogsToFile(tempDir, expectedLogs))
 
 	actualLogs, err := ReadLogs(tempDir)
 	require.NoError(t, err)
@@ -250,7 +252,7 @@ func TestWriteTraces(t *testing.T) {
 	traces := CreateTestTraces()
 
 	actualFile := filepath.Join("./testdata/traces-roundtrip", "traces.yaml")
-	require.NoError(t, writeTraces(actualFile, traces))
+	require.NoError(t, WriteTracesToFile(actualFile, traces))
 
 	actualBytes, err := os.ReadFile(actualFile)
 	require.NoError(t, err)
@@ -322,4 +324,103 @@ func TestSortAndNormalizeMetrics(t *testing.T) {
 	normalizeTimestamps(before)
 
 	require.Equal(t, before, after)
+}
+
+func TestReadProfiles(t *testing.T) {
+	expectedProfiles := normalizeProfiles(t, CreateTestProfiles())
+
+	expectedFile := filepath.Join("testdata", "profiles-roundtrip", "expected.yaml")
+	actualProfiles, err := ReadProfiles(expectedFile)
+	require.NoError(t, err)
+	require.Equal(t, expectedProfiles, actualProfiles)
+}
+
+func TestWriteProfiles(t *testing.T) {
+	profiles := CreateTestProfiles()
+
+	actualFile := filepath.Join(t.TempDir(), "profiles.yaml")
+	require.NoError(t, WriteProfilesToFile(actualFile, profiles))
+
+	actualBytes, err := os.ReadFile(actualFile)
+	require.NoError(t, err)
+
+	expectedFile := filepath.Join("testdata", "profiles-roundtrip", "expected.yaml")
+	expectedBytes, err := os.ReadFile(expectedFile)
+	require.NoError(t, err)
+
+	if runtime.GOOS == "windows" {
+		// os.ReadFile adds a '\r' that we don't actually expect
+		expectedBytes = bytes.ReplaceAll(expectedBytes, []byte("\r\n"), []byte("\n"))
+	}
+
+	require.Equal(t, string(expectedBytes), string(actualBytes))
+}
+
+func TestProfilesRoundTrip(t *testing.T) {
+	expectedProfiles := CreateTestProfiles()
+
+	tempDir := filepath.Join(t.TempDir(), "profiles.yaml")
+	require.NoError(t, WriteProfilesToFile(tempDir, expectedProfiles))
+
+	actualProfiles, err := ReadProfiles(tempDir)
+	require.NoError(t, err)
+	require.Equal(t, normalizeProfiles(t, expectedProfiles), actualProfiles)
+}
+
+// normalizeProfiles passes profiles through an OTLP/JSON marshal/unmarshal
+// cycle, so that strings referenced from the dictionary end up in the string
+// table the same way they do when reading profiles from a file.
+func normalizeProfiles(t *testing.T, profiles pprofile.Profiles) pprofile.Profiles {
+	b, err := (&pprofile.JSONMarshaler{}).MarshalProfiles(profiles)
+	require.NoError(t, err)
+	normalized, err := (&pprofile.JSONUnmarshaler{}).UnmarshalProfiles(b)
+	require.NoError(t, err)
+	return normalized
+}
+
+func CreateTestProfiles() pprofile.Profiles {
+	profiles := testdata.GenerateProfiles(0)
+	dic := profiles.Dictionary()
+	resource := profiles.ResourceProfiles().AppendEmpty()
+	scope := resource.ScopeProfiles().AppendEmpty()
+	profile := scope.Profiles().AppendEmpty()
+
+	dic.StringTable().Append("samples", "count", "cpu", "nanoseconds")
+	st := profile.SampleType()
+	st.SetTypeStrindex(1)
+	st.SetUnitStrindex(2)
+	pt := profile.PeriodType()
+	pt.SetTypeStrindex(3)
+	pt.SetUnitStrindex(4)
+
+	a := dic.AttributeTable().AppendEmpty()
+	a.SetKeyStrindex(5)
+	dic.StringTable().Append("process.executable.build_id.htlhash")
+	a.Value().SetStr("600DCAFE4A110000F2BF38C493F5FB92")
+	a = dic.AttributeTable().AppendEmpty()
+	a.SetKeyStrindex(6)
+	dic.StringTable().Append("profile.frame.type")
+	a.Value().SetStr("native")
+	a = dic.AttributeTable().AppendEmpty()
+	a.SetKeyStrindex(7)
+	dic.StringTable().Append("host.id")
+	a.Value().SetStr("localhost")
+
+	profile.AttributeIndices().Append(3)
+
+	sample := profile.Samples().AppendEmpty()
+	sample.TimestampsUnixNano().Append(0)
+
+	stack := dic.StackTable().AppendEmpty()
+	stack.LocationIndices().Append(1)
+
+	m := dic.MappingTable().AppendEmpty()
+	m.AttributeIndices().Append(1)
+
+	l := dic.LocationTable().AppendEmpty()
+	l.SetMappingIndex(1)
+	l.SetAddress(111)
+	l.AttributeIndices().Append(2)
+
+	return profiles
 }

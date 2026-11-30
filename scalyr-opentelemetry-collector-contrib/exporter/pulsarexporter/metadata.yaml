@@ -1,16 +1,20 @@
 type: pulsar
+display_name: Pulsar Exporter
 
 status:
   class: exporter
   stability:
     alpha: [traces, metrics, logs]
   distributions: [contrib]
+  unsupported_platforms: [aix, solaris]
   codeowners:
-    active: [dmitryax, dao-jun]
+    active: [dao-jun]
+    emeritus: [dmitryax]
 
-# Update the exporter to pass the tests
+sending_queue:
+  support: default
+
 tests:
-  skip_lifecycle: true
   goleak:
     ignore:
       any:

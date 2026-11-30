@@ -22,13 +22,8 @@ type sinkCfg struct {
 
 type SinkOpt func(*sinkCfg)
 
-type Call struct {
-	Token []byte
-	Attrs map[string]any
-}
-
 type Sink struct {
-	emitChan chan *Call
+	emitChan chan emit.Token
 	timeout  time.Duration
 	emit.Callback
 }
@@ -53,17 +48,17 @@ func NewSink(opts ...SinkOpt) *Sink {
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	emitChan := make(chan *Call, cfg.emitChanLen)
+	emitChan := make(chan emit.Token, cfg.emitChanLen)
 	return &Sink{
 		emitChan: emitChan,
 		timeout:  cfg.timeout,
-		Callback: func(ctx context.Context, token []byte, attrs map[string]any) error {
-			copied := make([]byte, len(token))
-			copy(copied, token)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case emitChan <- &Call{copied, attrs}:
+		Callback: func(ctx context.Context, tokens [][]byte, attributes map[string]any, _ int64, _ []int64) error {
+			for _, token := range tokens {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case emitChan <- emit.NewToken(token, attributes):
+				}
 			}
 			return nil
 		},
@@ -77,10 +72,10 @@ func (s *Sink) NextToken(t *testing.T) []byte {
 
 func (s *Sink) NextTokens(t *testing.T, n int) [][]byte {
 	emitChan := make([][]byte, 0, n)
-	for i := 0; i < n; i++ {
+	for range n {
 		select {
-		case call := <-s.emitChan:
-			emitChan = append(emitChan, call.Token)
+		case token := <-s.emitChan:
+			emitChan = append(emitChan, token.Body)
 		case <-time.After(s.timeout):
 			assert.Fail(t, "Timed out waiting for message")
 			return nil
@@ -91,8 +86,8 @@ func (s *Sink) NextTokens(t *testing.T, n int) [][]byte {
 
 func (s *Sink) NextCall(t *testing.T) ([]byte, map[string]any) {
 	select {
-	case c := <-s.emitChan:
-		return c.Token, c.Attrs
+	case token := <-s.emitChan:
+		return token.Body, token.Attributes
 	case <-time.After(s.timeout):
 		assert.Fail(t, "Timed out waiting for message")
 		return nil, nil
@@ -101,8 +96,8 @@ func (s *Sink) NextCall(t *testing.T) ([]byte, map[string]any) {
 
 func (s *Sink) ExpectToken(t *testing.T, expected []byte) {
 	select {
-	case call := <-s.emitChan:
-		assert.Equal(t, expected, call.Token)
+	case token := <-s.emitChan:
+		assert.Equal(t, expected, token.Body)
 	case <-time.After(s.timeout):
 		assert.Fail(t, fmt.Sprintf("Timed out waiting for token: %s", expected))
 	}
@@ -110,31 +105,31 @@ func (s *Sink) ExpectToken(t *testing.T, expected []byte) {
 
 func (s *Sink) ExpectTokens(t *testing.T, expected ...[]byte) {
 	actual := make([][]byte, 0, len(expected))
-	for i := 0; i < len(expected); i++ {
+	for i := range expected {
 		select {
-		case call := <-s.emitChan:
-			actual = append(actual, call.Token)
+		case token := <-s.emitChan:
+			actual = append(actual, token.Body)
 		case <-time.After(s.timeout):
 			assert.Fail(t, fmt.Sprintf("timeout: expected: %d, actual: %d", len(expected), i))
 			return
 		}
 	}
-	require.ElementsMatch(t, expected, actual, fmt.Sprintf("expected: %v, actual: %v", expected, actual))
+	require.ElementsMatchf(t, expected, actual, "expected: %v, actual: %v", expected, actual)
 }
 
 func (s *Sink) ExpectCall(t *testing.T, expected []byte, attrs map[string]any) {
 	select {
-	case c := <-s.emitChan:
-		assert.Equal(t, expected, c.Token)
-		assert.Equal(t, attrs, c.Attrs)
+	case token := <-s.emitChan:
+		assert.Equal(t, expected, token.Body)
+		assert.Equal(t, attrs, token.Attributes)
 	case <-time.After(s.timeout):
 		assert.Fail(t, fmt.Sprintf("Timed out waiting for token: %s", expected))
 	}
 }
 
-func (s *Sink) ExpectCalls(t *testing.T, expected ...*Call) {
-	actual := make([]*Call, 0, len(expected))
-	for i := 0; i < len(expected); i++ {
+func (s *Sink) ExpectCalls(t *testing.T, expected ...emit.Token) {
+	actual := make([]emit.Token, 0, len(expected))
+	for i := range expected {
 		select {
 		case call := <-s.emitChan:
 			actual = append(actual, call)
@@ -153,7 +148,17 @@ func (s *Sink) ExpectNoCalls(t *testing.T) {
 func (s *Sink) ExpectNoCallsUntil(t *testing.T, d time.Duration) {
 	select {
 	case c := <-s.emitChan:
-		assert.Fail(t, "Received unexpected message", "Message: %s", c.Token)
+		assert.Fail(t, "Received unexpected message", "Message: %s", c.Body)
 	case <-time.After(d):
+	}
+}
+
+// NextTokenWithin returns the next token body within the given duration, or nil if none available.
+func (s *Sink) NextTokenWithin(d time.Duration) []byte {
+	select {
+	case token := <-s.emitChan:
+		return token.Body
+	case <-time.After(d):
+		return nil
 	}
 }

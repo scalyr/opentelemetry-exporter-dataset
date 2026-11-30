@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -226,7 +227,7 @@ func TestMetricDeclarationInit(t *testing.T) {
 		}
 		err := m.init(logger)
 		assert.NoError(t, err)
-		assert.Equal(t, 3, len(m.metricRegexList))
+		assert.Len(t, m.metricRegexList, 3)
 	})
 
 	t.Run("with dimensions", func(t *testing.T) {
@@ -239,8 +240,8 @@ func TestMetricDeclarationInit(t *testing.T) {
 		}
 		err := m.init(logger)
 		assert.NoError(t, err)
-		assert.Equal(t, 3, len(m.metricRegexList))
-		assert.Equal(t, 2, len(m.Dimensions))
+		assert.Len(t, m.metricRegexList, 3)
+		assert.Len(t, m.Dimensions, 2)
 	})
 
 	// Test removal of dimension sets with more than 10 elements
@@ -256,8 +257,8 @@ func TestMetricDeclarationInit(t *testing.T) {
 		obsLogger := zap.New(obs)
 		err := m.init(obsLogger)
 		assert.NoError(t, err)
-		assert.Equal(t, 3, len(m.metricRegexList))
-		assert.Equal(t, 1, len(m.Dimensions))
+		assert.Len(t, m.metricRegexList, 3)
+		assert.Len(t, m.Dimensions, 1)
 		// Check logged warning message
 		expectedLogs := []observer.LoggedEntry{{
 			Entry:   zapcore.Entry{Level: zap.WarnLevel, Message: "Dropped dimension set: > 10 dimensions specified."},
@@ -281,7 +282,7 @@ func TestMetricDeclarationInit(t *testing.T) {
 		obsLogger := zap.New(obs)
 		err := m.init(obsLogger)
 		assert.NoError(t, err)
-		assert.Equal(t, 1, len(m.Dimensions))
+		assert.Len(t, m.Dimensions, 1)
 		assert.Equal(t, []string{"a", "b", "c"}, m.Dimensions[0])
 		// Check logged warning message
 		expectedLogs := []observer.LoggedEntry{
@@ -324,7 +325,7 @@ func TestMetricDeclarationInit(t *testing.T) {
 		}
 		err := m.init(logger)
 		assert.NoError(t, err)
-		assert.Equal(t, 2, len(m.LabelMatchers))
+		assert.Len(t, m.LabelMatchers, 2)
 		assert.Equal(t, ";", m.LabelMatchers[0].Separator)
 		assert.Equal(t, ".+", m.LabelMatchers[0].Regex)
 		assert.NotNil(t, m.LabelMatchers[0].compiledRegex)
@@ -363,6 +364,28 @@ func TestMetricDeclarationInit(t *testing.T) {
 		err = m.init(logger)
 		assert.Error(t, err)
 		assert.EqualError(t, err, "regex not specified for label matcher")
+	})
+}
+
+func TestMetricDeclarationInitInvalidSelector(t *testing.T) {
+	logger := zap.NewNop()
+
+	t.Run("unterminated character class", func(t *testing.T) {
+		m := &MetricDeclaration{
+			MetricNameSelectors: []string{"[unclosed"},
+		}
+		err := m.init(logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid metric name selector")
+	})
+
+	t.Run("invalid selector among valid ones", func(t *testing.T) {
+		m := &MetricDeclaration{
+			MetricNameSelectors: []string{"^a+$", "*invalid", "^b.*$"},
+		}
+		err := m.init(logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid metric name selector")
 	})
 }
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/confighttp"
@@ -22,10 +23,10 @@ import (
 )
 
 func TestCreateClientInvalidEndpoint(t *testing.T) {
-	_, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: "http://\x00",
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = "http://\x00"
+	_, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.Error(t, err)
 }
@@ -39,13 +40,13 @@ func TestNodeStatsNoPassword(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	nodeStats, err := client.NodeStats(ctx, []string{"_all"})
 	require.NoError(t, err)
 
@@ -61,14 +62,14 @@ func TestNodeStatsNilNodes(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	nodeStats, err := client.NodeStats(ctx, nil)
 	require.NoError(t, err)
 
@@ -84,14 +85,14 @@ func TestNodeStatsNilIOStats(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withNodes(nodeJSON))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	nodeStats, err := client.NodeStats(ctx, nil)
 	require.NoError(t, err)
 
@@ -110,16 +111,16 @@ func TestNodeStatsAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth(username, password))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: username,
-		Password: configopaque.String(password),
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     username,
+		Password:     configopaque.String(password),
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	nodeStats, err := client.NodeStats(ctx, []string{"_all"})
 	require.NoError(t, err)
 
@@ -130,14 +131,14 @@ func TestNodeStatsNoAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.NodeStats(ctx, []string{"_all"})
 	require.ErrorIs(t, err, errUnauthenticated)
 }
@@ -146,16 +147,16 @@ func TestNodeStatsBadAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: "bad_user",
-		Password: "bad_pass",
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     "bad_user",
+		Password:     "bad_pass",
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.NodeStats(ctx, []string{"_all"})
 	require.ErrorIs(t, err, errUnauthorized)
 }
@@ -169,14 +170,14 @@ func TestClusterHealthNoPassword(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	nodeStats, err := client.ClusterHealth(ctx)
 	require.NoError(t, err)
 
@@ -195,16 +196,16 @@ func TestClusterHealthAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth(username, password))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: username,
-		Password: configopaque.String(password),
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     username,
+		Password:     configopaque.String(password),
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	nodeStats, err := client.ClusterHealth(ctx)
 	require.NoError(t, err)
 
@@ -215,14 +216,14 @@ func TestClusterHealthNoAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.ClusterHealth(ctx)
 	require.ErrorIs(t, err, errUnauthenticated)
 }
@@ -231,16 +232,16 @@ func TestClusterHealthNoAuthorization(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: "bad_user",
-		Password: "bad_pass",
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     "bad_user",
+		Password:     "bad_pass",
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.ClusterHealth(ctx)
 	require.ErrorIs(t, err, errUnauthorized)
 }
@@ -254,14 +255,14 @@ func TestMetadataNoPassword(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	metadata, err := client.ClusterMetadata(ctx)
 	require.NoError(t, err)
 
@@ -280,16 +281,16 @@ func TestMetadataAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth(username, password))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: username,
-		Password: configopaque.String(password),
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     username,
+		Password:     configopaque.String(password),
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	metadata, err := client.ClusterMetadata(ctx)
 	require.NoError(t, err)
 
@@ -300,14 +301,14 @@ func TestMetadataNoAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.ClusterMetadata(ctx)
 	require.ErrorIs(t, err, errUnauthenticated)
 }
@@ -316,41 +317,41 @@ func TestMetadataNoAuthorization(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: "bad_user",
-		Password: "bad_pass",
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     "bad_user",
+		Password:     "bad_pass",
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.ClusterMetadata(ctx)
 	require.ErrorIs(t, err, errUnauthorized)
 }
 
 func TestDoRequestBadPath(t *testing.T) {
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: "http://example.localhost:9200",
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = "http://example.localhost:9200"
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	_, err = client.doRequest(context.Background(), "\x7f")
+	_, err = client.doRequest(t.Context(), "\x7f")
 	require.Error(t, err)
 }
 
 func TestDoRequestClientTimeout(t *testing.T) {
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: "http://example.localhost:9200",
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = "http://example.localhost:9200"
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	_, err = client.doRequest(ctx, "_cluster/health")
@@ -361,16 +362,15 @@ func TestDoRequest404(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	_, err = client.doRequest(context.Background(), "invalid_path")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "404")
+	_, err = client.doRequest(t.Context(), "invalid_path")
+	require.ErrorContains(t, err, "404")
 }
 
 func TestIndexStatsNoPassword(t *testing.T) {
@@ -382,13 +382,13 @@ func TestIndexStatsNoPassword(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	indexStats, err := client.IndexStats(ctx, []string{"_all"})
 	require.NoError(t, err)
 
@@ -404,14 +404,14 @@ func TestIndexStatsNilNodes(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	indexStats, err := client.IndexStats(ctx, nil)
 	require.NoError(t, err)
 
@@ -430,16 +430,16 @@ func TestIndexStatsAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth(username, password))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: username,
-		Password: configopaque.String(password),
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     username,
+		Password:     configopaque.String(password),
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	indexStats, err := client.IndexStats(ctx, []string{"_all"})
 	require.NoError(t, err)
 
@@ -450,14 +450,14 @@ func TestIndexStatsNoAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.IndexStats(ctx, []string{"_all"})
 	require.ErrorIs(t, err, errUnauthenticated)
 }
@@ -466,16 +466,16 @@ func TestIndexStatsBadAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: "bad_user",
-		Password: "bad_pass",
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     "bad_user",
+		Password:     "bad_pass",
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.IndexStats(ctx, []string{"_all"})
 	require.ErrorIs(t, err, errUnauthorized)
 }
@@ -489,13 +489,13 @@ func TestClusterStatsNoPassword(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	clusterStats, err := client.ClusterStats(ctx, []string{"_all"})
 	require.NoError(t, err)
 
@@ -511,14 +511,14 @@ func TestClusterStatsNilNodes(t *testing.T) {
 	elasticsearchMock := newMockServer(t)
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	clusterStats, err := client.ClusterStats(ctx, nil)
 	require.NoError(t, err)
 
@@ -537,16 +537,16 @@ func TestClusterStatsAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth(username, password))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: username,
-		Password: configopaque.String(password),
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     username,
+		Password:     configopaque.String(password),
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	clusterStats, err := client.ClusterStats(ctx, []string{"_all"})
 	require.NoError(t, err)
 
@@ -557,14 +557,14 @@ func TestClusterStatsNoAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.ClusterStats(ctx, []string{"_all"})
 	require.ErrorIs(t, err, errUnauthenticated)
 }
@@ -573,18 +573,57 @@ func TestClusterStatsBadAuthentication(t *testing.T) {
 	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
 	defer elasticsearchMock.Close()
 
-	client, err := newElasticsearchClient(context.Background(), componenttest.NewNopTelemetrySettings(), Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: elasticsearchMock.URL,
-		},
-		Username: "bad_user",
-		Password: "bad_pass",
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+		Username:     "bad_user",
+		Password:     "bad_pass",
 	}, componenttest.NewNopHost())
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = client.ClusterStats(ctx, []string{"_all"})
 	require.ErrorIs(t, err, errUnauthorized)
+}
+
+func TestMasterNodeNoPassword(t *testing.T) {
+	masterNodeJSON := readSamplePayload(t, "master_node.json")
+
+	actualMasterNode := model.MasterNodeResponse{}
+	require.NoError(t, json.Unmarshal(masterNodeJSON, &actualMasterNode))
+
+	elasticsearchMock := newMockServer(t)
+	defer elasticsearchMock.Close()
+
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+	}, componenttest.NewNopHost())
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	masterNode, err := client.MasterNode(ctx)
+	require.NoError(t, err)
+
+	require.Equal(t, &actualMasterNode, masterNode)
+}
+
+func TestMasterNodeNoAuthentication(t *testing.T) {
+	elasticsearchMock := newMockServer(t, withBasicAuth("user", "pass"))
+	defer elasticsearchMock.Close()
+
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = elasticsearchMock.URL
+	client, err := newElasticsearchClient(t.Context(), componenttest.NewNopTelemetrySettings(), Config{
+		ClientConfig: clientConfig,
+	}, componenttest.NewNopHost())
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	_, err = client.MasterNode(ctx)
+	require.ErrorIs(t, err, errUnauthenticated)
 }
 
 type mockServer struct {
@@ -595,7 +634,7 @@ type mockServer struct {
 
 type mockServerOption func(*mockServer)
 
-func withBasicAuth(username, password string) mockServerOption { // nolint:unparam
+func withBasicAuth(username, password string) mockServerOption { //nolint:unparam
 	return func(m *mockServer) {
 		m.auth = func(u, p string) bool {
 			return u == username && p == password
@@ -614,10 +653,11 @@ func newMockServer(t *testing.T, opts ...mockServerOption) *httptest.Server {
 	mock := mockServer{
 		metadata: readSamplePayload(t, "metadata.json"),
 		prefixes: map[string][]byte{
-			"/_nodes/_all/stats": readSamplePayload(t, "nodes_stats_linux.json"),
-			"/_all/_stats":       readSamplePayload(t, "indices.json"),
-			"/_cluster/health":   readSamplePayload(t, "health.json"),
-			"/_cluster/stats":    readSamplePayload(t, "cluster.json"),
+			"/_nodes/_all/stats":          readSamplePayload(t, "nodes_stats_linux.json"),
+			"/_all/_stats":                readSamplePayload(t, "indices.json"),
+			"/_cluster/health":            readSamplePayload(t, "health.json"),
+			"/_cluster/stats":             readSamplePayload(t, "cluster.json"),
+			"/_cluster/state/master_node": readSamplePayload(t, "master_node.json"),
 		},
 	}
 	for _, opt := range opts {
@@ -628,28 +668,28 @@ func newMockServer(t *testing.T, opts ...mockServerOption) *httptest.Server {
 		if mock.auth != nil {
 			username, password, ok := req.BasicAuth()
 			if !ok {
-				rw.WriteHeader(401)
+				rw.WriteHeader(http.StatusUnauthorized)
 				return
 			} else if !mock.auth(username, password) {
-				rw.WriteHeader(403)
+				rw.WriteHeader(http.StatusForbidden)
 				return
 			}
 		}
 		if req.URL.Path == "/" {
-			rw.WriteHeader(200)
+			rw.WriteHeader(http.StatusOK)
 			_, err := rw.Write(mock.metadata)
-			require.NoError(t, err)
+			assert.NoError(t, err)
 			return
 		}
 		for prefix, payload := range mock.prefixes {
 			if strings.HasPrefix(req.URL.Path, prefix) {
-				rw.WriteHeader(200)
+				rw.WriteHeader(http.StatusOK)
 				_, err := rw.Write(payload)
-				require.NoError(t, err)
+				assert.NoError(t, err)
 				return
 			}
 		}
-		rw.WriteHeader(404)
+		rw.WriteHeader(http.StatusNotFound)
 	}))
 
 	return elasticsearchMock

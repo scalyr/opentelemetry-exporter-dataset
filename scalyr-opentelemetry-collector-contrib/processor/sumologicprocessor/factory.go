@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//go:generate mdatagen metadata.yaml
+//go:generate make mdatagen
 
 package sumologicprocessor // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/sumologicprocessor"
 
@@ -36,7 +36,7 @@ func createLogsProcessor(
 	nextConsumer consumer.Logs,
 ) (processor.Logs, error) {
 	processor := newsumologicProcessor(set, cfg.(*Config))
-	return processorhelper.NewLogsProcessor(
+	return processorhelper.NewLogs(
 		ctx,
 		set,
 		cfg,
@@ -44,7 +44,8 @@ func createLogsProcessor(
 		processor.processLogs,
 		processorhelper.WithCapabilities(processorCapabilities),
 		processorhelper.WithStart(processor.start),
-		processorhelper.WithShutdown(processor.shutdown))
+		processorhelper.WithShutdown(processor.shutdown),
+	)
 }
 
 func createMetricsProcessor(
@@ -54,7 +55,7 @@ func createMetricsProcessor(
 	nextConsumer consumer.Metrics,
 ) (processor.Metrics, error) {
 	processor := newsumologicProcessor(set, cfg.(*Config))
-	return processorhelper.NewMetricsProcessor(
+	return processorhelper.NewMetrics(
 		ctx,
 		set,
 		cfg,
@@ -62,7 +63,8 @@ func createMetricsProcessor(
 		processor.processMetrics,
 		processorhelper.WithCapabilities(processorCapabilities),
 		processorhelper.WithStart(processor.start),
-		processorhelper.WithShutdown(processor.shutdown))
+		processorhelper.WithShutdown(processor.shutdown),
+	)
 }
 
 func createTracesProcessor(
@@ -72,7 +74,7 @@ func createTracesProcessor(
 	nextConsumer consumer.Traces,
 ) (processor.Traces, error) {
 	processor := newsumologicProcessor(set, cfg.(*Config))
-	return processorhelper.NewTracesProcessor(
+	return processorhelper.NewTraces(
 		ctx,
 		set,
 		cfg,
@@ -80,5 +82,6 @@ func createTracesProcessor(
 		processor.processTraces,
 		processorhelper.WithCapabilities(processorCapabilities),
 		processorhelper.WithStart(processor.start),
-		processorhelper.WithShutdown(processor.shutdown))
+		processorhelper.WithShutdown(processor.shutdown),
+	)
 }

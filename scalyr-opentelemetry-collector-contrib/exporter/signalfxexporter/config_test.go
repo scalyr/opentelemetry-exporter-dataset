@@ -4,25 +4,24 @@
 package signalfxexporter
 
 import (
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
-	"go.uber.org/zap"
 
-	apmcorrelation "github.com/open-telemetry/opentelemetry-collector-contrib/exporter/signalfxexporter/internal/apm/correlations"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/signalfxexporter/internal/correlation"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/signalfxexporter/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/signalfxexporter/internal/translation"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/signalfxexporter/internal/translation/dpfilters"
@@ -36,8 +35,30 @@ func TestLoadConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	seventy := 70
-	hundred := 100
-	idleConnTimeout := 30 * time.Second
+	defaultMaxConnsPerHost := http.DefaultTransport.(*http.Transport).MaxConnsPerHost
+
+	defaultClientConfig := confighttp.NewDefaultClientConfig()
+	defaultClientConfig.Keepalive = configoptional.Some(confighttp.NewDefaultKeepaliveClientConfig())
+	defaultClientConfig.Keepalive.Get().IdleConnTimeout = 30 * time.Second
+	defaultClientConfig.Keepalive.Get().MaxIdleConnsPerHost = 100
+	defaultClientConfig.Timeout = 10 * time.Second
+	defaultClientConfig.MaxConnsPerHost = defaultMaxConnsPerHost
+	defaultClientConfig.HTTP2ReadIdleTimeout = 10 * time.Second
+	defaultClientConfig.HTTP2PingTimeout = 10 * time.Second
+
+	allSettingsClientConfig := confighttp.NewDefaultClientConfig()
+	allSettingsClientConfig.Keepalive.Get().IdleConnTimeout = 30 * time.Second
+	allSettingsClientConfig.Keepalive.Get().MaxIdleConnsPerHost = 100
+	allSettingsClientConfig.Timeout = 2 * time.Second
+	allSettingsClientConfig.Headers = configopaque.MapList{
+		{Name: "added-entry", Value: "added value"},
+		{Name: "dot.test", Value: "test"},
+	}
+	allSettingsClientConfig.MaxConnsPerHost = defaultMaxConnsPerHost
+	allSettingsClientConfig.HTTP2ReadIdleTimeout = 10 * time.Second
+	allSettingsClientConfig.HTTP2PingTimeout = 10 * time.Second
+	allSettingsClientConfig.Keepalive.Get().MaxIdleConns = seventy
+	allSettingsClientConfig.Keepalive.Get().MaxIdleConnsPerHost = seventy
 
 	tests := []struct {
 		id       component.ID
@@ -46,17 +67,9 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewIDWithName(metadata.Type, ""),
 			expected: &Config{
-				AccessToken: "testToken",
-				Realm:       "ap0",
-				ClientConfig: confighttp.ClientConfig{
-					Timeout:              10 * time.Second,
-					Headers:              nil,
-					MaxIdleConns:         &hundred,
-					MaxIdleConnsPerHost:  &hundred,
-					IdleConnTimeout:      &idleConnTimeout,
-					HTTP2ReadIdleTimeout: 10 * time.Second,
-					HTTP2PingTimeout:     10 * time.Second,
-				},
+				AccessToken:  "testToken",
+				Realm:        "ap0",
+				ClientConfig: defaultClientConfig,
 				BackOffConfig: configretry.BackOffConfig{
 					Enabled:             true,
 					InitialInterval:     5 * time.Second,
@@ -65,7 +78,7 @@ func TestLoadConfig(t *testing.T) {
 					RandomizationFactor: backoff.DefaultRandomizationFactor,
 					Multiplier:          backoff.DefaultMultiplier,
 				},
-				QueueSettings: exporterhelper.NewDefaultQueueSettings(),
+				QueueSettings: configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
 				AccessTokenPassthroughConfig: splunk.AccessTokenPassthroughConfig{
 					AccessTokenPassthrough: true,
 				},
@@ -78,31 +91,13 @@ func TestLoadConfig(t *testing.T) {
 					MaxConnsPerHost:     20,
 					IdleConnTimeout:     30 * time.Second,
 					Timeout:             10 * time.Second,
+					DropTags:            false,
+					StripK8sLabelPrefix: true,
 				},
-				TranslationRules:    nil,
-				ExcludeMetrics:      nil,
-				IncludeMetrics:      nil,
-				DeltaTranslationTTL: 3600,
-				ExcludeProperties:   nil,
-				Correlation: &correlation.Config{
-					ClientConfig: confighttp.ClientConfig{
-						Endpoint: "",
-						Timeout:  5 * time.Second,
-					},
-					StaleServiceTimeout: 5 * time.Minute,
-					SyncAttributes: map[string]string{
-						"k8s.pod.uid":  "k8s.pod.uid",
-						"container.id": "container.id",
-					},
-					Config: apmcorrelation.Config{
-						MaxRequests:     20,
-						MaxBuffered:     10_000,
-						MaxRetries:      2,
-						LogUpdates:      false,
-						RetryDelay:      30 * time.Second,
-						CleanupInterval: 1 * time.Minute,
-					},
-				},
+				ExcludeMetrics:                nil,
+				IncludeMetrics:                nil,
+				DeltaTranslationTTL:           3600,
+				ExcludeProperties:             nil,
 				NonAlphanumericDimensionChars: "_-.",
 				SendOTLPHistograms:            false,
 			},
@@ -110,20 +105,9 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewIDWithName(metadata.Type, "allsettings"),
 			expected: &Config{
-				AccessToken: "testToken",
-				Realm:       "us1",
-				ClientConfig: confighttp.ClientConfig{
-					Timeout: 2 * time.Second,
-					Headers: map[string]configopaque.String{
-						"added-entry": "added value",
-						"dot.test":    "test",
-					},
-					MaxIdleConns:         &seventy,
-					MaxIdleConnsPerHost:  &seventy,
-					IdleConnTimeout:      &idleConnTimeout,
-					HTTP2ReadIdleTimeout: 10 * time.Second,
-					HTTP2PingTimeout:     10 * time.Second,
-				},
+				AccessToken:  "testToken",
+				Realm:        "us1",
+				ClientConfig: allSettingsClientConfig,
 				BackOffConfig: configretry.BackOffConfig{
 					Enabled:             true,
 					InitialInterval:     10 * time.Second,
@@ -132,11 +116,13 @@ func TestLoadConfig(t *testing.T) {
 					RandomizationFactor: backoff.DefaultRandomizationFactor,
 					Multiplier:          backoff.DefaultMultiplier,
 				},
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:      true,
-					NumConsumers: 2,
-					QueueSize:    10,
-				}, AccessTokenPassthroughConfig: splunk.AccessTokenPassthroughConfig{
+				QueueSettings: configoptional.Some(func() exporterhelper.QueueBatchConfig {
+					queue := exporterhelper.NewDefaultQueueConfig()
+					queue.NumConsumers = 2
+					queue.QueueSize = 10
+					return queue
+				}()),
+				AccessTokenPassthroughConfig: splunk.AccessTokenPassthroughConfig{
 					AccessTokenPassthrough: false,
 				},
 				LogDimensionUpdates: true,
@@ -148,40 +134,12 @@ func TestLoadConfig(t *testing.T) {
 					MaxConnsPerHost:     10000,
 					IdleConnTimeout:     2 * time.Hour,
 					Timeout:             20 * time.Second,
+					DropTags:            false,
+					StripK8sLabelPrefix: true,
 				},
-				TranslationRules: []translation.Rule{
-					{
-						Action: translation.ActionRenameDimensionKeys,
-						Mapping: map[string]string{
-							"k8s.cluster.name": "kubernetes_cluster",
-						},
-					},
-					{
-						Action: translation.ActionDropDimensions,
-						DimensionPairs: map[string]map[string]bool{
-							"foo":  nil,
-							"foo1": {"bar": true},
-						},
-					},
-					{
-						Action:     translation.ActionDropDimensions,
-						MetricName: "metric",
-						DimensionPairs: map[string]map[string]bool{
-							"foo":  nil,
-							"foo1": {"bar": true},
-						},
-					},
-					{
-						Action: translation.ActionDropDimensions,
-						MetricNames: map[string]bool{
-							"metric1": true,
-							"metric2": true,
-						},
-						DimensionPairs: map[string]map[string]bool{
-							"foo":  nil,
-							"foo1": {"bar": true},
-						},
-					},
+				DefaultProperties: map[string]string{
+					"foo":    "bar",
+					"_index": "baz",
 				},
 				ExcludeMetrics: []dpfilters.MetricFilter{
 					{
@@ -244,25 +202,6 @@ func TestLoadConfig(t *testing.T) {
 						DimensionValue: mustStringFilter(t, "!globbed*value"),
 					},
 				},
-				Correlation: &correlation.Config{
-					ClientConfig: confighttp.ClientConfig{
-						Endpoint: "",
-						Timeout:  5 * time.Second,
-					},
-					StaleServiceTimeout: 5 * time.Minute,
-					SyncAttributes: map[string]string{
-						"k8s.pod.uid":  "k8s.pod.uid",
-						"container.id": "container.id",
-					},
-					Config: apmcorrelation.Config{
-						MaxRequests:     20,
-						MaxBuffered:     10_000,
-						MaxRetries:      2,
-						LogUpdates:      false,
-						RetryDelay:      30 * time.Second,
-						CleanupInterval: 1 * time.Minute,
-					},
-				},
 				NonAlphanumericDimensionChars: "_-.",
 				SendOTLPHistograms:            true,
 			},
@@ -278,7 +217,7 @@ func TestLoadConfig(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sub.Unmarshal(cfg))
 
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			// We need to add the default exclude rules.
 			assert.NoError(t, setDefaultExcludes(tt.expected))
 			assert.Equal(t, tt.expected, cfg)
@@ -295,24 +234,12 @@ func TestConfigGetMetricTranslator(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "Test empty config",
+			name: "Test default translation rules",
 			cfg: &Config{
 				DeltaTranslationTTL: 3600,
 			},
 			want: func() *translation.MetricTranslator {
 				translator, err := translation.NewMetricTranslator(defaultTranslationRules, 3600, done)
-				require.NoError(t, err)
-				return translator
-			}(),
-		},
-		{
-			name: "Test empty rules",
-			cfg: &Config{
-				TranslationRules:    []translation.Rule{},
-				DeltaTranslationTTL: 3600,
-			},
-			want: func() *translation.MetricTranslator {
-				translator, err := translation.NewMetricTranslator([]translation.Rule{}, 3600, done)
 				require.NoError(t, err)
 				return translator
 			}(),
@@ -329,37 +256,10 @@ func TestConfigGetMetricTranslator(t *testing.T) {
 				return translator
 			}(),
 		},
-		{
-			name: "Test disable rules overrides rules",
-			cfg: &Config{
-				TranslationRules:               []translation.Rule{{Action: translation.ActionDropDimensions}},
-				DisableDefaultTranslationRules: true,
-				DeltaTranslationTTL:            3600,
-			},
-			want: func() *translation.MetricTranslator {
-				translator, err := translation.NewMetricTranslator([]translation.Rule{}, 3600, done)
-				require.NoError(t, err)
-				return translator
-			}(),
-		},
-		{
-			name: "Test invalid translation rules",
-			cfg: &Config{
-				Realm:       "us0",
-				AccessToken: "access_token",
-				TranslationRules: []translation.Rule{
-					{
-						Action: translation.ActionRenameDimensionKeys,
-					},
-				},
-				DeltaTranslationTTL: 3600,
-			},
-			wantErr: true,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tt.cfg.getMetricTranslator(zap.NewNop(), done)
+			got, err := tt.cfg.getMetricTranslator(done)
 			if tt.wantErr {
 				assert.Error(t, err)
 				return
@@ -384,7 +284,7 @@ func TestConfigGetIngestURL(t *testing.T) {
 			},
 			want: &url.URL{
 				Scheme: "https",
-				Host:   "ingest.us0.signalfx.com",
+				Host:   "ingest.us0.observability.splunkcloud.com",
 				Path:   "",
 			},
 		},
@@ -392,11 +292,11 @@ func TestConfigGetIngestURL(t *testing.T) {
 			name: "Test URL overrides",
 			cfg: &Config{
 				Realm:     "us0",
-				IngestURL: "https://ingest.us1.signalfx.com/",
+				IngestURL: "https://ingest.us1.observability.splunkcloud.com/",
 			},
 			want: &url.URL{
 				Scheme: "https",
-				Host:   "ingest.us1.signalfx.com",
+				Host:   "ingest.us1.observability.splunkcloud.com",
 				Path:   "/",
 			},
 		},
@@ -435,18 +335,18 @@ func TestConfigGetAPIURL(t *testing.T) {
 			},
 			want: &url.URL{
 				Scheme: "https",
-				Host:   "api.us0.signalfx.com",
+				Host:   "api.us0.observability.splunkcloud.com",
 			},
 		},
 		{
 			name: "Test URL overrides",
 			cfg: &Config{
 				Realm:  "us0",
-				APIURL: "https://api.us1.signalfx.com/",
+				APIURL: "https://api.us1.observability.splunkcloud.com/",
 			},
 			want: &url.URL{
 				Scheme: "https",
-				Host:   "api.us1.signalfx.com",
+				Host:   "api.us1.observability.splunkcloud.com",
 				Path:   "/",
 			},
 		},
@@ -472,6 +372,8 @@ func TestConfigGetAPIURL(t *testing.T) {
 }
 
 func TestConfigValidateErrors(t *testing.T) {
+	negativeTimeoutClientConfig := confighttp.NewDefaultClientConfig()
+	negativeTimeoutClientConfig.Timeout = -1 * time.Second
 	tests := []struct {
 		name string
 		cfg  *Config
@@ -484,14 +386,14 @@ func TestConfigValidateErrors(t *testing.T) {
 			name: "Test empty realm and API URL",
 			cfg: &Config{
 				AccessToken: "access_token",
-				IngestURL:   "https://ingest.us1.signalfx.com/",
+				IngestURL:   "https://ingest.us1.observability.splunkcloud.com/",
 			},
 		},
 		{
 			name: "Test empty realm and Ingest URL",
 			cfg: &Config{
 				AccessToken: "access_token",
-				APIURL:      "https://api.us1.signalfx.com/",
+				APIURL:      "https://api.us1.observability.splunkcloud.com/",
 			},
 		},
 		{
@@ -499,7 +401,7 @@ func TestConfigValidateErrors(t *testing.T) {
 			cfg: &Config{
 				Realm:        "us0",
 				AccessToken:  "access_token",
-				ClientConfig: confighttp.ClientConfig{Timeout: -1 * time.Second},
+				ClientConfig: negativeTimeoutClientConfig,
 			},
 		},
 		{
@@ -507,16 +409,32 @@ func TestConfigValidateErrors(t *testing.T) {
 			cfg: &Config{
 				Realm:       "us0",
 				AccessToken: "access_token",
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:   true,
+				QueueSettings: configoptional.Some(exporterhelper.QueueBatchConfig{
 					QueueSize: -1,
+				}),
+			},
+		},
+		{
+			name: "Invalid root_path",
+			cfg: &Config{
+				Realm:            "us0",
+				AccessToken:      "access_token",
+				RootPath:         "/foobar",
+				SyncHostMetadata: true,
+			},
+		},
+		{
+			name: "Empty default property",
+			cfg: &Config{
+				DefaultProperties: map[string]string{
+					"foo": "",
 				},
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Error(t, component.ValidateConfig(tt.cfg))
+			assert.Error(t, confmap.Validate(tt.cfg))
 		})
 	}
 }
@@ -530,7 +448,7 @@ func TestUnmarshalExcludeMetrics(t *testing.T) {
 		{
 			name:              "empty config",
 			cfg:               &Config{},
-			excludeMetricsLen: 12,
+			excludeMetricsLen: 11,
 		},
 		{
 			name: "existing exclude config",
@@ -541,7 +459,7 @@ func TestUnmarshalExcludeMetrics(t *testing.T) {
 					},
 				},
 			},
-			excludeMetricsLen: 13,
+			excludeMetricsLen: 12,
 		},
 		{
 			name: "existing empty exclude config",

@@ -4,15 +4,16 @@
 package solacereceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/solacereceiver"
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
+	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -20,7 +21,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/solacereceiver/internal/metadata"
 )
 
-func TestCreateTracesReceiver(t *testing.T) {
+func TestCreateTraces(t *testing.T) {
 	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
 	require.NoError(t, err)
 	factory := NewFactory()
@@ -30,10 +31,10 @@ func TestCreateTracesReceiver(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sub.Unmarshal(cfg))
 
-	set := receivertest.NewNopSettings()
+	set := receivertest.NewNopSettings(metadata.Type)
 	set.ID = component.MustNewIDWithName("solace", "factory")
-	receiver, err := factory.CreateTracesReceiver(
-		context.Background(),
+	receiver, err := factory.CreateTraces(
+		t.Context(),
 		set,
 		cfg,
 		consumertest.NewNop(),
@@ -44,31 +45,31 @@ func TestCreateTracesReceiver(t *testing.T) {
 	assert.Equal(t, castedReceiver.config, cfg)
 }
 
-func TestCreateTracesReceiverWrongConfig(t *testing.T) {
+func TestCreateTracesWrongConfig(t *testing.T) {
 	factory := NewFactory()
-	_, err := factory.CreateTracesReceiver(context.Background(), receivertest.NewNopSettings(), nil, nil)
-	assert.Equal(t, component.ErrDataTypeIsNotSupported, err)
+	_, err := factory.CreateTraces(t.Context(), receivertest.NewNopSettings(metadata.Type), nil, nil)
+	assert.Equal(t, pipeline.ErrSignalNotSupported, err)
 }
 
-func TestCreateTracesReceiverBadConfigNoAuth(t *testing.T) {
+func TestCreateTracesBadConfigNoAuth(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
 	cfg.Queue = "some-queue"
 	factory := NewFactory()
-	_, err := factory.CreateTracesReceiver(context.Background(), receivertest.NewNopSettings(), cfg, consumertest.NewNop())
+	_, err := factory.CreateTraces(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, consumertest.NewNop())
 	assert.Equal(t, errMissingAuthDetails, err)
 }
 
-func TestCreateTracesReceiverBadConfigIncompleteAuth(t *testing.T) {
+func TestCreateTracesBadConfigIncompleteAuth(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
 	cfg.Queue = "some-queue"
-	cfg.Auth = Authentication{PlainText: &SaslPlainTextConfig{Username: "someUsername"}} // missing password
+	cfg.Auth = Authentication{PlainText: configoptional.Some(SaslPlainTextConfig{Username: "someUsername"})} // missing password
 	factory := NewFactory()
-	_, err := factory.CreateTracesReceiver(context.Background(), receivertest.NewNopSettings(), cfg, consumertest.NewNop())
+	_, err := factory.CreateTraces(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, consumertest.NewNop())
 	assert.Equal(t, errMissingPlainTextParams, err)
 }
 
-func TestCreateTracesReceiverBadMetrics(t *testing.T) {
-	set := receivertest.NewNopSettings()
+func TestCreateTracesBadMetrics(t *testing.T) {
+	set := receivertest.NewNopSettings(metadata.Type)
 	set.ID = component.MustNewIDWithName("solace", "factory")
 	// the code here sets up a custom meter provider
 	// to trigger the error condition required for this test
@@ -86,9 +87,9 @@ func TestCreateTracesReceiverBadMetrics(t *testing.T) {
 		)),
 	)
 	defer func() {
-		require.NoError(t, provider.Shutdown(context.Background()))
+		require.NoError(t, provider.Shutdown(t.Context()))
 	}()
-	set.TelemetrySettings.MeterProvider = provider
+	set.MeterProvider = provider
 	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
 	require.NoError(t, err)
 	factory := NewFactory()
@@ -97,8 +98,8 @@ func TestCreateTracesReceiverBadMetrics(t *testing.T) {
 	sub, err := cm.Sub(component.NewIDWithName(metadata.Type, "primary").String())
 	require.NoError(t, err)
 	require.NoError(t, sub.Unmarshal(cfg))
-	receiver, err := factory.CreateTracesReceiver(
-		context.Background(),
+	receiver, err := factory.CreateTraces(
+		t.Context(),
 		set,
 		cfg,
 		consumertest.NewNop(),

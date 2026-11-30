@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/headerssetterextension/internal/metadata"
@@ -32,26 +34,49 @@ func TestLoadConfig(t *testing.T) {
 			expected: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:         stringp("X-Scope-OrgID"),
+						Key:         new("X-Scope-OrgID"),
 						Action:      INSERT,
-						FromContext: stringp("tenant_id"),
+						FromContext: new("tenant_id"),
 						Value:       nil,
 					},
 					{
-						Key:         stringp("User-ID"),
+						Key:          new("X-Scope-OrgID"),
+						Action:       INSERT,
+						FromContext:  new("tenant_id"),
+						DefaultValue: new(configopaque.String("some_id")),
+						Value:        nil,
+					},
+					{
+						Key:         new("User-ID"),
 						Action:      UPDATE,
-						FromContext: stringp("user_id"),
+						FromContext: new("user_id"),
 						Value:       nil,
 					},
 
 					{
-						Key:         stringp("User-ID"),
+						Key:         new("User-ID"),
 						FromContext: nil,
-						Value:       stringp("user_id"),
+						Value:       new(configopaque.String("user_id")),
 					},
 					{
-						Key:    stringp("User-ID"),
+						Key:    new("User-ID"),
 						Action: DELETE,
+					},
+				},
+			},
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "2"),
+			expected: &Config{
+				AdditionalAuth: func() *component.ID {
+					id := component.MustNewID("oauth2client")
+					return &id
+				}(),
+				HeadersConfig: []HeaderConfig{
+					{
+						Key:    new("X-Custom-Header"),
+						Value:  new(configopaque.String("custom-value")),
+						Action: UPSERT,
 					},
 				},
 			},
@@ -69,10 +94,10 @@ func TestLoadConfig(t *testing.T) {
 			require.NoError(t, sub.Unmarshal(cfg))
 
 			if tt.expectedError != nil {
-				assert.Error(t, component.ValidateConfig(cfg), tt.expectedError)
+				assert.ErrorIs(t, confmap.Validate(cfg), tt.expectedError)
 				return
 			}
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}
@@ -88,9 +113,9 @@ func TestValidateConfig(t *testing.T) {
 			"header value from config property",
 			[]HeaderConfig{
 				{
-					Key:    stringp("name"),
+					Key:    new("name"),
 					Action: INSERT,
-					Value:  stringp("from config"),
+					Value:  new(configopaque.String("from config")),
 				},
 			},
 			nil,
@@ -99,9 +124,9 @@ func TestValidateConfig(t *testing.T) {
 			"header value from context",
 			[]HeaderConfig{
 				{
-					Key:         stringp("name"),
+					Key:         new("name"),
 					Action:      INSERT,
-					FromContext: stringp("from config"),
+					FromContext: new("from config"),
 				},
 			},
 			nil,
@@ -111,7 +136,7 @@ func TestValidateConfig(t *testing.T) {
 			[]HeaderConfig{
 				{
 					Action: INSERT,
-					Value:  stringp("test"),
+					Value:  new(configopaque.String("test")),
 				},
 			},
 			errMissingHeader,
@@ -121,7 +146,7 @@ func TestValidateConfig(t *testing.T) {
 			[]HeaderConfig{
 				{
 					Action:      INSERT,
-					FromContext: stringp("test"),
+					FromContext: new("test"),
 				},
 			},
 			errMissingHeader,
@@ -130,10 +155,10 @@ func TestValidateConfig(t *testing.T) {
 			"header value from context and value",
 			[]HeaderConfig{
 				{
-					Key:         stringp("name"),
+					Key:         new("name"),
 					Action:      INSERT,
-					Value:       stringp("from config"),
-					FromContext: stringp("from context"),
+					Value:       new(configopaque.String("from config")),
+					FromContext: new("from context"),
 				},
 			},
 			errConflictingSources,
@@ -142,17 +167,29 @@ func TestValidateConfig(t *testing.T) {
 			"header value source is missing",
 			[]HeaderConfig{
 				{
-					Key:    stringp("name"),
+					Key:    new("name"),
 					Action: INSERT,
 				},
 			},
 			errMissingSource,
 		},
 		{
+			"header value source is missing snd default value set",
+			[]HeaderConfig{
+				{
+					Key:          new("name"),
+					Action:       INSERT,
+					FromContext:  new("from context"),
+					DefaultValue: new(configopaque.String("default")),
+				},
+			},
+			nil,
+		},
+		{
 			"delete header action",
 			[]HeaderConfig{
 				{
-					Key:    stringp("name"),
+					Key:    new("name"),
 					Action: DELETE,
 				},
 			},
@@ -162,9 +199,9 @@ func TestValidateConfig(t *testing.T) {
 			"insert header action",
 			[]HeaderConfig{
 				{
-					Key:    stringp("name"),
+					Key:    new("name"),
 					Action: INSERT,
-					Value:  stringp("from config"),
+					Value:  new(configopaque.String("from config")),
 				},
 			},
 			nil,
@@ -173,8 +210,8 @@ func TestValidateConfig(t *testing.T) {
 			"missing header action",
 			[]HeaderConfig{
 				{
-					Key:   stringp("name"),
-					Value: stringp("from config"),
+					Key:   new("name"),
+					Value: new(configopaque.String("from config")),
 				},
 			},
 			nil,

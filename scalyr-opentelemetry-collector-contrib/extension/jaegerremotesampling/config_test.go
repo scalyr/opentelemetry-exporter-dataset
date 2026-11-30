@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/collector/config/configgrpc"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/confignet"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/jaegerremotesampling/internal/metadata"
@@ -22,6 +23,16 @@ import (
 func TestLoadConfig(t *testing.T) {
 	t.Parallel()
 
+	defaultServerConfig := confighttp.NewDefaultServerConfig()
+	defaultServerConfig.NetAddr = confignet.AddrConfig{
+		Endpoint:  "localhost:5778",
+		Transport: confignet.TransportTypeTCP,
+	}
+	namedServerConfig := confighttp.NewDefaultServerConfig()
+	namedServerConfig.NetAddr = confignet.AddrConfig{
+		Endpoint:  "localhost:5778",
+		Transport: confignet.TransportTypeTCP,
+	}
 	tests := []struct {
 		id       component.ID
 		expected component.Config
@@ -29,7 +40,7 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewID(metadata.Type),
 			expected: &Config{
-				HTTPServerConfig: &confighttp.ServerConfig{Endpoint: "localhost:5778"},
+				HTTPServerConfig: &defaultServerConfig,
 				GRPCServerConfig: &configgrpc.ServerConfig{NetAddr: confignet.AddrConfig{
 					Endpoint:  "localhost:14250",
 					Transport: confignet.TransportTypeTCP,
@@ -44,7 +55,7 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewIDWithName(metadata.Type, "1"),
 			expected: &Config{
-				HTTPServerConfig: &confighttp.ServerConfig{Endpoint: "localhost:5778"},
+				HTTPServerConfig: &namedServerConfig,
 				GRPCServerConfig: &configgrpc.ServerConfig{NetAddr: confignet.AddrConfig{
 					Endpoint:  "localhost:14250",
 					Transport: confignet.TransportTypeTCP,
@@ -65,14 +76,13 @@ func TestLoadConfig(t *testing.T) {
 			sub, err := cm.Sub(tt.id.String())
 			require.NoError(t, err)
 			require.NoError(t, sub.Unmarshal(cfg))
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}
 }
 
 func TestValidate(t *testing.T) {
-
 	testCases := []struct {
 		desc     string
 		cfg      Config

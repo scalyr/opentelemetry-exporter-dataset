@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"go.opentelemetry.io/collector/config/configoptional"
+
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator/operatortest"
 )
 
@@ -16,13 +18,13 @@ func TestUnmarshal(t *testing.T) {
 		TestsFile:     filepath.Join(".", "testdata", "config.yaml"),
 		Tests: []operatortest.ConfigUnmarshalTest{
 			{
-				Name:      "default",
-				ExpectErr: false,
-				Expect:    NewConfig(),
+				Name:               "default",
+				ExpectUnmarshalErr: false,
+				Expect:             NewConfig(),
 			},
 			{
-				Name:      "all",
-				ExpectErr: false,
+				Name:               "all",
+				ExpectUnmarshalErr: false,
 				Expect: func() *Config {
 					cfg := NewConfig()
 					cfg.ListenAddress = "10.0.0.1:9000"
@@ -34,8 +36,8 @@ func TestUnmarshal(t *testing.T) {
 				}(),
 			},
 			{
-				Name:      "all_with_async",
-				ExpectErr: false,
+				Name:               "all_with_async",
+				ExpectUnmarshalErr: false,
 				Expect: func() *Config {
 					cfg := NewConfig()
 					cfg.ListenAddress = "10.0.0.1:9000"
@@ -48,6 +50,28 @@ func TestUnmarshal(t *testing.T) {
 						Processors:     2,
 						MaxQueueLength: 100,
 					}
+					return cfg
+				}(),
+			},
+			{
+				Name:               "resolve_names_true",
+				ExpectUnmarshalErr: false,
+				Expect: func() *Config {
+					cfg := NewConfig()
+					cfg.ListenAddress = "10.0.0.1:9000"
+					cfg.AddAttributes = true
+					cfg.ResolveNames = configoptional.Some(true)
+					return cfg
+				}(),
+			},
+			{
+				Name:               "resolve_names_false",
+				ExpectUnmarshalErr: false,
+				Expect: func() *Config {
+					cfg := NewConfig()
+					cfg.ListenAddress = "10.0.0.1:9000"
+					cfg.AddAttributes = true
+					cfg.ResolveNames = configoptional.Some(false)
 					return cfg
 				}(),
 			},

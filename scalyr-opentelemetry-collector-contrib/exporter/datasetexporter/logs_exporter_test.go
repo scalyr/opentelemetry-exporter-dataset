@@ -6,7 +6,6 @@ package datasetexporter
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -22,12 +21,14 @@ import (
 	"github.com/scalyr/dataset-go/pkg/api/request"
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/datasetexporter/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/testdata"
 )
 
@@ -604,7 +605,6 @@ func TestBuildEventFromLog(t *testing.T) {
 			assert.Equal(t, expected, was)
 		})
 	}
-
 }
 
 func TestBuildEventFromLogExportResources(t *testing.T) {
@@ -673,6 +673,7 @@ func TestBuildEventFromLogExportScopeInfo(t *testing.T) {
 
 	assert.Equal(t, expected, was)
 }
+
 func TestBuildEventFromLogEventWithoutTimestampWithObservedTimestampUseObservedTimestamp(t *testing.T) {
 	// When LogRecord doesn't have timestamp set, but it has ObservedTimestamp set,
 	// ObservedTimestamp should be used
@@ -682,7 +683,9 @@ func TestBuildEventFromLogEventWithoutTimestampWithObservedTimestampUseObservedT
 	ld.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, 0)))
 	ld.SetObservedTimestamp(pcommon.NewTimestampFromTime(time.Unix(1686235113, 0)))
 
+	oldVal := testLEventRaw.Ts
 	testLEventRaw.Ts = "1686235113000000000"
+	defer func() { testLEventRaw.Ts = oldVal }()
 	// 2023-06-08 14:38:33 +0000 UTC
 	testLEventRaw.Attrs["sca:observedTime"] = "1686235113000000000"
 	delete(testLEventRaw.Attrs, "timestamp")
@@ -712,7 +715,7 @@ func TestBuildEventFromLogEventWithoutTimestampWithOutObservedTimestampUseCurren
 	now = func() time.Time { return time.Unix(123456789, 0) }
 	currentTime := now()
 	assert.Equal(t, currentTime, time.Unix(123456789, 0))
-	assert.Equal(t, strconv.FormatInt(currentTime.UnixNano(), 10), "123456789000000000")
+	assert.Equal(t, "123456789000000000", strconv.FormatInt(currentTime.UnixNano(), 10))
 
 	lr := testdata.GenerateLogsOneLogRecord()
 	ld := lr.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
@@ -720,7 +723,9 @@ func TestBuildEventFromLogEventWithoutTimestampWithOutObservedTimestampUseCurren
 	ld.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, 0)))
 	ld.SetObservedTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, 0)))
 
+	oldVal := testLEventRaw.Ts
 	testLEventRaw.Ts = strconv.FormatInt(currentTime.UnixNano(), 10)
+	defer func() { testLEventRaw.Ts = oldVal }()
 	delete(testLEventRaw.Attrs, "timestamp")
 	delete(testLEventRaw.Attrs, "sca:observedTime")
 	delete(testLEventRaw.Attrs, "resource-attr")
@@ -755,7 +760,7 @@ func extract(req *http.Request) (add_events.AddEventsRequest, error) {
 }
 
 func TestConsumeLogsShouldSucceed(t *testing.T) {
-	createSettings := exportertest.NewNopSettings()
+	createSettings := exportertest.NewNopSettings(metadata.Type)
 
 	attempt := atomic.Uint64{}
 	wasSuccessful := atomic.Bool{}
@@ -817,8 +822,8 @@ func TestConsumeLogsShouldSucceed(t *testing.T) {
 			ServerHost: testServerHost,
 		},
 		BackOffConfig:   configretry.NewDefaultBackOffConfig(),
-		QueueSettings:   exporterhelper.NewDefaultQueueSettings(),
-		TimeoutSettings: exporterhelper.NewDefaultTimeoutSettings(),
+		QueueSettings:   configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
+		TimeoutSettings: exporterhelper.NewDefaultTimeoutConfig(),
 	}
 
 	lr1 := testdata.GenerateLogsOneLogRecord()
@@ -852,16 +857,16 @@ func TestConsumeLogsShouldSucceed(t *testing.T) {
 	lr4.ResourceLogs().At(0).CopyTo(ld.ResourceLogs().At(3))
 	lr5.ResourceLogs().At(0).CopyTo(ld.ResourceLogs().At(4))
 
-	logs, err := createLogsExporter(context.Background(), createSettings, config)
+	logs, err := createLogsExporter(t.Context(), createSettings, config)
 	if assert.NoError(t, err) {
-		err = logs.Start(context.Background(), componenttest.NewNopHost())
+		err = logs.Start(t.Context(), componenttest.NewNopHost())
 		assert.NoError(t, err)
 
 		assert.NotNil(t, logs)
-		err = logs.ConsumeLogs(context.Background(), ld)
+		err = logs.ConsumeLogs(t.Context(), ld)
 		assert.NoError(t, err)
 		time.Sleep(time.Second)
-		err = logs.Shutdown(context.Background())
+		err = logs.Shutdown(t.Context())
 		assert.NoError(t, err)
 	}
 
@@ -1090,7 +1095,6 @@ func TestOtelSeverityToDataSetSeverityWithSeverityNumberNoSeverityTextInvalidVal
 
 	ld = makeLogRecordWithSeverityNumberAndSeverityText(100, "")
 	assert.Equal(t, defaultDataSetSeverityLevel, mapOtelSeverityToDataSetSeverity(ld))
-
 }
 
 func TestOtelSeverityToDataSetSeverityWithSeverityNumberNoSeverityTextDataSetTraceLogLevel(t *testing.T) {

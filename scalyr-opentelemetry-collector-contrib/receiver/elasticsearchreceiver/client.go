@@ -34,6 +34,7 @@ type elasticsearchClient interface {
 	IndexStats(ctx context.Context, indices []string) (*model.IndexStats, error)
 	ClusterMetadata(ctx context.Context) (*model.ClusterMetadataResponse, error)
 	ClusterStats(ctx context.Context, nodes []string) (*model.ClusterStats, error)
+	MasterNode(ctx context.Context) (*model.MasterNodeResponse, error)
 }
 
 // defaultElasticsearchClient is the main implementation of elasticsearchClient.
@@ -49,12 +50,12 @@ type defaultElasticsearchClient struct {
 var _ elasticsearchClient = (*defaultElasticsearchClient)(nil)
 
 func newElasticsearchClient(ctx context.Context, settings component.TelemetrySettings, c Config, h component.Host) (*defaultElasticsearchClient, error) {
-	client, err := c.ClientConfig.ToClient(ctx, h, settings)
+	client, err := c.ClientConfig.ToClient(ctx, h.GetExtensions(), settings)
 	if err != nil {
 		return nil, err
 	}
 
-	endpoint, err := url.Parse(c.Endpoint)
+	endpoint, err := url.Parse(c.ClientConfig.Endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +64,7 @@ func newElasticsearchClient(ctx context.Context, settings component.TelemetrySet
 	if c.Username != "" && c.Password != "" {
 		userPass := fmt.Sprintf("%s:%s", c.Username, string(c.Password))
 		authb64 := base64.StdEncoding.EncodeToString([]byte(userPass))
-		authHeader = fmt.Sprintf("Basic %s", authb64)
+		authHeader = "Basic " + authb64
 	}
 
 	esClient := defaultElasticsearchClient{
@@ -78,12 +79,10 @@ func newElasticsearchClient(ctx context.Context, settings component.TelemetrySet
 	return &esClient, nil
 }
 
-var (
-	es7_9 = func() *version.Version {
-		v, _ := version.NewVersion("7.9")
-		return v
-	}()
-)
+var es7_9 = func() *version.Version {
+	v, _ := version.NewVersion("7.9")
+	return v
+}()
 
 const (
 	// A comma separated list of metrics that will be gathered from NodeStats.
@@ -196,6 +195,17 @@ func (c *defaultElasticsearchClient) ClusterMetadata(ctx context.Context) (*mode
 	return &versionResponse, err
 }
 
+func (c defaultElasticsearchClient) MasterNode(ctx context.Context) (*model.MasterNodeResponse, error) {
+	body, err := c.doRequest(ctx, "_cluster/state/master_node")
+	if err != nil {
+		return nil, err
+	}
+
+	masterNode := model.MasterNodeResponse{}
+	err = json.Unmarshal(body, &masterNode)
+	return &masterNode, err
+}
+
 func (c defaultElasticsearchClient) ClusterStats(ctx context.Context, nodes []string) (*model.ClusterStats, error) {
 	var nodesSpec string
 	if len(nodes) > 0 {
@@ -204,7 +214,7 @@ func (c defaultElasticsearchClient) ClusterStats(ctx context.Context, nodes []st
 		nodesSpec = "_all"
 	}
 
-	clusterStatsPath := fmt.Sprintf("_cluster/stats/nodes/%s", nodesSpec)
+	clusterStatsPath := "_cluster/stats/nodes/" + nodesSpec
 
 	body, err := c.doRequest(ctx, clusterStatsPath)
 	if err != nil {
@@ -223,7 +233,7 @@ func (c defaultElasticsearchClient) doRequest(ctx context.Context, path string) 
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), http.NoBody)
 	if err != nil {
 		return nil, err
 	}
@@ -232,9 +242,9 @@ func (c defaultElasticsearchClient) doRequest(ctx context.Context, path string) 
 		req.Header.Add("Authorization", c.authHeader)
 	}
 
-	// See https://www.elastic.co/guide/en/elasticsearch/reference/8.0/api-conventions.html#api-compatibility
-	// the compatible-with=7 should signal to newer version of Elasticsearch to use the v7.x API format
-	req.Header.Add("Accept", "application/vnd.elasticsearch+json; compatible-with=7")
+	// See https://www.elastic.co/docs/reference/elasticsearch/rest-apis/api-conventions#api-compatibility
+	// the compatible-with=8 should signal to newer version of Elasticsearch to use the v8.x API format
+	req.Header.Add("Accept", "application/vnd.elasticsearch+json; compatible-with=8")
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -242,7 +252,7 @@ func (c defaultElasticsearchClient) doRequest(ctx context.Context, path string) 
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == 200 {
+	if resp.StatusCode == http.StatusOK {
 		return io.ReadAll(resp.Body)
 	}
 
@@ -256,9 +266,9 @@ func (c defaultElasticsearchClient) doRequest(ctx context.Context, path string) 
 	)
 
 	switch resp.StatusCode {
-	case 401:
+	case http.StatusUnauthorized:
 		return nil, errUnauthenticated
-	case 403:
+	case http.StatusForbidden:
 		return nil, errUnauthorized
 	default:
 		return nil, fmt.Errorf("got non 200 status code %d", resp.StatusCode)

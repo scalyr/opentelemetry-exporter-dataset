@@ -4,7 +4,7 @@
 package fileconsumer
 
 import (
-	"context"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +19,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/filetest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/internal/filetest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/testutil"
 )
 
@@ -44,9 +44,9 @@ func TestCopyTruncate(t *testing.T) {
 	numRotations := 3
 
 	expected := make([][]byte, 0, numFiles*numMessages*numRotations)
-	for i := 0; i < numFiles; i++ {
-		for j := 0; j < numMessages; j++ {
-			for k := 0; k < numRotations; k++ {
+	for i := range numFiles {
+		for j := range numMessages {
+			for k := range numRotations {
 				expected = append(expected, []byte(getMessage(i, k, j)))
 			}
 		}
@@ -58,27 +58,27 @@ func TestCopyTruncate(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	for fileNum := 0; fileNum < numFiles; fileNum++ {
+	for fileNum := range numFiles {
 		wg.Add(1)
 		go func(fn int) {
 			defer wg.Done()
 
 			file := filetest.OpenFile(t, baseFileName(fn))
-			for rotationNum := 0; rotationNum < numRotations; rotationNum++ {
-				for messageNum := 0; messageNum < numMessages; messageNum++ {
+			for rotationNum := range numRotations {
+				for messageNum := range numMessages {
 					filetest.WriteString(t, file, getMessage(fn, rotationNum, messageNum)+"\n")
 					time.Sleep(10 * time.Millisecond)
 				}
-				require.NoError(t, file.Sync())
+				assert.NoError(t, file.Sync())
 				_, err := file.Seek(0, 0)
-				require.NoError(t, err)
+				assert.NoError(t, err)
 				dst := filetest.OpenFile(t, fileName(fn, rotationNum))
 				_, err = io.Copy(dst, file)
-				require.NoError(t, err)
-				require.NoError(t, dst.Close())
-				require.NoError(t, file.Truncate(0))
+				assert.NoError(t, err)
+				assert.NoError(t, dst.Close())
+				assert.NoError(t, file.Truncate(0))
 				_, err = file.Seek(0, 0)
-				require.NoError(t, err)
+				assert.NoError(t, err)
 			}
 		}(fileNum)
 	}
@@ -105,9 +105,9 @@ func TestMoveCreate(t *testing.T) {
 	numRotations := 3
 
 	expected := make([][]byte, 0, numFiles*numMessages*numRotations)
-	for i := 0; i < numFiles; i++ {
-		for j := 0; j < numMessages; j++ {
-			for k := 0; k < numRotations; k++ {
+	for i := range numFiles {
+		for j := range numMessages {
+			for k := range numRotations {
 				expected = append(expected, []byte(getMessage(i, k, j)))
 			}
 		}
@@ -119,19 +119,19 @@ func TestMoveCreate(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	for fileNum := 0; fileNum < numFiles; fileNum++ {
+	for fileNum := range numFiles {
 		wg.Add(1)
 		go func(fn int) {
 			defer wg.Done()
 
-			for rotationNum := 0; rotationNum < numRotations; rotationNum++ {
+			for rotationNum := range numRotations {
 				file := filetest.OpenFile(t, baseFileName(fn))
-				for messageNum := 0; messageNum < numMessages; messageNum++ {
+				for messageNum := range numMessages {
 					filetest.WriteString(t, file, getMessage(fn, rotationNum, messageNum)+"\n")
 					time.Sleep(10 * time.Millisecond)
 				}
-				require.NoError(t, file.Close())
-				require.NoError(t, os.Rename(baseFileName(fn), fileName(fn, rotationNum)))
+				assert.NoError(t, file.Close())
+				assert.NoError(t, os.Rename(baseFileName(fn), fileName(fn, rotationNum)))
 			}
 		}(fileNum)
 	}
@@ -156,7 +156,7 @@ func TestMoveFile(t *testing.T) {
 	filetest.WriteString(t, temp1, "testlog1\n")
 	temp1.Close()
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog1"))
 
 	// Wait until all goroutines are finished before renaming
@@ -164,7 +164,7 @@ func TestMoveFile(t *testing.T) {
 	err := os.Rename(temp1.Name(), fmt.Sprintf("%s.2", temp1.Name()))
 	require.NoError(t, err)
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectNoCalls(t)
 }
 
@@ -184,24 +184,24 @@ func TestTrackMovedAwayFiles(t *testing.T) {
 	filetest.WriteString(t, temp1, "testlog1\n")
 	temp1.Close()
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog1"))
 
 	// Wait until all goroutines are finished before renaming
 	operator.wg.Wait()
 
 	newDir := fmt.Sprintf("%s%s", tempDir[:len(tempDir)-1], "_new/")
-	err := os.Mkdir(newDir, 0777)
+	err := os.Mkdir(newDir, 0o777)
 	require.NoError(t, err)
 	newFileName := fmt.Sprintf("%s%s", newDir, "newfile.log")
 
 	err = os.Rename(temp1.Name(), newFileName)
 	require.NoError(t, err)
 
-	movedFile, err := os.OpenFile(newFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	movedFile, err := os.OpenFile(newFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	require.NoError(t, err)
 	filetest.WriteString(t, movedFile, "testlog2\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	sink.ExpectToken(t, []byte("testlog2"))
 }
@@ -236,12 +236,12 @@ func TestTrackRotatedFilesLogOrder(t *testing.T) {
 	originalFile.Close()
 
 	newDir := fmt.Sprintf("%s%s", tempDir[:len(tempDir)-1], "_new/")
-	require.NoError(t, os.Mkdir(newDir, 0777))
+	require.NoError(t, os.Mkdir(newDir, 0o777))
 	movedFileName := fmt.Sprintf("%s%s", newDir, "newfile.log")
 
 	require.NoError(t, os.Rename(orginalName, movedFileName))
 
-	newFile, err := os.OpenFile(orginalName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	newFile, err := os.OpenFile(orginalName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	require.NoError(t, err)
 	filetest.WriteString(t, newFile, "testlog3\n")
 
@@ -280,7 +280,7 @@ func TestRotatedOutOfPatternMoveCreate(t *testing.T) {
 	originalFileName := originalFile.Name()
 
 	filetest.WriteString(t, originalFile, "testlog1\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog1"))
 
 	// write more log, before next poll() begins
@@ -291,11 +291,11 @@ func TestRotatedOutOfPatternMoveCreate(t *testing.T) {
 	require.NoError(t, os.Rename(originalFileName, originalFileName+".old"))
 
 	newFile := filetest.OpenFile(t, originalFileName)
-	_, err := newFile.Write([]byte("testlog4\ntestlog5\n"))
+	_, err := newFile.WriteString("testlog4\ntestlog5\n")
 	require.NoError(t, err)
 
 	// poll again
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	// expect remaining log from old file as well as all from new file
 	sink.ExpectTokens(t, []byte("testlog2"), []byte("testlog4"), []byte("testlog5"))
@@ -335,7 +335,7 @@ func TestRotatedOutOfPatternCopyTruncate(t *testing.T) {
 
 	originalFile := filetest.OpenTempWithPattern(t, tempDir, "*.log1")
 	filetest.WriteString(t, originalFile, "testlog1\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog1"))
 
 	// write more log, before next poll() begins
@@ -350,11 +350,11 @@ func TestRotatedOutOfPatternCopyTruncate(t *testing.T) {
 	_, err = originalFile.Seek(0, 0)
 	require.NoError(t, err)
 	require.NoError(t, originalFile.Truncate(0))
-	_, err = originalFile.Write([]byte("testlog4\ntestlog5\n"))
+	_, err = originalFile.WriteString("testlog4\ntestlog5\n")
 	require.NoError(t, err)
 
 	// poll again
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 
 	sink.ExpectTokens(t, []byte("testlog4"), []byte("testlog5"))
 
@@ -389,7 +389,7 @@ func TestTruncateThenWrite(t *testing.T) {
 	temp1 := filetest.OpenTemp(t, tempDir)
 	filetest.WriteString(t, temp1, "testlog1\ntestlog2\n")
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectTokens(t, []byte("testlog1"), []byte("testlog2"))
 
 	require.NoError(t, temp1.Truncate(0))
@@ -397,7 +397,7 @@ func TestTruncateThenWrite(t *testing.T) {
 	require.NoError(t, err)
 
 	filetest.WriteString(t, temp1, "testlog3\n")
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectToken(t, []byte("testlog3"))
 	sink.ExpectNoCalls(t)
 
@@ -431,7 +431,7 @@ func TestCopyTruncateWriteBoth(t *testing.T) {
 	temp1 := filetest.OpenTemp(t, tempDir)
 	filetest.WriteString(t, temp1, "testlog1\ntestlog2\n")
 
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectTokens(t, []byte("testlog1"), []byte("testlog2"))
 	operator.wg.Wait() // wait for all goroutines to finish
 
@@ -450,7 +450,7 @@ func TestCopyTruncateWriteBoth(t *testing.T) {
 	filetest.WriteString(t, temp1, "testlog4\n")
 
 	// Expect both messages to come through
-	operator.poll(context.Background())
+	operator.poll(t.Context())
 	sink.ExpectTokens(t, []byte("testlog3"), []byte("testlog4"))
 }
 
@@ -475,7 +475,8 @@ func TestFileMovedWhileOff_BigFiles(t *testing.T) {
 	filetest.WriteString(t, temp, string(log1)+"\n")
 
 	// Run the operator to read the first log
-	require.NoError(t, operator.Start(persister))
+	operator.persister = persister
+	operator.poll(t.Context())
 	sink.ExpectToken(t, log1)
 	require.NoError(t, operator.Stop())
 
@@ -495,4 +496,173 @@ func TestFileMovedWhileOff_BigFiles(t *testing.T) {
 	require.NoError(t, operator2.Start(persister))
 	sink2.ExpectTokens(t, log2, log3)
 	require.NoError(t, operator2.Stop())
+}
+
+// TestOnTruncateReadWholeFile tests that when on_truncate is set to "read_whole_file",
+// the whole file is read from the beginning after truncation is detected
+// (i.e. when the stored offset exceeds the current file size).
+func TestOnTruncateReadWholeFile(t *testing.T) {
+	t.Parallel()
+
+	identicalPrefix := string(bytes.Repeat([]byte("x"), 100)) // 100 bytes of 'x'
+
+	tempDir := t.TempDir()
+	cfg := NewConfig().includeDir(tempDir)
+	cfg.StartAt = "beginning"
+	cfg.OnTruncate = OnTruncateReadWholeFile
+	cfg.FingerprintSize = 100 // Match the prefix size
+
+	operator, sink := testManager(t, cfg)
+	operator.persister = testutil.NewUnscopedMockPersister()
+
+	// Create file and write initial logs (same prefix ensures fingerprint match after truncation)
+	temp := filetest.OpenTemp(t, tempDir)
+	log1 := []byte(identicalPrefix + " - log line 1")
+	log2 := []byte(identicalPrefix + " - log line 2")
+	filetest.WriteString(t, temp, string(log1)+"\n")
+	filetest.WriteString(t, temp, string(log2)+"\n")
+
+	// First poll: read the existing logs
+	operator.poll(t.Context())
+	sink.ExpectTokens(t, log1, log2)
+
+	// Truncate the file and write shorter content (same fingerprint prefix)
+	require.NoError(t, temp.Truncate(0))
+	_, err := temp.Seek(0, 0)
+	require.NoError(t, err)
+
+	log3 := []byte(identicalPrefix + " - new log 3")
+	filetest.WriteString(t, temp, string(log3)+"\n")
+
+	// Second poll: file has same fingerprint but smaller size than stored offset.
+	// With read_whole_file, offset resets to 0, so log3 should be read.
+	operator.poll(t.Context())
+	sink.ExpectTokens(t, log3)
+
+	// Verify continued reading works after truncation detection
+	log4 := []byte(identicalPrefix + " - new log 4")
+	filetest.WriteString(t, temp, string(log4)+"\n")
+	operator.poll(t.Context())
+	sink.ExpectTokens(t, log4)
+}
+
+// TestOnTruncateReadNew tests that when on_truncate is set to "read_new",
+// the offset is set to the current file size when truncation is detected,
+// so only data written after that point is read.
+func TestOnTruncateReadNew(t *testing.T) {
+	t.Parallel()
+
+	identicalPrefix := string(bytes.Repeat([]byte("x"), 100)) // 100 bytes of 'x'
+
+	tempDir := t.TempDir()
+	cfg := NewConfig().includeDir(tempDir)
+	cfg.StartAt = "beginning"
+	cfg.OnTruncate = OnTruncateReadNew
+	cfg.FingerprintSize = 100 // Match the prefix size
+
+	operator, sink := testManager(t, cfg)
+	operator.persister = testutil.NewUnscopedMockPersister()
+
+	// Create file and write initial logs (same prefix ensures fingerprint match after truncation)
+	temp := filetest.OpenTemp(t, tempDir)
+	log1 := []byte(identicalPrefix + " - log line 1")
+	log2 := []byte(identicalPrefix + " - log line 2")
+	filetest.WriteString(t, temp, string(log1)+"\n")
+	filetest.WriteString(t, temp, string(log2)+"\n")
+
+	// First poll: read the existing logs
+	operator.poll(t.Context())
+	sink.ExpectTokens(t, log1, log2)
+
+	// Truncate the file and write shorter content (same fingerprint prefix)
+	require.NoError(t, temp.Truncate(0))
+	_, err := temp.Seek(0, 0)
+	require.NoError(t, err)
+
+	log3 := []byte(identicalPrefix + " - new log 3")
+	filetest.WriteString(t, temp, string(log3)+"\n")
+
+	// Second poll: file has same fingerprint but smaller size than stored offset.
+	// With read_new, offset is set to current file size, so log3 is NOT read
+	// (it was written before the truncation was detected).
+	operator.poll(t.Context())
+	sink.ExpectNoCalls(t)
+
+	// Write more data after the detection - only this should be read
+	log4 := []byte(identicalPrefix + " - new log 4")
+	filetest.WriteString(t, temp, string(log4)+"\n")
+	operator.poll(t.Context())
+	sink.ExpectTokens(t, log4)
+}
+
+// TestOnTruncateIgnore tests that when on_truncate is set to "ignore" (default),
+// the old offset is kept, meaning no data is read until the file grows past it
+func TestOnTruncateIgnore(t *testing.T) {
+	t.Parallel()
+
+	identicalPrefix := string(bytes.Repeat([]byte("x"), 100)) // 100 bytes of 'x'
+
+	tempDir := t.TempDir()
+	cfg := NewConfig().includeDir(tempDir)
+	cfg.StartAt = "beginning"
+	cfg.OnTruncate = OnTruncateIgnore
+	cfg.FingerprintSize = 100 // Match the prefix size
+
+	// Manager #1 (manual polling)
+	op1, sink1 := testManager(t, cfg)
+	op1.persister = testutil.NewUnscopedMockPersister()
+
+	// Create file and write initial logs
+	temp := filetest.OpenTemp(t, tempDir)
+	log1 := []byte(identicalPrefix + " - log line 1")
+	log2 := []byte(identicalPrefix + " - log line 2")
+	filetest.WriteString(t, temp, string(log1)+"\n")
+	filetest.WriteString(t, temp, string(log2)+"\n")
+
+	// First poll: read the existing logs
+	op1.poll(t.Context())
+	sink1.ExpectTokens(t, log1, log2)
+
+	// Stop op1 and persist metadata
+	require.NoError(t, op1.Stop())
+
+	// Simulate copytruncate - truncate file and write new shorter content
+	require.NoError(t, temp.Truncate(0))
+	_, err := temp.Seek(0, 0)
+	require.NoError(t, err)
+
+	// Write the SAME prefix to maintain fingerprint, but with new shorter content
+	log3 := []byte(identicalPrefix + " - new short log")
+	filetest.WriteString(t, temp, string(log3)+"\n")
+
+	// Manager #2 resumes from persisted metadata
+	op2, sink2 := testManager(t, cfg)
+	op2.persister = op1.persister
+
+	// Load metadata from op1's tracker into op2's tracker
+	metadata := op1.tracker.GetMetadata()
+	op2.tracker.LoadMetadata(metadata)
+
+	// On poll, with "ignore" mode, the old offset should be kept
+	// Since the file is smaller than the old offset, nothing should be read
+	op2.poll(t.Context())
+	sink2.ExpectNoCalls(t)
+
+	// Now grow the file past the stored offset by rewriting the original content
+	// (log1 + log2, which is exactly the stored offset size) followed by new data.
+	// This ensures the new data starts exactly at the stored offset boundary,
+	// avoiding partial token issues.
+	require.NoError(t, temp.Truncate(0))
+	_, err = temp.Seek(0, 0)
+	require.NoError(t, err)
+	filetest.WriteString(t, temp, string(log1)+"\n")
+	filetest.WriteString(t, temp, string(log2)+"\n")
+	log4 := []byte(identicalPrefix + " - log line 4")
+	filetest.WriteString(t, temp, string(log4)+"\n")
+
+	op2.poll(t.Context())
+	// Only data after the stored offset should be read
+	sink2.ExpectTokens(t, log4)
+
+	require.NoError(t, op2.Stop())
 }

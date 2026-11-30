@@ -22,7 +22,7 @@ type mockReader struct {
 	mock.Mock
 }
 
-func (r *mockReader) Name() string {
+func (*mockReader) Name() string {
 	return "mockReader"
 }
 
@@ -32,7 +32,7 @@ func (r *mockReader) Read(ctx context.Context) ([]*metadata.MetricsDataPoint, er
 }
 
 func TestNewDatabaseReader(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
 	serviceAccountPath := "../../testdata/serviceAccount.json"
 	readerConfig := ReaderConfig{
@@ -50,11 +50,11 @@ func TestNewDatabaseReader(t *testing.T) {
 
 	assert.Equal(t, databaseID, reader.database.DatabaseID())
 	assert.Equal(t, logger, reader.logger)
-	assert.Equal(t, 0, len(reader.readers))
+	assert.Empty(t, reader.readers)
 }
 
 func TestNewDatabaseReaderWithError(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
 	serviceAccountPath := "does not exist"
 	readerConfig := ReaderConfig{
@@ -90,18 +90,21 @@ func TestInitializeReaders(t *testing.T) {
 	readerConfig := ReaderConfig{
 		TopMetricsQueryMaxRows: topMetricsQueryMaxRows,
 		BackfillEnabled:        false,
+		TruncateText:           true,
 	}
 
 	readers := initializeReaders(logger, parsedMetadata, database, readerConfig)
 
-	assert.Equal(t, 2, len(readers))
+	assert.Len(t, readers, 2)
 	assert.IsType(t, &currentStatsReader{}, readers[0])
 	assert.IsType(t, &intervalStatsReader{}, readers[1])
+	assert.True(t, readers[0].(*currentStatsReader).truncateText)
+	assert.True(t, readers[1].(*intervalStatsReader).truncateText)
 }
 
 func TestDatabaseReader_Name(t *testing.T) {
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, databaseName)
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	logger := zaptest.NewLogger(t)
@@ -117,7 +120,7 @@ func TestDatabaseReader_Name(t *testing.T) {
 
 func TestDatabaseReader_Shutdown(t *testing.T) {
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, databaseName)
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	logger := zaptest.NewLogger(t)
@@ -132,7 +135,7 @@ func TestDatabaseReader_Shutdown(t *testing.T) {
 
 func TestDatabaseReader_Read(t *testing.T) {
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, databaseName)
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	logger := zaptest.NewLogger(t)

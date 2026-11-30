@@ -58,15 +58,15 @@ func Test_batchTimeSeries(t *testing.T) {
 	// run tests
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			state := newBatchTimeSericesState()
-			requests, err := batchTimeSeries(tt.tsMap, tt.maxBatchByteSize, nil, &state)
+			state := newBatchTimeServicesState()
+			requests, err := batchTimeSeries(tt.tsMap, tt.maxBatchByteSize, nil, state)
 			if tt.returnErr {
 				assert.Error(t, err)
 				return
 			}
 
 			assert.NoError(t, err)
-			assert.Equal(t, tt.numExpectedRequests, len(requests))
+			assert.Len(t, requests, tt.numExpectedRequests)
 			if tt.numExpectedRequests <= 1 {
 				assert.Equal(t, math.MaxInt, state.nextTimeSeriesBufferSize)
 				assert.Equal(t, math.MaxInt, state.nextMetricMetadataBufferSize)
@@ -89,18 +89,18 @@ func Test_batchTimeSeriesUpdatesStateForLargeBatches(t *testing.T) {
 	// Benchmark for large data sizes
 	// First allocate 100k time series
 	tsArray := make([]*prompb.TimeSeries, 0, 100000)
-	for i := 0; i < 100000; i++ {
+	for range 100000 {
 		ts := getTimeSeries(labels, sample1, sample2, sample3)
 		tsArray = append(tsArray, ts)
 	}
 
 	tsMap1 := getTimeseriesMap(tsArray)
 
-	state := newBatchTimeSericesState()
-	requests, err := batchTimeSeries(tsMap1, 1000000, nil, &state)
+	state := newBatchTimeServicesState()
+	requests, err := batchTimeSeries(tsMap1, 1000000, nil, state)
 
 	assert.NoError(t, err)
-	assert.Equal(t, 18, len(requests))
+	assert.Len(t, requests, 18)
 	assert.Equal(t, len(requests[len(requests)-2].Timeseries)*2, state.nextTimeSeriesBufferSize)
 	assert.Equal(t, math.MaxInt, state.nextMetricMetadataBufferSize)
 	assert.Equal(t, 36, state.nextRequestBufferSize)
@@ -119,7 +119,7 @@ func Benchmark_batchTimeSeries(b *testing.B) {
 	// Benchmark for large data sizes
 	// First allocate 100k time series
 	tsArray := make([]*prompb.TimeSeries, 0, 100000)
-	for i := 0; i < 100000; i++ {
+	for range 100000 {
 		ts := getTimeSeries(labels, sample1, sample2, sample3)
 		tsArray = append(tsArray, ts)
 	}
@@ -127,14 +127,13 @@ func Benchmark_batchTimeSeries(b *testing.B) {
 	tsMap1 := getTimeseriesMap(tsArray)
 
 	b.ReportAllocs()
-	b.ResetTimer()
 
-	state := newBatchTimeSericesState()
+	state := newBatchTimeServicesState()
 	// Run batchTimeSeries 100 times with a 1mb max request size
-	for i := 0; i < b.N; i++ {
-		requests, err := batchTimeSeries(tsMap1, 1000000, nil, &state)
+	for b.Loop() {
+		requests, err := batchTimeSeries(tsMap1, 1000000, nil, state)
 		assert.NoError(b, err)
-		assert.Equal(b, 18, len(requests))
+		assert.Len(b, requests, 18)
 	}
 }
 
@@ -164,6 +163,24 @@ func TestEnsureTimeseriesPointsAreSortedByTimestamp(t *testing.T) {
 					Timestamp: 999,
 				},
 			},
+			Histograms: []prompb.Histogram{
+				{
+					Sum:       10.11,
+					Timestamp: 1000,
+				},
+				{
+					Sum:       7.81,
+					Timestamp: 2,
+				},
+				{
+					Sum:       987.81,
+					Timestamp: 1,
+				},
+				{
+					Sum:       18.22,
+					Timestamp: 999,
+				},
+			},
 		},
 		{
 			Samples: []prompb.Sample{
@@ -184,11 +201,29 @@ func TestEnsureTimeseriesPointsAreSortedByTimestamp(t *testing.T) {
 					Timestamp: 8,
 				},
 			},
+			Histograms: []prompb.Histogram{
+				{
+					Sum:       99.91,
+					Timestamp: 5,
+				},
+				{
+					Sum:       4.33,
+					Timestamp: 3,
+				},
+				{
+					Sum:       47.81,
+					Timestamp: 4,
+				},
+				{
+					Sum:       18.22,
+					Timestamp: 8,
+				},
+			},
 		},
 	}
 	got := convertTimeseriesToRequest(outOfOrder)
 
-	// We must ensure that the resulting Timeseries' sample points are sorted by Timestamp.
+	// We must ensure that the resulting Timeseries' sample and histogram points are sorted by Timestamp.
 	want := &prompb.WriteRequest{
 		Timeseries: []prompb.TimeSeries{
 			{
@@ -207,6 +242,24 @@ func TestEnsureTimeseriesPointsAreSortedByTimestamp(t *testing.T) {
 					},
 					{
 						Value:     10.11,
+						Timestamp: 1000,
+					},
+				},
+				Histograms: []prompb.Histogram{
+					{
+						Sum:       987.81,
+						Timestamp: 1,
+					},
+					{
+						Sum:       7.81,
+						Timestamp: 2,
+					},
+					{
+						Sum:       18.22,
+						Timestamp: 999,
+					},
+					{
+						Sum:       10.11,
 						Timestamp: 1000,
 					},
 				},
@@ -230,22 +283,46 @@ func TestEnsureTimeseriesPointsAreSortedByTimestamp(t *testing.T) {
 						Timestamp: 8,
 					},
 				},
+				Histograms: []prompb.Histogram{
+					{
+						Sum:       4.33,
+						Timestamp: 3,
+					},
+					{
+						Sum:       47.81,
+						Timestamp: 4,
+					},
+					{
+						Sum:       99.91,
+						Timestamp: 5,
+					},
+					{
+						Sum:       18.22,
+						Timestamp: 8,
+					},
+				},
 			},
 		},
 	}
-	assert.Equal(t, got, want)
+	assert.Equal(t, want, got)
 
 	// For a full sanity/logical check, assert that EVERY
-	// Sample has a Timestamp bigger than its prior values.
+	// Sample and Histogram has a Timestamp bigger than its prior values.
 	for ti, ts := range got.Timeseries {
 		for i := range ts.Samples {
 			si := ts.Samples[i]
-			for j := 0; j < i; j++ {
+			for j := range i {
 				sj := ts.Samples[j]
-				if sj.Timestamp > si.Timestamp {
-					t.Errorf("Timeseries[%d]: Sample[%d].Timestamp(%d) > Sample[%d].Timestamp(%d)",
-						ti, j, sj.Timestamp, i, si.Timestamp)
-				}
+				assert.LessOrEqual(t, sj.Timestamp, si.Timestamp, "Timeseries[%d]: Sample[%d].Timestamp(%d) > Sample[%d].Timestamp(%d)",
+					ti, j, sj.Timestamp, i, si.Timestamp)
+			}
+		}
+		for i := range ts.Histograms {
+			hi := ts.Histograms[i]
+			for j := range i {
+				hj := ts.Histograms[j]
+				assert.LessOrEqual(t, hj.Timestamp, hi.Timestamp, "Timeseries[%d]: Histogram[%d].Timestamp(%d) > Histogram[%d].Timestamp(%d)",
+					ti, j, hj.Timestamp, i, hi.Timestamp)
 			}
 		}
 	}

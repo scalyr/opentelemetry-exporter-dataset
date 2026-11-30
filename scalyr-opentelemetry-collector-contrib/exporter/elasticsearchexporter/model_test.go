@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,68 +21,193 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	semconv "go.opentelemetry.io/collector/semconv/v1.22.0"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/datapoints"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/elasticsearch"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/metricgroup"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/objmodel"
 )
 
-var expectedSpanBody = `{"@timestamp":"2023-04-19T03:04:05.000000006Z","Attributes.service.instance.id":"23","Duration":1000000,"EndTimestamp":"2023-04-19T03:04:06.000000006Z","Events.fooEvent.evnetMockBar":"bar","Events.fooEvent.evnetMockFoo":"foo","Events.fooEvent.time":"2023-04-19T03:04:05.000000006Z","Kind":"SPAN_KIND_CLIENT","Link":"[{\"attribute\":{},\"spanID\":\"\",\"traceID\":\"01020304050607080807060504030200\"}]","Name":"client span","Resource.cloud.platform":"aws_elastic_beanstalk","Resource.cloud.provider":"aws","Resource.deployment.environment":"BETA","Resource.service.instance.id":"23","Resource.service.name":"some-service","Resource.service.version":"env-version-1234","Scope.lib-foo":"lib-bar","Scope.name":"io.opentelemetry.rabbitmq-2.7","Scope.version":"1.30.0-alpha","SpanId":"1920212223242526","TraceId":"01020304050607080807060504030201","TraceStatus":2,"TraceStatusDescription":"Test"}`
+const (
+	expectedSpanBody               = `{"@timestamp":"2023-04-19T03:04:05.000000006Z","Attributes.service.instance.id":"23","Duration":1000000,"EndTimestamp":"2023-04-19T03:04:06.000000006Z","Events.fooEvent.eventMockBar":"bar","Events.fooEvent.eventMockFoo":"foo","Events.fooEvent.time":"2023-04-19T03:04:05.000000006Z","Kind":"SPAN_KIND_CLIENT","Link":"[{\"attribute\":{},\"spanID\":\"\",\"traceID\":\"01020304050607080807060504030200\"}]","Name":"client span","Resource.cloud.platform":"aws_elastic_beanstalk","Resource.cloud.provider":"aws","Resource.deployment.environment":"BETA","Resource.service.instance.id":"23","Resource.service.name":"some-service","Resource.service.version":"env-version-1234","Scope.lib-foo":"lib-bar","Scope.name":"io.opentelemetry.rabbitmq-2.7","Scope.version":"1.30.0-alpha","SpanId":"1920212223242526","TraceId":"01020304050607080807060504030201","TraceStatus":2,"TraceStatusDescription":"Test"}`
+	expectedSpanBodyWithDataStream = `{"@timestamp":"2023-04-19T03:04:05.000000006Z","Attributes.data_stream.dataset":"two","Attributes.data_stream.namespace":"three","Attributes.data_stream.type":"one","Attributes.service.instance.id":"23","Duration":1000000,"EndTimestamp":"2023-04-19T03:04:06.000000006Z","Events.fooEvent.eventMockBar":"bar","Events.fooEvent.eventMockFoo":"foo","Events.fooEvent.time":"2023-04-19T03:04:05.000000006Z","Kind":"SPAN_KIND_CLIENT","Link":"[{\"attribute\":{},\"spanID\":\"\",\"traceID\":\"01020304050607080807060504030200\"}]","Name":"client span","Resource.cloud.platform":"aws_elastic_beanstalk","Resource.cloud.provider":"aws","Resource.deployment.environment":"BETA","Resource.service.instance.id":"23","Resource.service.name":"some-service","Resource.service.version":"env-version-1234","Scope.lib-foo":"lib-bar","Scope.name":"io.opentelemetry.rabbitmq-2.7","Scope.version":"1.30.0-alpha","SpanId":"1920212223242526","TraceId":"01020304050607080807060504030201","TraceStatus":2,"TraceStatusDescription":"Test"}`
+)
 
-var expectedLogBody = `{"@timestamp":"2023-04-19T03:04:05.000000006Z","Attributes.log-attr1":"value1","Body":"log-body","Resource.key1":"value1","Scope.name":"","Scope.version":"","SeverityNumber":0,"TraceFlags":0}`
+const (
+	expectedLogBody                   = `{"@timestamp":"2023-04-19T03:04:05.000000006Z","Attributes.log-attr1":"value1","Body":"log-body","Resource.key1":"value1","Scope.name":"","Scope.version":"","SeverityNumber":0,"TraceFlags":0}`
+	expectedLogBodyWithEmptyTimestamp = `{"@timestamp":"1970-01-01T00:00:00.000000000Z","Attributes.log-attr1":"value1","Body":"log-body","Resource.key1":"value1","Scope.name":"","Scope.version":"","SeverityNumber":0,"TraceFlags":0}`
+)
 
-var expectedMetricsEncoded = `{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"idle","system":{"cpu":{"time":440.23}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"interrupt","system":{"cpu":{"time":0}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"nice","system":{"cpu":{"time":0.14}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"softirq","system":{"cpu":{"time":0.77}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"steal","system":{"cpu":{"time":0}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"system","system":{"cpu":{"time":24.8}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"user","system":{"cpu":{"time":64.78}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"wait","system":{"cpu":{"time":1.65}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"idle","system":{"cpu":{"time":475.69}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"interrupt","system":{"cpu":{"time":0}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"nice","system":{"cpu":{"time":0.1}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"softirq","system":{"cpu":{"time":0.57}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"steal","system":{"cpu":{"time":0}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"system","system":{"cpu":{"time":15.88}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"user","system":{"cpu":{"time":50.09}}}
-{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-host","name":"my-host","os":{"platform":"linux"}},"state":"wait","system":{"cpu":{"time":0.95}}}`
+const expectedMetricsEncoded = `{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"idle","system":{"cpu":{"time":440.23}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"interrupt","system":{"cpu":{"time":0.0}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"nice","system":{"cpu":{"time":0.14}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"softirq","system":{"cpu":{"time":0.77}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"steal","system":{"cpu":{"time":0.0}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"system","system":{"cpu":{"time":24.8}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"user","system":{"cpu":{"time":64.78}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu0","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"wait","system":{"cpu":{"time":1.65}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"idle","system":{"cpu":{"time":475.69}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"interrupt","system":{"cpu":{"time":0.0}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"nice","system":{"cpu":{"time":0.1}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"softirq","system":{"cpu":{"time":0.57}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"steal","system":{"cpu":{"time":0.0}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"system","system":{"cpu":{"time":15.88}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"user","system":{"cpu":{"time":50.09}}}
+{"@timestamp":"2024-06-12T10:20:16.419290690Z","cpu":"cpu1","host":{"hostname":"my-hostname","name":"my-host","os":{"platform":"linux"}},"state":"wait","system":{"cpu":{"time":0.95}}}`
 
-var expectedLogBodyWithEmptyTimestamp = `{"@timestamp":"1970-01-01T00:00:00.000000000Z","Attributes.log-attr1":"value1","Body":"log-body","Resource.key1":"value1","Scope.name":"","Scope.version":"","SeverityNumber":0,"TraceFlags":0}`
-var expectedLogBodyDeDottedWithEmptyTimestamp = `{"@timestamp":"1970-01-01T00:00:00.000000000Z","Attributes":{"log-attr1":"value1"},"Body":"log-body","Resource":{"foo":{"bar":"baz"},"key1":"value1"},"Scope":{"name":"","version":""},"SeverityNumber":0,"TraceFlags":0}`
+func TestDynamicTemplateMode(t *testing.T) {
+	ts := pcommon.NewTimestampFromTime(time.Unix(0, 0))
+
+	// Build the four metric + DataPoint fixtures once.
+	m := pmetric.NewMetric()
+	m.SetName("g")
+	gauge := m.SetEmptyGauge()
+	dp := gauge.DataPoints().AppendEmpty()
+	dp.SetTimestamp(ts)
+	dp.SetDoubleValue(1.0)
+
+	m2 := pmetric.NewMetric()
+	m2.SetName("c")
+	sum := m2.SetEmptySum()
+	sum.SetIsMonotonic(true)
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	dp2 := sum.DataPoints().AppendEmpty()
+	dp2.SetTimestamp(ts)
+	dp2.SetIntValue(2)
+
+	m3 := pmetric.NewMetric()
+	m3.SetName("h")
+	hist := m3.SetEmptyHistogram()
+	histDp := hist.DataPoints().AppendEmpty()
+	histDp.SetTimestamp(ts)
+	histDp.ExplicitBounds().FromRaw([]float64{1, 2})
+	histDp.BucketCounts().FromRaw([]uint64{1, 2, 3})
+
+	m4 := pmetric.NewMetric()
+	m4.SetName("s")
+	summaryDp := m4.SetEmptySummary().DataPoints().AppendEmpty()
+	summaryDp.SetTimestamp(ts)
+	summaryDp.SetSum(10)
+	summaryDp.SetCount(5)
+
+	m5 := pmetric.NewMetric()
+	m5.SetName("exphist")
+	exphist := m5.SetEmptyExponentialHistogram()
+	exphistDp := exphist.DataPoints().AppendEmpty()
+	exphistDp.SetTimestamp(ts)
+	exphistDp.Negative().BucketCounts().FromRaw([]uint64{1, 2})
+	exphistDp.Positive().BucketCounts().FromRaw([]uint64{1, 2, 3})
+
+	metrics := []struct {
+		m  pmetric.Metric
+		dp datapoints.DataPoint
+	}{
+		{m, datapoints.NewNumber(m, dp)},
+		{m2, datapoints.NewNumber(m2, dp2)},
+		{m3, datapoints.NewHistogram(m3, histDp, datapoints.HistogramMappingRaw)},
+		{m4, datapoints.NewSummary(m4, summaryDp)},
+		{m5, datapoints.NewExponentialHistogram(m5, exphistDp, datapoints.HistogramMappingExponential)},
+	}
+
+	tests := []struct {
+		name          string
+		mode          datapoints.DynamicTemplateMode
+		wantTemplates []string
+	}{
+		{
+			name:          "OTel",
+			mode:          datapoints.DynamicTemplateModeOTel,
+			wantTemplates: []string{"gauge_double", "counter_long", "histogram", "summary", "exponential_histogram"},
+		},
+		{
+			name:          "ECS",
+			mode:          datapoints.DynamicTemplateModeECS,
+			wantTemplates: []string{"double_metrics", "double_metrics", "histogram_metrics", "summary_metrics", "histogram_metrics"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for i, metric := range metrics {
+				got := metric.dp.DynamicTemplate(metric.m, tc.mode)
+				require.Equal(t, tc.wantTemplates[i], got)
+			}
+		})
+	}
+}
 
 func TestEncodeSpan(t *testing.T) {
-	model := &encodeModel{dedot: false}
-	td := mockResourceSpans()
-	spanByte, err := model.encodeSpan(td.ResourceSpans().At(0).Resource(), td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0), td.ResourceSpans().At(0).ScopeSpans().At(0).Scope())
-	assert.NoError(t, err)
-	assert.Equal(t, expectedSpanBody, string(spanByte))
+	t.Run("non data stream", func(t *testing.T) {
+		encoder, _ := newEncoder(MappingNone)
+		td := mockResourceSpans()
+		var buf bytes.Buffer
+		err := encoder.encodeSpan(
+			encodingContext{
+				resource: td.ResourceSpans().At(0).Resource(),
+				scope:    td.ResourceSpans().At(0).ScopeSpans().At(0).Scope(),
+			},
+			td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0),
+			elasticsearch.Index{}, &buf,
+		)
+		assert.NoError(t, err)
+		assert.Equal(t, expectedSpanBody, buf.String())
+	})
+
+	// See https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/42454.
+	t.Run("data stream", func(t *testing.T) {
+		encoder, _ := newEncoder(MappingNone)
+		td := mockResourceSpans()
+		var buf bytes.Buffer
+		err := encoder.encodeSpan(
+			encodingContext{
+				resource: td.ResourceSpans().At(0).Resource(),
+				scope:    td.ResourceSpans().At(0).ScopeSpans().At(0).Scope(),
+			},
+			td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0),
+			elasticsearch.NewDataStreamIndex("one", "two", "three"),
+			&buf,
+		)
+		assert.NoError(t, err)
+		assert.Equal(t, expectedSpanBodyWithDataStream, buf.String())
+	})
 }
 
 func TestEncodeLog(t *testing.T) {
 	t.Run("empty timestamp with observedTimestamp override", func(t *testing.T) {
-		model := &encodeModel{dedot: false}
+		encoder, _ := newEncoder(MappingNone)
 		td := mockResourceLogs()
 		td.ScopeLogs().At(0).LogRecords().At(0).SetObservedTimestamp(pcommon.NewTimestampFromTime(time.Date(2023, 4, 19, 3, 4, 5, 6, time.UTC)))
-		logByte, err := model.encodeLog(td.Resource(), td.SchemaUrl(), td.ScopeLogs().At(0).LogRecords().At(0), td.ScopeLogs().At(0).Scope(), td.ScopeLogs().At(0).SchemaUrl())
+		var buf bytes.Buffer
+		err := encoder.encodeLog(
+			encodingContext{
+				resource:          td.Resource(),
+				resourceSchemaURL: td.SchemaUrl(),
+				scope:             td.ScopeLogs().At(0).Scope(),
+				scopeSchemaURL:    td.ScopeLogs().At(0).SchemaUrl(),
+			},
+			td.ScopeLogs().At(0).LogRecords().At(0),
+			elasticsearch.Index{}, &buf,
+		)
 		assert.NoError(t, err)
-		assert.Equal(t, expectedLogBody, string(logByte))
+		assert.Equal(t, expectedLogBody, buf.String())
 	})
 
 	t.Run("both timestamp and observedTimestamp empty", func(t *testing.T) {
-		model := &encodeModel{dedot: false}
+		encoder, _ := newEncoder(MappingNone)
 		td := mockResourceLogs()
-		logByte, err := model.encodeLog(td.Resource(), td.SchemaUrl(), td.ScopeLogs().At(0).LogRecords().At(0), td.ScopeLogs().At(0).Scope(), td.ScopeLogs().At(0).SchemaUrl())
+		var buf bytes.Buffer
+		err := encoder.encodeLog(
+			encodingContext{
+				resource:          td.Resource(),
+				resourceSchemaURL: td.SchemaUrl(),
+				scope:             td.ScopeLogs().At(0).Scope(),
+				scopeSchemaURL:    td.ScopeLogs().At(0).SchemaUrl(),
+			},
+			td.ScopeLogs().At(0).LogRecords().At(0),
+			elasticsearch.Index{}, &buf,
+		)
 		assert.NoError(t, err)
-		assert.Equal(t, expectedLogBodyWithEmptyTimestamp, string(logByte))
-	})
-
-	t.Run("dedot true", func(t *testing.T) {
-		model := &encodeModel{dedot: true}
-		td := mockResourceLogs()
-		td.Resource().Attributes().PutStr("foo.bar", "baz")
-		logByte, err := model.encodeLog(td.Resource(), td.SchemaUrl(), td.ScopeLogs().At(0).LogRecords().At(0), td.ScopeLogs().At(0).Scope(), td.ScopeLogs().At(0).SchemaUrl())
-		require.NoError(t, err)
-		require.Equal(t, expectedLogBodyDeDottedWithEmptyTimestamp, string(logByte))
+		assert.Equal(t, expectedLogBodyWithEmptyTimestamp, buf.String())
 	})
 }
 
@@ -92,34 +216,141 @@ func TestEncodeMetric(t *testing.T) {
 	metrics := createTestMetrics(t)
 
 	// Encode the metrics.
-	model := &encodeModel{
-		dedot: true,
-		mode:  MappingECS,
-	}
+	encoder, _ := newEncoder(MappingECS)
+	hasher := newDataPointHasher(MappingECS)
 
-	docs := make(map[uint32]objmodel.Document)
+	groupedDataPoints := make(map[metricgroup.HashKey][]datapoints.DataPoint)
 
 	var docsBytes [][]byte
-	for i := 0; i < metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Sum().DataPoints().Len(); i++ {
-		val, err := numberToValue(metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Sum().DataPoints().At(i))
-		require.NoError(t, err)
-		err = model.upsertMetricDataPointValue(docs,
-			metrics.ResourceMetrics().At(0).Resource(),
-			metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Scope(),
-			metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0),
-			metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Sum().DataPoints().At(i),
-			val)
-		require.NoError(t, err)
+	rm := metrics.ResourceMetrics().At(0)
+	sm := rm.ScopeMetrics().At(0)
+	m := sm.Metrics().At(0)
+	dps := m.Sum().DataPoints()
+	hasher.UpdateResource(rm.Resource())
+	hasher.UpdateScope(sm.Scope())
+	for _, dp := range dps.All() {
+		dp := datapoints.NewNumber(m, dp)
+		hasher.UpdateDataPoint(dp)
+		dpHash := hasher.HashKey()
+		dataPoints, ok := groupedDataPoints[dpHash]
+		if !ok {
+			groupedDataPoints[dpHash] = []datapoints.DataPoint{dp}
+		} else {
+			groupedDataPoints[dpHash] = append(dataPoints, dp)
+		}
 	}
 
-	for _, doc := range docs {
-		bytes, err := model.encodeDocument(doc)
+	for _, dataPoints := range groupedDataPoints {
+		var buf bytes.Buffer
+		errors := make([]error, 0)
+		_, err := encoder.encodeMetrics(
+			encodingContext{
+				resource:          rm.Resource(),
+				resourceSchemaURL: rm.SchemaUrl(),
+				scope:             sm.Scope(),
+				scopeSchemaURL:    sm.SchemaUrl(),
+			},
+			dataPoints, &errors, elasticsearch.Index{}, &buf,
+		)
+		require.Empty(t, errors, "%+v", err)
 		require.NoError(t, err)
-		docsBytes = append(docsBytes, bytes)
+		docsBytes = append(docsBytes, buf.Bytes())
 	}
 
 	allDocsSorted := docBytesToSortedString(docsBytes)
 	assert.Equal(t, expectedMetricsEncoded, allDocsSorted)
+}
+
+func TestEncodeMetricDocCountHint(t *testing.T) {
+	encoder, err := newEncoder(MappingECS)
+	require.NoError(t, err)
+
+	ec := encodingContext{
+		resource:          pcommon.NewResource(),
+		resourceSchemaURL: "",
+		scope:             pcommon.NewInstrumentationScope(),
+		scopeSchemaURL:    "",
+	}
+	idx := elasticsearch.Index{}
+	ts := pcommon.NewTimestampFromTime(time.Unix(0, 0))
+
+	tests := []struct {
+		name              string
+		buildDataPoints   func() []datapoints.DataPoint
+		wantDocCountInDoc bool
+		wantDocCountValue uint64
+	}{
+		{
+			name: "doc count hint absent",
+			buildDataPoints: func() []datapoints.DataPoint {
+				m := pmetric.NewMetric()
+				m.SetName("gauge")
+				dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+				dp.SetTimestamp(ts)
+				dp.SetDoubleValue(1.0)
+				return []datapoints.DataPoint{datapoints.NewNumber(m, dp)}
+			},
+			wantDocCountInDoc: false,
+		},
+		{
+			name: "doc count hint present with zero doc count",
+			buildDataPoints: func() []datapoints.DataPoint {
+				m := pmetric.NewMetric()
+				m.SetName("summary")
+				summaryDp := m.SetEmptySummary().DataPoints().AppendEmpty()
+				summaryDp.SetTimestamp(ts)
+				summaryDp.SetSum(0)
+				summaryDp.SetCount(0)
+
+				hints := summaryDp.Attributes().PutEmptySlice(elasticsearch.MappingHintsAttrKey)
+				hints.AppendEmpty().SetStr(string(elasticsearch.HintDocCount))
+
+				return []datapoints.DataPoint{datapoints.NewSummary(m, summaryDp)}
+			},
+			wantDocCountInDoc: false,
+		},
+		{
+			name: "doc count hint with positive doc count",
+			buildDataPoints: func() []datapoints.DataPoint {
+				m := pmetric.NewMetric()
+				m.SetName("gauge")
+				dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+				dp.SetTimestamp(ts)
+				dp.SetDoubleValue(2.5)
+
+				hints := dp.Attributes().PutEmptySlice(elasticsearch.MappingHintsAttrKey)
+				hints.AppendEmpty().SetStr(string(elasticsearch.HintDocCount))
+
+				return []datapoints.DataPoint{datapoints.NewNumber(m, dp)}
+			},
+			wantDocCountInDoc: true,
+			wantDocCountValue: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataPoints := tt.buildDataPoints()
+
+			var buf bytes.Buffer
+			validationErrors := make([]error, 0)
+			_, err := encoder.encodeMetrics(ec, dataPoints, &validationErrors, idx, &buf)
+			require.NoError(t, err)
+			require.Empty(t, validationErrors)
+
+			if !tt.wantDocCountInDoc {
+				var doc map[string]any
+				require.NoError(t, json.Unmarshal(buf.Bytes(), &doc))
+				_, hasDocCount := doc["_doc_count"]
+				assert.False(t, hasDocCount, "expected no _doc_count in document")
+				return
+			}
+
+			docCount := gjson.GetBytes(buf.Bytes(), "_doc_count")
+			require.True(t, docCount.Exists(), "expected _doc_count in document")
+			assert.Equal(t, tt.wantDocCountValue, docCount.Uint(), "_doc_count value")
+		})
+	}
 }
 
 func docBytesToSortedString(docsBytes [][]byte) string {
@@ -139,6 +370,7 @@ func createTestMetrics(t *testing.T) pmetric.Metrics {
 	require.NoError(t, err)
 	metrics, err := metricsUnmarshaler.UnmarshalMetrics(metricBytes)
 	require.NoError(t, err)
+	metrics.MarkReadOnly()
 	return metrics
 }
 
@@ -153,7 +385,7 @@ func mockResourceSpans() ptrace.Traces {
 	attr.PutStr("service.instance.id", "23")
 	attr.PutStr("service.version", "env-version-1234")
 
-	resourceSpans.Resource().Attributes().PutStr(semconv.AttributeServiceName, "some-service")
+	resourceSpans.Resource().Attributes().PutStr("service.name", "some-service")
 
 	tStart := time.Date(2023, 4, 19, 3, 4, 5, 6, time.UTC)
 	tEnd := time.Date(2023, 4, 19, 3, 4, 6, 6, time.UTC)
@@ -178,8 +410,9 @@ func mockResourceSpans() ptrace.Traces {
 	event := span.Events().AppendEmpty()
 	event.SetName("fooEvent")
 	event.SetTimestamp(pcommon.NewTimestampFromTime(tStart))
-	event.Attributes().PutStr("evnetMockFoo", "foo")
-	event.Attributes().PutStr("evnetMockBar", "bar")
+	event.Attributes().PutStr("eventMockFoo", "foo")
+	event.Attributes().PutStr("eventMockBar", "bar")
+	traces.MarkReadOnly()
 	return traces
 }
 
@@ -195,127 +428,171 @@ func mockResourceLogs() plog.ResourceLogs {
 func TestEncodeAttributes(t *testing.T) {
 	t.Parallel()
 
-	attributes := pcommon.NewMap()
-	err := attributes.FromRaw(map[string]any{
+	logs := plog.NewLogs()
+	resourceLogs := logs.ResourceLogs().AppendEmpty()
+	scopeLogs := resourceLogs.ScopeLogs().AppendEmpty()
+	scopeLogs.Scope().Attributes().PutStr("keyStr", "val str")
+	scopeLogs.Scope().Attributes().PutInt("keyInt", 42)
+	logRecord := scopeLogs.LogRecords().AppendEmpty()
+	err := logRecord.Attributes().FromRaw(map[string]any{
 		"s": "baz",
 		"o": map[string]any{
 			"sub_i": 19,
 		},
 	})
-	require.NoError(t, err)
+	require.NoError(t, err, "failed to set attributes on logRecord")
 
 	tests := map[string]struct {
 		mappingMode MappingMode
-		want        func() objmodel.Document
+		want        string
 	}{
 		"raw": {
 			mappingMode: MappingRaw,
-			want: func() objmodel.Document {
-				return objmodel.DocumentFromAttributes(attributes)
-			},
+			want: `
+			{
+			  "@timestamp": "1970-01-01T00:00:00.000000000Z",
+			  "Scope.name": "",
+			  "Scope.version": "",
+			  "Scope.keyInt": 42,
+			  "Scope.keyStr": "val str",
+			  "SeverityNumber": 0,
+			  "TraceFlags": 0,
+			  "o.sub_i": 19,
+			  "s": "baz"
+			}`,
 		},
 		"none": {
 			mappingMode: MappingNone,
-			want: func() objmodel.Document {
-				doc := objmodel.Document{}
-				doc.AddAttributes("Attributes", attributes)
-				return doc
-			},
+			want: `
+			{
+			  "@timestamp": "1970-01-01T00:00:00.000000000Z",
+			  "Scope.name": "",
+			  "Scope.version": "",
+			  "Scope.keyInt": 42,
+			  "Scope.keyStr": "val str",
+			  "SeverityNumber": 0,
+			  "TraceFlags": 0,
+			  "Attributes.o.sub_i": 19,
+			  "Attributes.s": "baz"
+			}`,
 		},
 		"ecs": {
 			mappingMode: MappingECS,
-			want: func() objmodel.Document {
-				doc := objmodel.Document{}
-				doc.AddAttributes("Attributes", attributes)
-				return doc
-			},
+			want: `
+			{
+			  "@timestamp": "1970-01-01T00:00:00.000000000Z",
+			  "keyInt": 42,
+			  "keyStr": "val str",
+			  "o": {
+			    "sub_i": 19
+			  },
+			  "s": "baz"
+			}`,
 		},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			m := encodeModel{
-				mode: test.mappingMode,
-			}
+			encoder, err := newEncoder(test.mappingMode)
+			require.NoError(t, err)
 
-			doc := objmodel.Document{}
-			m.encodeAttributes(&doc, attributes)
-			require.Equal(t, test.want(), doc)
+			var buf bytes.Buffer
+			err = encoder.encodeLog(encodingContext{
+				resource: resourceLogs.Resource(),
+				scope:    scopeLogs.Scope(),
+			}, logRecord, elasticsearch.Index{}, &buf)
+			require.NoError(t, err)
+			require.JSONEq(t, test.want, buf.String())
 		})
 	}
 }
 
-func TestEncodeEvents(t *testing.T) {
+func TestEncodeSpan_Events(t *testing.T) {
 	t.Parallel()
 
-	events := ptrace.NewSpanEventSlice()
-	events.EnsureCapacity(4)
-	for i := 0; i < 4; i++ {
-		event := events.AppendEmpty()
-		event.SetTimestamp(pcommon.NewTimestampFromTime(time.Now().Add(time.Duration(i) * time.Minute)))
+	span := ptrace.NewSpan()
+	for i := range 4 {
+		event := span.Events().AppendEmpty()
 		event.SetName(fmt.Sprintf("event_%d", i))
 	}
 
 	tests := map[string]struct {
 		mappingMode MappingMode
-		want        func() objmodel.Document
+		want        string
 	}{
 		"raw": {
 			mappingMode: MappingRaw,
-			want: func() objmodel.Document {
-				doc := objmodel.Document{}
-				doc.AddEvents("", events)
-				return doc
-			},
+			want: `
+			{
+			  "@timestamp": "1970-01-01T00:00:00.000000000Z",
+			  "Duration": 0,
+			  "EndTimestamp": "1970-01-01T00:00:00.000000000Z",
+			  "Scope.name": "",
+			  "Scope.version": "",
+			  "Kind": "SPAN_KIND_UNSPECIFIED",
+			  "Link": "[]",
+			  "TraceStatus": 0,
+			  "event_0.time": "1970-01-01T00:00:00.000000000Z",
+			  "event_1.time": "1970-01-01T00:00:00.000000000Z",
+			  "event_2.time": "1970-01-01T00:00:00.000000000Z",
+			  "event_3.time": "1970-01-01T00:00:00.000000000Z"
+			}`,
 		},
 		"none": {
 			mappingMode: MappingNone,
-			want: func() objmodel.Document {
-				doc := objmodel.Document{}
-				doc.AddEvents("Events", events)
-				return doc
-			},
-		},
-		"ecs": {
-			mappingMode: MappingECS,
-			want: func() objmodel.Document {
-				doc := objmodel.Document{}
-				doc.AddEvents("Events", events)
-				return doc
-			},
+			want: `
+			{
+			  "@timestamp": "1970-01-01T00:00:00.000000000Z",
+			  "Duration": 0,
+			  "EndTimestamp": "1970-01-01T00:00:00.000000000Z",
+			  "Scope.name": "",
+			  "Scope.version": "",
+			  "Kind": "SPAN_KIND_UNSPECIFIED",
+			  "Link": "[]",
+			  "TraceStatus": 0,
+			  "Events.event_0.time": "1970-01-01T00:00:00.000000000Z",
+			  "Events.event_1.time": "1970-01-01T00:00:00.000000000Z",
+			  "Events.event_2.time": "1970-01-01T00:00:00.000000000Z",
+			  "Events.event_3.time": "1970-01-01T00:00:00.000000000Z"
+			}`,
 		},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			m := encodeModel{
-				mode: test.mappingMode,
-			}
+			encoder, err := newEncoder(test.mappingMode)
+			require.NoError(t, err)
 
-			doc := objmodel.Document{}
-			m.encodeEvents(&doc, events)
-			require.Equal(t, test.want(), doc)
+			var buf bytes.Buffer
+			err = encoder.encodeSpan(encodingContext{
+				resource: pcommon.NewResource(),
+				scope:    pcommon.NewInstrumentationScope(),
+			}, span, elasticsearch.Index{}, &buf)
+			require.NoError(t, err)
+			require.JSONEq(t, test.want, buf.String())
 		})
 	}
 }
 
 func TestEncodeLogECSModeDuplication(t *testing.T) {
-	resource := pcommon.NewResource()
+	logs := plog.NewLogs()
+	resource := logs.ResourceLogs().AppendEmpty().Resource()
 	err := resource.Attributes().FromRaw(map[string]any{
-		semconv.AttributeServiceName:    "foo.bar",
-		semconv.AttributeHostName:       "localhost",
-		semconv.AttributeServiceVersion: "1.1.0",
-		semconv.AttributeOSType:         "darwin",
-		semconv.AttributeOSDescription:  "Mac OS Mojave",
-		semconv.AttributeOSName:         "Mac OS X",
-		semconv.AttributeOSVersion:      "10.14.1",
+		"agent.name":      "custom-agent",
+		"agent.version":   "1.2.3",
+		"service.name":    "foo.bar",
+		"host.name":       "localhost",
+		"service.version": "1.1.0",
+		"os.type":         "darwin",
+		"os.description":  "Mac OS Mojave",
+		"os.name":         "Mac OS X",
+		"os.version":      "10.14.1",
 	})
 	require.NoError(t, err)
 
-	want := `{"@timestamp":"2024-03-12T20:00:41.123456789Z","agent":{"name":"otlp"},"container":{"image":{"tag":["v3.4.0"]}},"event":{"action":"user-password-change"},"host":{"hostname":"localhost","name":"localhost","os":{"full":"Mac OS Mojave","name":"Mac OS X","platform":"darwin","type":"macos","version":"10.14.1"}},"service":{"name":"foo.bar","version":"1.1.0"}}`
-	require.NoError(t, err)
+	want := `{"@timestamp":"2024-03-12T20:00:41.123456789Z","agent":{"name":"custom-agent","version":"1.2.3"},"container":{"image":{"tag":["v3.4.0"]}},"event":{"action":"user-password-change"},"host":{"hostname":"localhost","name":"localhost","os":{"full":"Mac OS Mojave","name":"Mac OS X","platform":"darwin","version":"10.14.1"}},"service":{"name":"foo.bar","version":"1.1.0"}}`
 
-	resourceContainerImageTags := resource.Attributes().PutEmptySlice(semconv.AttributeContainerImageTags)
+	resourceContainerImageTags := resource.Attributes().PutEmptySlice("container.image.tags")
 	err = resourceContainerImageTags.FromRaw([]any{"v3.4.0"})
 	require.NoError(t, err)
 
@@ -328,376 +605,392 @@ func TestEncodeLogECSModeDuplication(t *testing.T) {
 	require.NoError(t, err)
 	observedTimestamp := pcommon.Timestamp(1710273641123456789)
 	record.SetObservedTimestamp(observedTimestamp)
-
-	m := encodeModel{
-		mode:  MappingECS,
-		dedot: true,
-	}
-	doc, err := m.encodeLog(resource, "", record, scope, "")
-	require.NoError(t, err)
-
-	assert.Equal(t, want, string(doc))
-
-}
-
-func TestEncodeLogECSMode(t *testing.T) {
-	resource := pcommon.NewResource()
-	err := resource.Attributes().FromRaw(map[string]any{
-		semconv.AttributeServiceName:           "foo.bar",
-		semconv.AttributeServiceVersion:        "1.1.0",
-		semconv.AttributeServiceInstanceID:     "i-103de39e0a",
-		semconv.AttributeTelemetrySDKName:      "opentelemetry",
-		semconv.AttributeTelemetrySDKVersion:   "7.9.12",
-		semconv.AttributeTelemetrySDKLanguage:  "perl",
-		semconv.AttributeCloudProvider:         "gcp",
-		semconv.AttributeCloudAccountID:        "19347013",
-		semconv.AttributeCloudRegion:           "us-west-1",
-		semconv.AttributeCloudAvailabilityZone: "us-west-1b",
-		semconv.AttributeCloudPlatform:         "gke",
-		semconv.AttributeContainerName:         "happy-seger",
-		semconv.AttributeContainerID:           "e69cc5d3dda",
-		semconv.AttributeContainerImageName:    "my-app",
-		semconv.AttributeContainerRuntime:      "docker",
-		semconv.AttributeHostName:              "i-103de39e0a.gke.us-west-1b.cloud.google.com",
-		semconv.AttributeHostID:                "i-103de39e0a",
-		semconv.AttributeHostType:              "t2.medium",
-		semconv.AttributeHostArch:              "x86_64",
-		semconv.AttributeProcessPID:            9833,
-		semconv.AttributeProcessCommandLine:    "/usr/bin/ssh -l user 10.0.0.16",
-		semconv.AttributeProcessExecutablePath: "/usr/bin/ssh",
-		semconv.AttributeProcessRuntimeName:    "OpenJDK Runtime Environment",
-		semconv.AttributeProcessRuntimeVersion: "14.0.2",
-		semconv.AttributeOSType:                "darwin",
-		semconv.AttributeOSDescription:         "Mac OS Mojave",
-		semconv.AttributeOSName:                "Mac OS X",
-		semconv.AttributeOSVersion:             "10.14.1",
-		semconv.AttributeDeviceID:              "00000000-54b3-e7c7-0000-000046bffd97",
-		semconv.AttributeDeviceModelIdentifier: "SM-G920F",
-		semconv.AttributeDeviceModelName:       "Samsung Galaxy S6",
-		semconv.AttributeDeviceManufacturer:    "Samsung",
-		"k8s.namespace.name":                   "default",
-		"k8s.node.name":                        "node-1",
-		"k8s.pod.name":                         "opentelemetry-pod-autoconf",
-		"k8s.pod.uid":                          "275ecb36-5aa8-4c2a-9c47-d8bb681b9aff",
-		"k8s.deployment.name":                  "coredns",
-	})
-	require.NoError(t, err)
-
-	resourceContainerImageTags := resource.Attributes().PutEmptySlice(semconv.AttributeContainerImageTags)
-	err = resourceContainerImageTags.FromRaw([]any{"v3.4.0"})
-	require.NoError(t, err)
-
-	scope := pcommon.NewInstrumentationScope()
-
-	record := plog.NewLogRecord()
-	err = record.Attributes().FromRaw(map[string]any{
-		"event.name": "user-password-change",
-	})
-	require.NoError(t, err)
-	observedTimestamp := pcommon.Timestamp(1710273641123456789)
-	record.SetObservedTimestamp(observedTimestamp)
+	logs.MarkReadOnly()
 
 	var buf bytes.Buffer
-	m := encodeModel{}
-	doc := m.encodeLogECSMode(resource, record, scope)
-	require.NoError(t, doc.Serialize(&buf, false, false))
+	encoder, _ := newEncoder(MappingECS)
+	err = encoder.encodeLog(
+		encodingContext{resource: resource, scope: scope},
+		record, elasticsearch.Index{}, &buf,
+	)
+	require.NoError(t, err)
 
-	require.JSONEq(t, `{
-		"@timestamp":                 "2024-03-12T20:00:41.123456789Z",
-		"service.name":               "foo.bar",
-		"service.version":            "1.1.0",
-		"service.node.name":          "i-103de39e0a",
-		"agent.name":                 "opentelemetry/perl",
-		"agent.version":              "7.9.12",
-		"cloud.provider":             "gcp",
-		"cloud.account.id":           "19347013",
-		"cloud.region":               "us-west-1",
-		"cloud.availability_zone":    "us-west-1b",
-		"cloud.service.name":         "gke",
-		"container.name":             "happy-seger",
-		"container.id":               "e69cc5d3dda",
-		"container.image.name":       "my-app",
-		"container.image.tag":        ["v3.4.0"],
-		"container.runtime":          "docker",
-		"host.hostname":              "i-103de39e0a.gke.us-west-1b.cloud.google.com",
-		"host.name":                  "i-103de39e0a.gke.us-west-1b.cloud.google.com",
-		"host.id":                    "i-103de39e0a",
-		"host.type":                  "t2.medium",
-		"host.architecture":          "x86_64",
-		"process.pid":                9833,
-		"process.command_line":       "/usr/bin/ssh -l user 10.0.0.16",
-		"process.executable":         "/usr/bin/ssh",
-		"service.runtime.name":       "OpenJDK Runtime Environment",
-		"service.runtime.version":    "14.0.2",
-		"host.os.platform":           "darwin",
-		"host.os.full":               "Mac OS Mojave",
-		"host.os.name":               "Mac OS X",
-		"host.os.version":            "10.14.1",
-		"host.os.type":               "macos",
-		"device.id":                  "00000000-54b3-e7c7-0000-000046bffd97",
-		"device.model.identifier":    "SM-G920F",
-		"device.model.name":          "Samsung Galaxy S6",
-		"device.manufacturer":        "Samsung",
-		"event.action":               "user-password-change",
-		"kubernetes.namespace":       "default",
-		"kubernetes.node.name":       "node-1",
-		"kubernetes.pod.name":        "opentelemetry-pod-autoconf",
-		"kubernetes.pod.uid":         "275ecb36-5aa8-4c2a-9c47-d8bb681b9aff",
-		"kubernetes.deployment.name": "coredns"
+	assert.Equal(t, want, buf.String())
+}
+
+func TestEncodeSpanECSMode(t *testing.T) {
+	encoder, _ := newEncoder(MappingECS)
+
+	resource := pcommon.NewResource()
+	err := resource.Attributes().FromRaw(map[string]any{
+		"cloud.provider":              "aws",
+		"cloud.platform":              "aws_elastic_beanstalk",
+		"deployment.environment":      "BETA",
+		"deployment.environment.name": "BETA",
+		"service.instance.id":         "23",
+		"service.name":                "some-service",
+		"service.version":             "env-version-1234",
+		"telemetry.sdk.version":       "1.2.3",
+		"telemetry.sdk.language":      "go",
+		"process.parent_pid":          "42",
+		"process.executable.name":     "node",
+		"client.address":              "12.53.12.1",
+		"source.address":              "12.53.12.1",
+		"faas.instance":               "arn:aws:lambda:us-east-2:123456789012:function:custom-runtime",
+		"faas.trigger":                "api-gateway",
+	})
+	require.NoError(t, err)
+
+	// add slice attributes
+	processCommandLineSlice := resource.Attributes().PutEmptySlice("process.command_line")
+	err = processCommandLineSlice.FromRaw([]any{"node", "app.js"})
+	require.NoError(t, err)
+
+	scope := pcommon.NewInstrumentationScope()
+
+	traces := ptrace.NewTraces()
+	resourceSpans := traces.ResourceSpans().AppendEmpty()
+	resource.CopyTo(resourceSpans.Resource())
+	scopeSpans := resourceSpans.ScopeSpans().AppendEmpty()
+	scope.CopyTo(scopeSpans.Scope())
+
+	span := scopeSpans.Spans().AppendEmpty()
+	err = span.Attributes().FromRaw(map[string]any{
+		"db.system":               "sql",
+		"db.namespace":            "users",
+		"db.query.text":           "SELECT * FROM users WHERE user_id=?",
+		"http.response.body.size": "http.response.encoded_body_size",
+	})
+	require.NoError(t, err)
+
+	span.SetName("client span")
+	span.SetSpanID([8]byte{0x19, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26})
+	span.SetTraceID([16]byte{1, 2, 3, 4, 5, 6, 7, 8, 8, 7, 6, 5, 4, 3, 2, 1})
+	span.SetParentSpanID([8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08})
+	span.SetKind(ptrace.SpanKindClient)
+	span.SetStartTimestamp(pcommon.NewTimestampFromTime(time.Date(2023, 4, 19, 3, 4, 5, 6, time.UTC)))
+	span.SetEndTimestamp(pcommon.NewTimestampFromTime(time.Date(2023, 4, 19, 3, 4, 6, 6, time.UTC)))
+	span.Status().SetCode(ptrace.StatusCodeError)
+	span.Status().SetMessage("Test")
+	require.NoError(t, err)
+
+	link1 := span.Links().AppendEmpty()
+	link1.SetTraceID([16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01})
+	link1.SetSpanID([8]byte{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18})
+
+	link2 := span.Links().AppendEmpty()
+	link2.SetTraceID([16]byte{0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21})
+	link2.SetSpanID([8]byte{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38})
+
+	var buf bytes.Buffer
+	err = encoder.encodeSpan(
+		encodingContext{
+			resource: resource,
+			scope:    scope,
+		},
+		span,
+		elasticsearch.Index{},
+		&buf,
+	)
+	assert.NoError(t, err)
+
+	assert.JSONEq(t, `{
+	  "@timestamp": "2023-04-19T03:04:05.000000006Z",
+	  "trace": {
+		"id": "01020304050607080807060504030201"
+	  },
+	  "span": {
+		"id": "1920212223242526",
+		"name": "client span",
+		"kind": "CLIENT",
+		"db": {
+		  "instance": "users",
+		  "statement": "SELECT * FROM users WHERE user_id=?",
+		  "type": "sql"
+		},
+		"links": [
+		  {
+			"span"  : { "id": "1112131415161718" },
+			"trace" : { "id": "01020304050607080807060504030201" }
+		  },
+		  {
+			"span"  : { "id": "3132333435363738" },
+			"trace" : { "id": "21222324252627282827262524232221" }
+		  }
+		]
+	  },
+      "parent": {
+		"id": "0102030405060708"
+	  },
+	  "cloud": {
+		"provider": "aws",
+		"service": {
+		  "name": "aws_elastic_beanstalk"
+		}
+	  },
+	  "event": {
+		"outcome": "failure"
+	  },
+	  "service": {
+		"environment": "BETA",
+		"language": {
+		  "name": "go",
+		  "version": "1.2.3"
+		},
+		"name": "some-service",
+		"node": {
+		  "name": "23"
+		},
+		"version": "env-version-1234"
+	  },
+	  "process": {
+		"parent": { "pid": "42" },
+		"title": "node",
+		"args" : ["node", "app.js"]
+	  },
+	  "client": {
+		"ip": "12.53.12.1"
+      },
+	  "source": {
+		"ip": "12.53.12.1"
+      },
+	  "faas": {
+		"id" : "arn:aws:lambda:us-east-2:123456789012:function:custom-runtime",
+		"trigger": { "type": "api-gateway" }
+	  },
+	  "http": {
+		"response": {
+		  "encoded_body_size": "http.response.encoded_body_size"
+		}
+	  }
 	}`, buf.String())
 }
 
-func TestEncodeLogECSModeAgentName(t *testing.T) {
-	tests := map[string]struct {
-		telemetrySdkName     string
-		telemetrySdkLanguage string
-		telemetryDistroName  string
-
-		expectedAgentName           string
-		expectedServiceLanguageName string
-	}{
-		"none_set": {
-			expectedAgentName:           "otlp",
-			expectedServiceLanguageName: "unknown",
-		},
-		"name_set": {
-			telemetrySdkName:            "opentelemetry",
-			expectedAgentName:           "opentelemetry",
-			expectedServiceLanguageName: "unknown",
-		},
-		"language_set": {
-			telemetrySdkLanguage:        "java",
-			expectedAgentName:           "otlp/java",
-			expectedServiceLanguageName: "java",
-		},
-		"distro_set": {
-			telemetryDistroName:         "parts-unlimited-java",
-			expectedAgentName:           "otlp/unknown/parts-unlimited-java",
-			expectedServiceLanguageName: "unknown",
-		},
-		"name_language_set": {
-			telemetrySdkName:            "opentelemetry",
-			telemetrySdkLanguage:        "java",
-			expectedAgentName:           "opentelemetry/java",
-			expectedServiceLanguageName: "java",
-		},
-		"name_distro_set": {
-			telemetrySdkName:            "opentelemetry",
-			telemetryDistroName:         "parts-unlimited-java",
-			expectedAgentName:           "opentelemetry/unknown/parts-unlimited-java",
-			expectedServiceLanguageName: "unknown",
-		},
-		"language_distro_set": {
-			telemetrySdkLanguage:        "java",
-			telemetryDistroName:         "parts-unlimited-java",
-			expectedAgentName:           "otlp/java/parts-unlimited-java",
-			expectedServiceLanguageName: "java",
-		},
-		"name_language_distro_set": {
-			telemetrySdkName:            "opentelemetry",
-			telemetrySdkLanguage:        "java",
-			telemetryDistroName:         "parts-unlimited-java",
-			expectedAgentName:           "opentelemetry/java/parts-unlimited-java",
-			expectedServiceLanguageName: "java",
-		},
-	}
-
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			resource := pcommon.NewResource()
-			scope := pcommon.NewInstrumentationScope()
-			record := plog.NewLogRecord()
-
-			if test.telemetrySdkName != "" {
-				resource.Attributes().PutStr(semconv.AttributeTelemetrySDKName, test.telemetrySdkName)
-			}
-			if test.telemetrySdkLanguage != "" {
-				resource.Attributes().PutStr(semconv.AttributeTelemetrySDKLanguage, test.telemetrySdkLanguage)
-			}
-			if test.telemetryDistroName != "" {
-				resource.Attributes().PutStr(semconv.AttributeTelemetryDistroName, test.telemetryDistroName)
-			}
-
-			timestamp := pcommon.Timestamp(1710373859123456789)
-			record.SetTimestamp(timestamp)
-
-			var buf bytes.Buffer
-			m := encodeModel{}
-			doc := m.encodeLogECSMode(resource, record, scope)
-			require.NoError(t, doc.Serialize(&buf, false, false))
-			require.JSONEq(t, fmt.Sprintf(`{
-				"@timestamp": "2024-03-13T23:50:59.123456789Z",
-				"agent.name": %q
-			}`, test.expectedAgentName), buf.String())
-		})
+func ecsModeResourceAttributes() map[string]any {
+	return map[string]any{
+		"agent.name":                  "custom-agent",
+		"agent.version":               "1.2.3",
+		"service.name":                "foo.bar",
+		"deployment.environment":      "BETA",
+		"deployment.environment.name": "BETA",
+		"service.version":             "1.1.0",
+		"service.instance.id":         "i-103de39e0a",
+		"telemetry.sdk.name":          "opentelemetry",
+		"telemetry.sdk.version":       "7.9.12",
+		"telemetry.sdk.language":      "perl",
+		"cloud.provider":              "gcp",
+		"cloud.account.id":            "19347013",
+		"cloud.region":                "us-west-1",
+		"cloud.availability_zone":     "us-west-1b",
+		"cloud.platform":              "gke",
+		"container.name":              "happy-seger",
+		"container.id":                "e69cc5d3dda",
+		"container.image.name":        "my-app",
+		"container.image.tags":        []any{"v3.4.0"},
+		"container.runtime":           "docker",
+		"host.name":                   "i-103de39e0a.gke.us-west-1b.cloud.google.com",
+		"host.hostname":               "hostname.example.com",
+		"host.id":                     "i-103de39e0a",
+		"host.type":                   "t2.medium",
+		"host.arch":                   "x86_64",
+		"process.pid":                 9833,
+		"process.command_line":        "/usr/bin/ssh -l user 10.0.0.16",
+		"process.executable.path":     "/usr/bin/ssh",
+		"process.runtime.name":        "OpenJDK Runtime Environment",
+		"process.runtime.version":     "14.0.2",
+		"os.type":                     "darwin",
+		"os.description":              "Mac OS Mojave",
+		"os.name":                     "Mac OS X",
+		"os.version":                  "10.14.1",
+		"device.id":                   "00000000-54b3-e7c7-0000-000046bffd97",
+		"device.model.identifier":     "SM-G920F",
+		"device.model.name":           "Samsung Galaxy S6",
+		"device.manufacturer":         "Samsung",
+		"k8s.namespace.name":          "default",
+		"k8s.node.name":               "node-1",
+		"k8s.pod.name":                "opentelemetry-pod-autoconf",
+		"k8s.pod.uid":                 "275ecb36-5aa8-4c2a-9c47-d8bb681b9aff",
+		"k8s.deployment.name":         "coredns",
+		"k8s.job.name":                "job.name",
+		"k8s.cronjob.name":            "cronjob.name",
+		"k8s.statefulset.name":        "statefulset.name",
+		"k8s.replicaset.name":         "replicaset.name",
+		"k8s.daemonset.name":          "daemonset.name",
+		"k8s.container.name":          "container.name",
+		"k8s.cluster.name":            "cluster.name",
+		"process.parent_pid":          "42",
+		"process.executable.name":     "node",
+		"client.address":              "12.53.12.1",
+		"source.address":              "12.53.12.1",
+		"faas.instance":               "arn:aws:lambda:us-east-2:123456789012:function:custom-runtime",
+		"faas.trigger":                "api-gateway",
 	}
 }
 
-func TestEncodeLogECSModeAgentVersion(t *testing.T) {
-	tests := map[string]struct {
-		telemetryDistroVersion string
-		telemetrySdkVersion    string
-		expectedAgentVersion   string
-	}{
-		"none_set": {
-			expectedAgentVersion: "",
-		},
-		"distro_version_set": {
-			telemetryDistroVersion: "7.9.2",
-			expectedAgentVersion:   "7.9.2",
-		},
-		"sdk_version_set": {
-			telemetrySdkVersion:  "8.10.3",
-			expectedAgentVersion: "8.10.3",
-		},
-		"both_set": {
-			telemetryDistroVersion: "7.9.2",
-			telemetrySdkVersion:    "8.10.3",
-			expectedAgentVersion:   "7.9.2",
-		},
-	}
-
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			resource := pcommon.NewResource()
-			scope := pcommon.NewInstrumentationScope()
-			record := plog.NewLogRecord()
-
-			if test.telemetryDistroVersion != "" {
-				resource.Attributes().PutStr(semconv.AttributeTelemetryDistroVersion, test.telemetryDistroVersion)
-			}
-			if test.telemetrySdkVersion != "" {
-				resource.Attributes().PutStr(semconv.AttributeTelemetrySDKVersion, test.telemetrySdkVersion)
-			}
-
-			timestamp := pcommon.Timestamp(1710373859123456789)
-			record.SetTimestamp(timestamp)
-
-			var buf bytes.Buffer
-			m := encodeModel{}
-			doc := m.encodeLogECSMode(resource, record, scope)
-			require.NoError(t, doc.Serialize(&buf, false, false))
-
-			if test.expectedAgentVersion == "" {
-				require.JSONEq(t, `{
-					"@timestamp": "2024-03-13T23:50:59.123456789Z",
-					"agent.name": "otlp"
-				}`, buf.String())
-			} else {
-				require.JSONEq(t, fmt.Sprintf(`{
-					"@timestamp": "2024-03-13T23:50:59.123456789Z",
-					"agent.name": "otlp",
-					"agent.version": %q
-				}`, test.expectedAgentVersion), buf.String())
-			}
-		})
-	}
+func ecsModeResource(tb testing.TB) pcommon.Resource {
+	resource := pcommon.NewResource()
+	require.NoError(tb, resource.Attributes().FromRaw(ecsModeResourceAttributes()))
+	return resource
 }
 
-func TestEncodeLogECSModeHostOSType(t *testing.T) {
-	tests := map[string]struct {
-		osType string
-		osName string
+func TestEncodeLogECSMode(t *testing.T) {
+	logs := plog.NewLogs()
+	resource := logs.ResourceLogs().AppendEmpty().Resource()
+	err := resource.Attributes().FromRaw(ecsModeResourceAttributes())
+	require.NoError(t, err)
 
-		expectedHostOsName     string
-		expectedHostOsType     string
-		expectedHostOsPlatform string
-	}{
-		"none_set": {
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "", // should not be set
-			expectedHostOsPlatform: "", // should not be set
+	scope := pcommon.NewInstrumentationScope()
+
+	record := plog.NewLogRecord()
+	err = record.Attributes().FromRaw(map[string]any{
+		"event.name":              "user-password-change",
+		"http.response.body.size": 1024,
+	})
+	require.NoError(t, err)
+	observedTimestamp := pcommon.Timestamp(1710273641123456789)
+	record.SetObservedTimestamp(observedTimestamp)
+	logs.MarkReadOnly()
+
+	var buf bytes.Buffer
+	encoder, _ := newEncoder(MappingECS)
+	err = encoder.encodeLog(encodingContext{
+		resource: resource,
+		scope:    scope,
+	}, record, elasticsearch.Index{}, &buf)
+	require.NoError(t, err)
+
+	require.JSONEq(t, `{
+		"@timestamp": "2024-03-12T20:00:41.123456789Z",
+		"agent": {
+		  "name": "custom-agent",
+		  "version": "1.2.3"
 		},
-		"type_windows": {
-			osType:                 "windows",
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "windows",
-			expectedHostOsPlatform: "windows",
+		"cloud": {
+		  "provider": "gcp",
+		  "account": {"id": "19347013"},
+		  "region": "us-west-1",
+		  "availability_zone": "us-west-1b",
+		  "service": {"name": "gke"}
 		},
-		"type_linux": {
-			osType:                 "linux",
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "linux",
-			expectedHostOsPlatform: "linux",
+		"container": {
+		  "name": "happy-seger",
+		  "id": "e69cc5d3dda",
+		  "image": {
+		    "name": "my-app",
+		    "tag": ["v3.4.0"]
+		  },
+		  "runtime": "docker"
 		},
-		"type_darwin": {
-			osType:                 "darwin",
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "macos",
-			expectedHostOsPlatform: "darwin",
+		"host": {
+		  "hostname": "hostname.example.com",
+		  "name": "i-103de39e0a.gke.us-west-1b.cloud.google.com",
+		  "id": "i-103de39e0a",
+		  "type": "t2.medium",
+		  "architecture": "x86_64",
+		  "os": {
+		    "platform": "darwin",
+		    "full": "Mac OS Mojave",
+		    "name": "Mac OS X",
+		    "version": "10.14.1"
+		  }
 		},
-		"type_aix": {
-			osType:                 "aix",
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "unix",
-			expectedHostOsPlatform: "aix",
+		"process": {
+		  "pid": 9833,
+		  "args": "/usr/bin/ssh -l user 10.0.0.16",
+		  "executable": "/usr/bin/ssh",
+          "parent": { "pid": "42" },
+		  "title": "node"
 		},
-		"type_hpux": {
-			osType:                 "hpux",
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "unix",
-			expectedHostOsPlatform: "hpux",
+		"service": {
+		  "name": "foo.bar",
+		  "environment": "BETA",
+		  "language": {
+		    "name": "perl",
+		    "version": "7.9.12"
+		  },
+		  "version": "1.1.0",
+		  "node": {"name": "i-103de39e0a"},
+		  "runtime": {
+		    "name": "OpenJDK Runtime Environment",
+		    "version": "14.0.2"
+		  }
 		},
-		"type_solaris": {
-			osType:                 "solaris",
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "unix",
-			expectedHostOsPlatform: "solaris",
+		"device": {
+		  "id": "00000000-54b3-e7c7-0000-000046bffd97",
+		  "model": {
+		    "identifier": "SM-G920F",
+		    "name": "Samsung Galaxy S6"
+		  },
+		  "manufacturer": "Samsung"
 		},
-		"type_unknown": {
-			osType:                 "unknown",
-			expectedHostOsName:     "", // should not be set
-			expectedHostOsType:     "", // should not be set
-			expectedHostOsPlatform: "unknown",
+		"event": {"action": "user-password-change"},
+		"http": { "response": {"encoded_body_size": 1024 }} ,
+		"kubernetes": {
+		  "namespace": "default",
+		  "node": {"name": "node-1"},
+		  "pod": {
+		    "name": "opentelemetry-pod-autoconf",
+		    "uid": "275ecb36-5aa8-4c2a-9c47-d8bb681b9aff"
+		  },
+		  "deployment": {"name": "coredns"},
+		  "job": {"name": "job.name"},
+		  "cronjob": {"name": "cronjob.name"},
+		  "statefulset": {"name": "statefulset.name"},
+		  "replicaset": {"name": "replicaset.name"},
+		  "daemonset": {"name": "daemonset.name"},
+		  "container": {"name": "container.name"}
 		},
-		"name_android": {
-			osName:                 "Android",
-			expectedHostOsName:     "Android",
-			expectedHostOsType:     "android",
-			expectedHostOsPlatform: "", // should not be set
+		"orchestrator": {"cluster": {"name": "cluster.name"}},
+        "client": {
+			"ip": "12.53.12.1"
 		},
-		"name_ios": {
-			osName:                 "iOS",
-			expectedHostOsName:     "iOS",
-			expectedHostOsType:     "ios",
-			expectedHostOsPlatform: "", // should not be set
+        "source": {
+			"ip": "12.53.12.1"
 		},
+        "faas": {
+		    "id" : "arn:aws:lambda:us-east-2:123456789012:function:custom-runtime",
+		     "trigger": { "type": "api-gateway" }
+	  }
+	}`, buf.String())
+}
+
+func TestEncodeECSMode_PooledDocumentMatchesUnpooled(t *testing.T) {
+	encoder, err := newEncoder(MappingECS)
+	require.NoError(t, err)
+	idx := elasticsearch.Index{}
+	ts := pcommon.Timestamp(1710273641123456789)
+
+	resource := pcommon.NewResource()
+	require.NoError(t, resource.Attributes().PutEmptySlice("items").FromRaw([]any{
+		map[string]any{
+			"a":   int64(1),
+			"a.b": "nested",
+		},
+	}))
+	scope := pcommon.NewInstrumentationScope()
+
+	encodeTwo := func(ec encodingContext) ([]string, error) {
+		docs := make([]string, 2)
+		for i := range docs {
+			rec := plog.NewLogRecord()
+			rec.SetObservedTimestamp(ts)
+			rec.Attributes().PutInt("n", int64(i))
+			var buf bytes.Buffer
+			if encodeErr := encoder.encodeLog(ec, rec, idx, &buf); encodeErr != nil {
+				return nil, encodeErr
+			}
+			docs[i] = buf.String()
+		}
+		return docs, nil
 	}
 
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			resource := pcommon.NewResource()
-			scope := pcommon.NewInstrumentationScope()
-			record := plog.NewLogRecord()
-
-			if test.osType != "" {
-				resource.Attributes().PutStr(semconv.AttributeOSType, test.osType)
-			}
-			if test.osName != "" {
-				resource.Attributes().PutStr(semconv.AttributeOSName, test.osName)
-			}
-
-			timestamp := pcommon.Timestamp(1710373859123456789)
-			record.SetTimestamp(timestamp)
-
-			var buf bytes.Buffer
-			m := encodeModel{}
-			doc := m.encodeLogECSMode(resource, record, scope)
-			require.NoError(t, doc.Serialize(&buf, false, false))
-
-			expectedJSON := `{"@timestamp":"2024-03-13T23:50:59.123456789Z", "agent.name":"otlp"`
-			if test.expectedHostOsName != "" {
-				expectedJSON += `, "host.os.name":` + strconv.Quote(test.expectedHostOsName)
-			}
-			if test.expectedHostOsType != "" {
-				expectedJSON += `, "host.os.type":` + strconv.Quote(test.expectedHostOsType)
-			}
-			if test.expectedHostOsPlatform != "" {
-				expectedJSON += `, "host.os.platform":` + strconv.Quote(test.expectedHostOsPlatform)
-			}
-			expectedJSON += "}"
-			require.JSONEq(t, expectedJSON, buf.String())
-		})
+	got, err := encodeTwo(encodingContext{resource: resource, scope: scope, ecsDoc: &objmodel.Document{}})
+	require.NoError(t, err)
+	want, err := encodeTwo(encodingContext{resource: resource, scope: scope})
+	require.NoError(t, err)
+	require.Len(t, got, len(want))
+	for i := range got {
+		require.JSONEq(t, want[i], got[i])
 	}
 }
 
@@ -724,6 +1017,9 @@ func TestEncodeLogECSModeTimestamps(t *testing.T) {
 			scope := pcommon.NewInstrumentationScope()
 			record := plog.NewLogRecord()
 
+			resource.Attributes().PutStr("agent.name", "custom-agent")
+			resource.Attributes().PutStr("agent.version", "1.2.3")
+
 			if test.timeUnixNano > 0 {
 				record.SetTimestamp(pcommon.Timestamp(test.timeUnixNano))
 			}
@@ -732,12 +1028,15 @@ func TestEncodeLogECSModeTimestamps(t *testing.T) {
 			}
 
 			var buf bytes.Buffer
-			m := encodeModel{}
-			doc := m.encodeLogECSMode(resource, record, scope)
-			require.NoError(t, doc.Serialize(&buf, false, false))
+			encoder, _ := newEncoder(MappingECS)
+			err := encoder.encodeLog(
+				encodingContext{resource: resource, scope: scope},
+				record, elasticsearch.Index{}, &buf,
+			)
+			require.NoError(t, err)
 
 			require.JSONEq(t, fmt.Sprintf(
-				`{"@timestamp":%q,"agent.name":"otlp"}`, test.expectedTimestamp,
+				`{"@timestamp":%q,"agent":{"name":"custom-agent","version":"1.2.3"}}`, test.expectedTimestamp,
 			), buf.String())
 		})
 	}
@@ -746,14 +1045,14 @@ func TestEncodeLogECSModeTimestamps(t *testing.T) {
 func TestMapLogAttributesToECS(t *testing.T) {
 	tests := map[string]struct {
 		attrs         func() pcommon.Map
-		conversionMap map[string]string
+		conversionMap map[string]conversionEntry
 		preserveMap   map[string]bool
 		expectedDoc   func() objmodel.Document
 	}{
 		"no_attrs": {
 			attrs: pcommon.NewMap,
-			conversionMap: map[string]string{
-				"foo.bar": "baz",
+			conversionMap: map[string]conversionEntry{
+				"foo.bar": {to: "baz"},
 			},
 			expectedDoc: func() objmodel.Document {
 				return objmodel.Document{}
@@ -777,7 +1076,7 @@ func TestMapLogAttributesToECS(t *testing.T) {
 				m.PutStr("foo.bar", "baz")
 				return m
 			},
-			conversionMap: map[string]string{},
+			conversionMap: map[string]conversionEntry{},
 			expectedDoc: func() objmodel.Document {
 				d := objmodel.Document{}
 				d.AddString("foo.bar", "baz")
@@ -791,9 +1090,9 @@ func TestMapLogAttributesToECS(t *testing.T) {
 				m.PutInt("qux", 17)
 				return m
 			},
-			conversionMap: map[string]string{
-				"foo.bar": "bar.qux",
-				"qux":     "foo",
+			conversionMap: map[string]conversionEntry{
+				"foo.bar": {to: "bar.qux"},
+				"qux":     {to: "foo"},
 			},
 			expectedDoc: func() objmodel.Document {
 				d := objmodel.Document{}
@@ -809,8 +1108,8 @@ func TestMapLogAttributesToECS(t *testing.T) {
 				m.PutInt("qux", 17)
 				return m
 			},
-			conversionMap: map[string]string{
-				"foo.bar": "bar.qux",
+			conversionMap: map[string]conversionEntry{
+				"foo.bar": {to: "bar.qux"},
 			},
 			expectedDoc: func() objmodel.Document {
 				d := objmodel.Document{}
@@ -826,8 +1125,8 @@ func TestMapLogAttributesToECS(t *testing.T) {
 				m.PutInt("qux", 17)
 				return m
 			},
-			conversionMap: map[string]string{
-				"baz": "qux",
+			conversionMap: map[string]conversionEntry{
+				"baz": {to: "qux"},
 			},
 			expectedDoc: func() objmodel.Document {
 				d := objmodel.Document{}
@@ -842,9 +1141,9 @@ func TestMapLogAttributesToECS(t *testing.T) {
 				m.PutStr("foo.bar", "baz")
 				return m
 			},
-			conversionMap: map[string]string{
-				"foo.bar": "bar.qux",
-				"qux":     "foo",
+			conversionMap: map[string]conversionEntry{
+				"foo.bar": {to: "bar.qux"},
+				"qux":     {to: "foo"},
 			},
 			expectedDoc: func() objmodel.Document {
 				d := objmodel.Document{}
@@ -858,11 +1157,9 @@ func TestMapLogAttributesToECS(t *testing.T) {
 				m.PutStr("foo.bar", "baz")
 				return m
 			},
-			conversionMap: map[string]string{
-				"foo.bar": "bar.qux",
-				"qux":     "foo",
-			}, preserveMap: map[string]bool{
-				"foo.bar": true,
+			conversionMap: map[string]conversionEntry{
+				"foo.bar": {to: "bar.qux", preserveOriginal: true},
+				"qux":     {to: "foo"},
 			},
 			expectedDoc: func() objmodel.Document {
 				d := objmodel.Document{}
@@ -876,7 +1173,7 @@ func TestMapLogAttributesToECS(t *testing.T) {
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			var doc objmodel.Document
-			encodeAttributesECSMode(&doc, test.attrs(), test.conversionMap, test.preserveMap)
+			encodeAttributesECSMode(&doc, test.attrs(), test.conversionMap)
 
 			expectedDoc := test.expectedDoc()
 			require.Equal(t, expectedDoc, doc)
@@ -884,49 +1181,84 @@ func TestMapLogAttributesToECS(t *testing.T) {
 	}
 }
 
-// JSON serializable structs for OTel test convenience
-type OTelRecord struct {
-	TraceID                OTelTraceID          `json:"trace_id"`
-	SpanID                 OTelSpanID           `json:"span_id"`
-	Timestamp              time.Time            `json:"@timestamp"`
-	ObservedTimestamp      time.Time            `json:"observed_timestamp"`
-	TraceFlags             uint32               `json:"trace_flags"`
-	SeverityNumber         int32                `json:"severity_number"`
-	SeverityText           string               `json:"severity_text"`
-	Attributes             map[string]any       `json:"attributes"`
-	DroppedAttributesCount uint32               `json:"dropped_attrbutes_count"`
-	Scope                  OTelScope            `json:"scope"`
-	Resource               OTelResource         `json:"resource"`
-	Datastream             OTelRecordDatastream `json:"data_stream"`
+func TestEncodeLogECSModeKnownFieldConflict(t *testing.T) {
+	t.Run("protected_field_wins_over_nested_attributes", func(t *testing.T) {
+		logs := plog.NewLogs()
+		resource := logs.ResourceLogs().AppendEmpty().Resource()
+		err := resource.Attributes().FromRaw(map[string]any{
+			"service.name":            "test-service",
+			"process.executable.path": "/usr/bin/ssh",
+		})
+		require.NoError(t, err)
+
+		scope := pcommon.NewInstrumentationScope()
+		record := plog.NewLogRecord()
+		err = record.Attributes().FromRaw(map[string]any{
+			"process.executable.name":    "ssh",
+			"process.executable.foo":     "bar",
+			"process.executable.foo.bar": "baz",
+		})
+		require.NoError(t, err)
+
+		record.SetObservedTimestamp(pcommon.Timestamp(1710273641123456789))
+		logs.MarkReadOnly()
+
+		var buf bytes.Buffer
+		encoder, _ := newEncoder(MappingECS)
+		err = encoder.encodeLog(
+			encodingContext{resource: resource, scope: scope},
+			record, elasticsearch.Index{}, &buf,
+		)
+		require.NoError(t, err)
+
+		// process.executable should be string "/usr/bin/ssh", not an object
+		// any other fields under process.executable should be ignored
+		output := buf.String()
+		assert.Equal(t, "/usr/bin/ssh", gjson.Get(output, "process.executable").String())
+	})
 }
 
-type OTelRecordDatastream struct {
+// JSON serializable structs for OTel test convenience
+type oTelRecord struct {
+	TraceID                oTelTraceID          `json:"trace_id"`
+	SpanID                 oTelSpanID           `json:"span_id"`
+	SeverityNumber         int32                `json:"severity_number"`
+	SeverityText           string               `json:"severity_text"`
+	EventName              string               `json:"event_name"`
+	Attributes             map[string]any       `json:"attributes"`
+	DroppedAttributesCount uint32               `json:"dropped_attributes_count"`
+	Scope                  oTelScope            `json:"scope"`
+	Resource               oTelResource         `json:"resource"`
+	Datastream             oTelRecordDatastream `json:"data_stream"`
+}
+
+type oTelRecordDatastream struct {
 	Dataset   string `json:"dataset"`
 	Namespace string `json:"namespace"`
 	Type      string `json:"type"`
 }
 
-type OTelScope struct {
+type oTelScope struct {
 	Name                   string         `json:"name"`
 	Version                string         `json:"version"`
 	Attributes             map[string]any `json:"attributes"`
-	DroppedAttributesCount uint32         `json:"dropped_attrbutes_count"`
-	Schema                 string         `json:"schema"`
+	DroppedAttributesCount uint32         `json:"dropped_attributes_count"`
+	SchemaURL              string         `json:"schema_url"`
 }
 
-type OTelResource struct {
+type oTelResource struct {
 	Attributes             map[string]any `json:"attributes"`
-	DroppedAttributesCount uint32         `json:"dropped_attrbutes_count"`
-	Schema                 string         `json:"schema"`
+	DroppedAttributesCount uint32         `json:"dropped_attributes_count"`
+	SchemaURL              string         `json:"schema_url"`
 }
 
-type OTelSpanID pcommon.SpanID
+type oTelSpanID pcommon.SpanID
 
-func (o OTelSpanID) MarshalJSON() ([]byte, error) {
+func (oTelSpanID) MarshalJSON() ([]byte, error) {
 	return nil, nil
 }
 
-func (o *OTelSpanID) UnmarshalJSON(data []byte) error {
+func (o *oTelSpanID) UnmarshalJSON(data []byte) error {
 	b, err := decodeOTelID(data)
 	if err != nil {
 		return err
@@ -935,13 +1267,13 @@ func (o *OTelSpanID) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type OTelTraceID pcommon.TraceID
+type oTelTraceID pcommon.TraceID
 
-func (o OTelTraceID) MarshalJSON() ([]byte, error) {
+func (oTelTraceID) MarshalJSON() ([]byte, error) {
 	return nil, nil
 }
 
-func (o *OTelTraceID) UnmarshalJSON(data []byte) error {
+func (o *oTelTraceID) UnmarshalJSON(data []byte) error {
 	b, err := decodeOTelID(data)
 	if err != nil {
 		return err
@@ -960,26 +1292,29 @@ func decodeOTelID(data []byte) ([]byte, error) {
 }
 
 func TestEncodeLogOtelMode(t *testing.T) {
+	randomString := strings.Repeat("abcdefghijklmnopqrstuvwxyz0123456789", 10)
+	maxLenNamespace := maxDataStreamBytes - len(disallowedNamespaceRunes)
+	maxLenDataset := maxDataStreamBytes - len(disallowedDatasetRunes) - len(".otel")
 
 	tests := []struct {
 		name   string
-		rec    OTelRecord
-		wantFn func(OTelRecord) OTelRecord // Allows each test to customized the expectations from the original test record data
+		rec    oTelRecord
+		wantFn func(oTelRecord) oTelRecord // Allows each test to customized the expectations from the original test record data
 	}{
 		{
 			name: "default", // Expecting default data_stream values
 			rec:  buildOTelRecordTestData(t, nil),
-			wantFn: func(or OTelRecord) OTelRecord {
+			wantFn: func(or oTelRecord) oTelRecord {
 				return assignDatastreamData(or)
 			},
 		},
 		{
 			name: "custom dataset",
-			rec: buildOTelRecordTestData(t, func(or OTelRecord) OTelRecord {
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
 				or.Attributes["data_stream.dataset"] = "custom"
 				return or
 			}),
-			wantFn: func(or OTelRecord) OTelRecord {
+			wantFn: func(or oTelRecord) oTelRecord {
 				// Datastream attributes are expected to be deleted from under the attributes
 				deleteDatasetAttributes(or)
 				return assignDatastreamData(or, "", "custom.otel")
@@ -987,77 +1322,122 @@ func TestEncodeLogOtelMode(t *testing.T) {
 		},
 		{
 			name: "custom dataset with otel suffix",
-			rec: buildOTelRecordTestData(t, func(or OTelRecord) OTelRecord {
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
 				or.Attributes["data_stream.dataset"] = "custom.otel"
 				return or
 			}),
-			wantFn: func(or OTelRecord) OTelRecord {
+			wantFn: func(or oTelRecord) oTelRecord {
 				deleteDatasetAttributes(or)
 				return assignDatastreamData(or, "", "custom.otel.otel")
 			},
 		},
 		{
 			name: "custom dataset/namespace",
-			rec: buildOTelRecordTestData(t, func(or OTelRecord) OTelRecord {
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
 				or.Attributes["data_stream.dataset"] = "customds"
 				or.Attributes["data_stream.namespace"] = "customns"
 				return or
 			}),
-			wantFn: func(or OTelRecord) OTelRecord {
+			wantFn: func(or oTelRecord) oTelRecord {
 				deleteDatasetAttributes(or)
 				return assignDatastreamData(or, "", "customds.otel", "customns")
 			},
 		},
 		{
 			name: "dataset attributes priority",
-			rec: buildOTelRecordTestData(t, func(or OTelRecord) OTelRecord {
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
 				or.Attributes["data_stream.dataset"] = "first"
 				or.Scope.Attributes["data_stream.dataset"] = "second"
 				or.Resource.Attributes["data_stream.dataset"] = "third"
 				return or
 			}),
-			wantFn: func(or OTelRecord) OTelRecord {
+			wantFn: func(or oTelRecord) oTelRecord {
 				deleteDatasetAttributes(or)
 				return assignDatastreamData(or, "", "first.otel")
 			},
 		},
 		{
 			name: "dataset scope attribute priority",
-			rec: buildOTelRecordTestData(t, func(or OTelRecord) OTelRecord {
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
 				or.Scope.Attributes["data_stream.dataset"] = "second"
 				or.Resource.Attributes["data_stream.dataset"] = "third"
 				return or
 			}),
-			wantFn: func(or OTelRecord) OTelRecord {
+			wantFn: func(or oTelRecord) oTelRecord {
 				deleteDatasetAttributes(or)
 				return assignDatastreamData(or, "", "second.otel")
 			},
 		},
 		{
 			name: "dataset resource attribute priority",
-			rec: buildOTelRecordTestData(t, func(or OTelRecord) OTelRecord {
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
 				or.Resource.Attributes["data_stream.dataset"] = "third"
 				return or
 			}),
-			wantFn: func(or OTelRecord) OTelRecord {
+			wantFn: func(or oTelRecord) oTelRecord {
 				deleteDatasetAttributes(or)
 				return assignDatastreamData(or, "", "third.otel")
 			},
 		},
+		{
+			name: "sanitize dataset/namespace",
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
+				or.Attributes["data_stream.dataset"] = disallowedDatasetRunes + randomString
+				or.Attributes["data_stream.namespace"] = disallowedNamespaceRunes + randomString
+				return or
+			}),
+			wantFn: func(or oTelRecord) oTelRecord {
+				deleteDatasetAttributes(or)
+				ds := strings.Repeat("_", len(disallowedDatasetRunes)) + randomString[:maxLenDataset] + ".otel"
+				ns := strings.Repeat("_", len(disallowedNamespaceRunes)) + randomString[:maxLenNamespace]
+				return assignDatastreamData(or, "", ds, ns)
+			},
+		},
+		{
+			name: "event_name from attributes.event.name",
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
+				or.Attributes["event.name"] = "foo"
+				or.EventName = ""
+				return or
+			}),
+			wantFn: func(or oTelRecord) oTelRecord {
+				or.EventName = "foo"
+				return assignDatastreamData(or)
+			},
+		},
+		{
+			name: "event_name takes precedent over attributes.event.name",
+			rec: buildOTelRecordTestData(t, func(or oTelRecord) oTelRecord {
+				or.Attributes["event.name"] = "foo"
+				or.EventName = "bar"
+				return or
+			}),
+			wantFn: func(or oTelRecord) oTelRecord {
+				or.EventName = "bar"
+				return assignDatastreamData(or)
+			},
+		},
 	}
 
-	m := encodeModel{
-		dedot: true, // default
-		mode:  MappingOTel,
-	}
+	encoder, _ := newEncoder(MappingOTel)
 
 	for _, tc := range tests {
 		record, scope, resource := createTestOTelLogRecord(t, tc.rec)
+		router := newDocumentRouter(MappingOTel, "", &Config{})
 
-		// This sets the data_stream values default or derived from the record/scope/resources
-		routeLogRecord(record, scope, resource, "", true)
+		idx, err := router.routeLogRecord(resource, scope, record.Attributes())
+		require.NoError(t, err)
 
-		b, err := m.encodeLog(resource, tc.rec.Resource.Schema, record, scope, tc.rec.Scope.Schema)
+		var buf bytes.Buffer
+		err = encoder.encodeLog(
+			encodingContext{
+				resource:          resource,
+				resourceSchemaURL: tc.rec.Resource.SchemaURL,
+				scope:             scope,
+				scopeSchemaURL:    tc.rec.Scope.SchemaURL,
+			},
+			record, idx, &buf,
+		)
 		require.NoError(t, err)
 
 		want := tc.rec
@@ -1065,8 +1445,8 @@ func TestEncodeLogOtelMode(t *testing.T) {
 			want = tc.wantFn(want)
 		}
 
-		var got OTelRecord
-		err = json.Unmarshal(b, &got)
+		var got oTelRecord
+		err = json.Unmarshal(buf.Bytes(), &got)
 
 		require.NoError(t, err)
 
@@ -1075,17 +1455,15 @@ func TestEncodeLogOtelMode(t *testing.T) {
 }
 
 // helper function that creates the OTel LogRecord from the test structure
-func createTestOTelLogRecord(t *testing.T, rec OTelRecord) (plog.LogRecord, pcommon.InstrumentationScope, pcommon.Resource) {
+func createTestOTelLogRecord(t *testing.T, rec oTelRecord) (plog.LogRecord, pcommon.InstrumentationScope, pcommon.Resource) {
 	record := plog.NewLogRecord()
-	record.SetTimestamp(pcommon.Timestamp(uint64(rec.Timestamp.UnixNano())))
-	record.SetObservedTimestamp(pcommon.Timestamp(uint64(rec.ObservedTimestamp.UnixNano())))
 
 	record.SetTraceID(pcommon.TraceID(rec.TraceID))
 	record.SetSpanID(pcommon.SpanID(rec.SpanID))
-	record.SetFlags(plog.LogRecordFlags(rec.TraceFlags))
 	record.SetSeverityNumber(plog.SeverityNumber(rec.SeverityNumber))
 	record.SetSeverityText(rec.SeverityText)
 	record.SetDroppedAttributesCount(rec.DroppedAttributesCount)
+	record.SetEventName(rec.EventName)
 
 	err := record.Attributes().FromRaw(rec.Attributes)
 	require.NoError(t, err)
@@ -1105,14 +1483,14 @@ func createTestOTelLogRecord(t *testing.T, rec OTelRecord) (plog.LogRecord, pcom
 	return record, scope, resource
 }
 
-func buildOTelRecordTestData(t *testing.T, fn func(OTelRecord) OTelRecord) OTelRecord {
-
+func buildOTelRecordTestData(t *testing.T, fn func(oTelRecord) oTelRecord) oTelRecord {
 	s := `{
     "@timestamp": "2024-03-12T20:00:41.123456780Z",
     "attributes": {
         "event.name": "user-password-change",
         "foo.some": "bar"
     },
+    "event_name": "user-password-change",
     "dropped_attributes_count": 1,
     "observed_timestamp": "2024-03-12T20:00:41.123456789Z",
     "resource": {
@@ -1136,21 +1514,19 @@ func buildOTelRecordTestData(t *testing.T, fn func(OTelRecord) OTelRecord) OTelR
     "severity_number": 17,
     "severity_text": "ERROR",
     "span_id": "0102030405060708",
-    "trace_flags": 1234,
     "trace_id": "01020304050607080900010203040506"
 }`
 
-	var record OTelRecord
+	var record oTelRecord
 	err := json.Unmarshal([]byte(s), &record)
 	assert.NoError(t, err)
 	if fn != nil {
 		record = fn(record)
 	}
 	return record
-
 }
 
-func deleteDatasetAttributes(or OTelRecord) {
+func deleteDatasetAttributes(or oTelRecord) {
 	deleteDatasetAttributesFromMap(or.Attributes)
 	deleteDatasetAttributesFromMap(or.Scope.Attributes)
 	deleteDatasetAttributesFromMap(or.Resource.Attributes)
@@ -1162,8 +1538,8 @@ func deleteDatasetAttributesFromMap(m map[string]any) {
 	delete(m, "data_stream.type")
 }
 
-func assignDatastreamData(or OTelRecord, a ...string) OTelRecord {
-	r := OTelRecordDatastream{
+func assignDatastreamData(or oTelRecord, a ...string) oTelRecord {
+	r := oTelRecordDatastream{
 		Dataset:   "generic.otel",
 		Namespace: "default",
 		Type:      "logs",
@@ -1187,13 +1563,18 @@ func assignDatastreamData(or OTelRecord, a ...string) OTelRecord {
 func TestEncodeLogScalarObjectConflict(t *testing.T) {
 	// If there is an attribute named "foo", and another called "foo.bar",
 	// then "foo" will be renamed to "foo.value".
-	model := &encodeModel{}
+	encoder, _ := newEncoder(MappingNone)
 	td := mockResourceLogs()
 	td.ScopeLogs().At(0).LogRecords().At(0).Attributes().PutStr("foo", "scalar")
 	td.ScopeLogs().At(0).LogRecords().At(0).Attributes().PutStr("foo.bar", "baz")
-	encoded, err := model.encodeLog(td.Resource(), "", td.ScopeLogs().At(0).LogRecords().At(0), td.ScopeLogs().At(0).Scope(), "")
+	var buf bytes.Buffer
+	err := encoder.encodeLog(
+		encodingContext{resource: td.Resource(), scope: td.ScopeLogs().At(0).Scope()},
+		td.ScopeLogs().At(0).LogRecords().At(0), elasticsearch.Index{}, &buf,
+	)
 	assert.NoError(t, err)
 
+	encoded := buf.Bytes()
 	assert.True(t, gjson.ValidBytes(encoded))
 	assert.False(t, gjson.GetBytes(encoded, "Attributes\\.foo").Exists())
 	fooValue := gjson.GetBytes(encoded, "Attributes\\.foo\\.value")
@@ -1203,10 +1584,331 @@ func TestEncodeLogScalarObjectConflict(t *testing.T) {
 
 	// If there is an attribute named "foo.value", then "foo" would be omitted rather than renamed.
 	td.ScopeLogs().At(0).LogRecords().At(0).Attributes().PutStr("foo.value", "foovalue")
-	encoded, err = model.encodeLog(td.Resource(), "", td.ScopeLogs().At(0).LogRecords().At(0), td.ScopeLogs().At(0).Scope(), "")
+	buf = bytes.Buffer{}
+	err = encoder.encodeLog(
+		encodingContext{resource: td.Resource(), scope: td.ScopeLogs().At(0).Scope()},
+		td.ScopeLogs().At(0).LogRecords().At(0), elasticsearch.Index{}, &buf,
+	)
 	assert.NoError(t, err)
 
+	encoded = buf.Bytes()
 	assert.False(t, gjson.GetBytes(encoded, "Attributes\\.foo").Exists())
 	fooValue = gjson.GetBytes(encoded, "Attributes\\.foo\\.value")
 	assert.Equal(t, "foovalue", fooValue.Str)
+}
+
+func TestEncodeLogBodyMapMode(t *testing.T) {
+	// craft a log record with a body map
+	logs := plog.NewLogs()
+	resourceLogs := logs.ResourceLogs().AppendEmpty()
+	scopeLogs := resourceLogs.ScopeLogs().AppendEmpty()
+	logRecords := scopeLogs.LogRecords()
+	observedTimestamp := pcommon.Timestamp(time.Now().UnixNano())
+
+	logRecord := logRecords.AppendEmpty()
+	logRecord.SetObservedTimestamp(observedTimestamp)
+
+	bodyMap := pcommon.NewMap()
+	bodyMap.PutStr("@timestamp", "2024-03-12T20:00:41.123456789Z")
+	bodyMap.PutInt("id", 1)
+	bodyMap.PutStr("key", "value")
+	bodyMap.PutStr("key.a", "a")
+	bodyMap.PutStr("key.a.b", "b")
+	bodyMap.PutDouble("pi", 3.14)
+	bodyMap.CopyTo(logRecord.Body().SetEmptyMap())
+
+	encoder, _ := newEncoder(MappingBodyMap)
+	var buf bytes.Buffer
+	err := encoder.encodeLog(
+		encodingContext{resource: resourceLogs.Resource(), scope: scopeLogs.Scope()},
+		logRecord, elasticsearch.Index{}, &buf,
+	)
+	require.NoError(t, err)
+
+	require.JSONEq(t, `{
+		"@timestamp":                 "2024-03-12T20:00:41.123456789Z",
+		"id":                         1,
+		"key":                        "value",
+		"key.a":                      "a",
+		"key.a.b":                    "b",
+		"pi":                         3.14
+	}`, buf.String())
+
+	// invalid body map
+	logRecord.Body().SetEmptySlice()
+	err = encoder.encodeLog(
+		encodingContext{resource: resourceLogs.Resource(), scope: scopeLogs.Scope()},
+		logRecord, elasticsearch.Index{}, &buf,
+	)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrInvalidTypeForBodyMapMode)
+}
+
+// TestECSSpanEventEncoder asserts the correct ECS document shape produced by encodeSpanEvent
+// for all combinations of (exception / non-exception) × (transaction parent / span parent).
+func TestECSSpanEventEncoder(t *testing.T) {
+	const (
+		traceID = "01020304050607080102030405060708"
+		txnID   = "0102030405060708"
+	)
+	commonTraceID := [16]byte{
+		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+	}
+
+	tests := []struct {
+		name          string
+		resourceAttrs func(pcommon.Map)
+		scopeAttrs    func(pcommon.Map) // nil = no scope attrs
+		spanSpanID    [8]byte
+		spanAttrs     func(pcommon.Map) // nil = no extra span attrs
+		eventName     string
+		eventAttrs    func(pcommon.Map)
+		wantDataset   string
+		wantNamespace string
+		checkBody     func(t *testing.T, body string)
+	}{
+		{
+			name: "exception_with_transaction_parent",
+			resourceAttrs: func(m pcommon.Map) {
+				m.PutStr("service.name", "my-service")
+				m.PutStr("deployment.environment.name", "production")
+			},
+			spanSpanID: [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+			spanAttrs: func(m pcommon.Map) {
+				// The elasticapmprocessor sets transaction.id on transaction spans.
+				m.PutStr("transaction.id", txnID)
+			},
+			eventName: "exception",
+			eventAttrs: func(m pcommon.Map) {
+				m.PutStr("exception.type", "java.lang.NullPointerException")
+				m.PutStr("exception.message", "null pointer")
+				m.PutStr("exception.stacktrace", "at com.example.Foo.bar(Foo.java:42)")
+				m.PutBool("exception.escaped", false)
+				// Processor-set attributes.
+				m.PutStr("error.id", "abcdef1234567890abcdef1234567890")
+				m.PutBool("error.exception.handled", true)
+				m.PutStr("error.grouping_key", "abcdef1234567890")
+				m.PutStr("error.grouping_name", "null pointer")
+				m.PutStr("processor.event", "error")
+				m.PutBool("transaction.sampled", true)
+				m.PutStr("transaction.type", "request")
+				m.PutInt("timestamp.us", 1000000)
+				m.PutStr("data_stream.type", "traces")
+				m.PutStr("data_stream.dataset", "apm.error")
+				m.PutStr("data_stream.namespace", "default")
+			},
+			wantDataset:   "apm.error",
+			wantNamespace: "default",
+			checkBody: func(t *testing.T, body string) {
+				// ECS encoder serializes with dedot=true, so fields become nested objects.
+				assert.Equal(t, traceID, gjson.Get(body, "trace.id").String())
+				assert.Equal(t, "java.lang.NullPointerException", gjson.Get(body, "error.exception.type").String())
+				assert.Equal(t, "null pointer", gjson.Get(body, "error.exception.message").String())
+				assert.True(t, gjson.Get(body, "error.exception.handled").Bool())
+				assert.Equal(t, "at com.example.Foo.bar(Foo.java:42)", gjson.Get(body, "error.stack_trace").String())
+				assert.Equal(t, "abcdef1234567890abcdef1234567890", gjson.Get(body, "error.id").String())
+				assert.Equal(t, "abcdef1234567890", gjson.Get(body, "error.grouping_key").String())
+				// error.grouping_name is a scripted field in the logs-apm.error index template and
+				// cannot be indexed directly; the conversion map skips it.
+				assert.False(t, gjson.Get(body, "error.grouping_name").Exists())
+				assert.Equal(t, txnID, gjson.Get(body, "parent.id").String())
+				assert.Equal(t, txnID, gjson.Get(body, "span.id").String())
+				assert.Equal(t, txnID, gjson.Get(body, "transaction.id").String())
+				assert.True(t, gjson.Get(body, "transaction.sampled").Bool())
+				assert.Equal(t, "request", gjson.Get(body, "transaction.type").String())
+				assert.Equal(t, "error", gjson.Get(body, "processor.event").String())
+				// Exceptions must NOT carry event.kind.
+				assert.False(t, gjson.Get(body, "event.kind").Exists())
+				// data_stream.type is overridden to "logs" by addDataStreamAttributes.
+				assert.Equal(t, "logs", gjson.Get(body, "data_stream.type").String())
+				assert.Equal(t, "apm.error", gjson.Get(body, "data_stream.dataset").String())
+				// Wrong ECS paths that logRecordAttrsConversionMap produces — must NOT appear.
+				assert.False(t, gjson.Get(body, "error.type").Exists())
+				assert.False(t, gjson.Get(body, "error.message").Exists())
+				assert.False(t, gjson.Get(body, "error.stacktrace").Exists())
+			},
+		},
+		{
+			name: "exception_with_span_parent",
+			resourceAttrs: func(m pcommon.Map) {
+				m.PutStr("service.name", "my-service")
+			},
+			spanSpanID: [8]byte{0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00},
+			spanAttrs:  nil, // no transaction.id — span parent
+			eventName:  "exception",
+			eventAttrs: func(m pcommon.Map) {
+				m.PutStr("exception.type", "java.lang.NullPointerException")
+				m.PutStr("exception.message", "null pointer")
+				m.PutStr("exception.stacktrace", "at com.example.Foo.bar(Foo.java:42)")
+				m.PutBool("exception.escaped", false)
+				m.PutStr("error.id", "abcdef1234567890abcdef1234567890")
+				m.PutBool("error.exception.handled", true)
+				m.PutStr("processor.event", "error")
+				m.PutInt("timestamp.us", 1000000)
+				m.PutStr("data_stream.type", "traces")
+				m.PutStr("data_stream.dataset", "apm.error")
+				m.PutStr("data_stream.namespace", "default")
+			},
+			wantDataset:   "apm.error",
+			wantNamespace: "default",
+			checkBody: func(t *testing.T, body string) {
+				assert.Equal(t, traceID, gjson.Get(body, "trace.id").String())
+				// parent.id = span's own span ID (hex of [8]byte{5,6,7,8,0,0,0,0}).
+				assert.Equal(t, "0506070800000000", gjson.Get(body, "parent.id").String())
+				// span.id must NOT be present for span-parented errors.
+				assert.False(t, gjson.Get(body, "span.id").Exists())
+				// transaction.id must NOT be present for span-parented errors.
+				assert.False(t, gjson.Get(body, "transaction.id").Exists())
+				assert.Equal(t, "java.lang.NullPointerException", gjson.Get(body, "error.exception.type").String())
+				assert.Equal(t, "null pointer", gjson.Get(body, "error.exception.message").String())
+				assert.Equal(t, "at com.example.Foo.bar(Foo.java:42)", gjson.Get(body, "error.stack_trace").String())
+			},
+		},
+		{
+			name: "non_exception_with_transaction_parent",
+			resourceAttrs: func(m pcommon.Map) {
+				m.PutStr("service.name", "my-service")
+			},
+			spanSpanID: [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+			spanAttrs: func(m pcommon.Map) {
+				m.PutStr("transaction.id", txnID)
+			},
+			eventName: "http.server.request",
+			eventAttrs: func(m pcommon.Map) {
+				m.PutInt("timestamp.us", 1000000)
+				m.PutStr("data_stream.type", "traces")
+				m.PutStr("data_stream.dataset", "apm.app.my-service")
+				m.PutStr("data_stream.namespace", "default")
+			},
+			// Hyphens in service names are replaced with underscores in dataset names.
+			wantDataset:   "apm.app.my_service",
+			wantNamespace: "default",
+			checkBody: func(t *testing.T, body string) {
+				assert.Equal(t, traceID, gjson.Get(body, "trace.id").String())
+				assert.Equal(t, "event", gjson.Get(body, "event.kind").String())
+				assert.Equal(t, "http.server.request", gjson.Get(body, "message").String())
+				// span.id = transaction.id for transaction-parented log events.
+				assert.Equal(t, txnID, gjson.Get(body, "span.id").String())
+				assert.Equal(t, txnID, gjson.Get(body, "transaction.id").String())
+				// parent.id must NOT be present for non-exception events.
+				assert.False(t, gjson.Get(body, "parent.id").Exists())
+				assert.False(t, gjson.Get(body, "error").Exists())
+			},
+		},
+		{
+			name: "non_exception_with_span_parent",
+			resourceAttrs: func(m pcommon.Map) {
+				m.PutStr("service.name", "my-service")
+			},
+			spanSpanID: [8]byte{0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00},
+			spanAttrs:  nil, // no transaction.id — span parent
+			eventName:  "cache.miss",
+			eventAttrs: func(m pcommon.Map) {
+				m.PutInt("timestamp.us", 1000000)
+				m.PutStr("data_stream.type", "traces")
+				m.PutStr("data_stream.dataset", "apm.app.my-service")
+				m.PutStr("data_stream.namespace", "default")
+			},
+			wantDataset:   "apm.app.my_service",
+			wantNamespace: "default",
+			checkBody: func(t *testing.T, body string) {
+				assert.Equal(t, traceID, gjson.Get(body, "trace.id").String())
+				assert.Equal(t, "event", gjson.Get(body, "event.kind").String())
+				assert.Equal(t, "cache.miss", gjson.Get(body, "message").String())
+				// span.id = span's own span ID for span-parented log events.
+				assert.Equal(t, "0506070800000000", gjson.Get(body, "span.id").String())
+				// transaction.id must NOT be present for span-parented log events.
+				assert.False(t, gjson.Get(body, "transaction.id").Exists())
+				// parent.id must NOT be present for non-exception events.
+				assert.False(t, gjson.Get(body, "parent.id").Exists())
+				assert.False(t, gjson.Get(body, "error").Exists())
+			},
+		},
+		{
+			name: "exception_namespace_from_scope_attrs",
+			resourceAttrs: func(m pcommon.Map) {
+				m.PutStr("service.name", "my-service")
+			},
+			scopeAttrs: func(m pcommon.Map) {
+				m.PutStr("data_stream.namespace", "production")
+			},
+			spanSpanID: [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+			spanAttrs: func(m pcommon.Map) {
+				m.PutStr("transaction.id", txnID)
+			},
+			eventName: "exception",
+			eventAttrs: func(m pcommon.Map) {
+				m.PutStr("exception.type", "java.lang.NullPointerException")
+				m.PutStr("exception.message", "null pointer")
+			},
+			wantDataset:   "apm.error",
+			wantNamespace: "production",
+			checkBody: func(t *testing.T, body string) {
+				assert.Equal(t, "production", gjson.Get(body, "data_stream.namespace").String())
+				assert.Equal(t, "java.lang.NullPointerException", gjson.Get(body, "error.exception.type").String())
+			},
+		},
+		{
+			name: "non_exception_namespace_from_scope_attrs",
+			resourceAttrs: func(m pcommon.Map) {
+				m.PutStr("service.name", "my-service")
+			},
+			scopeAttrs: func(m pcommon.Map) {
+				m.PutStr("data_stream.namespace", "production")
+			},
+			spanSpanID: [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+			spanAttrs: func(m pcommon.Map) {
+				m.PutStr("transaction.id", txnID)
+			},
+			eventName: "http.server.request",
+			eventAttrs: func(m pcommon.Map) {
+				m.PutInt("timestamp.us", 1000000)
+			},
+			wantDataset:   "apm.app.my_service",
+			wantNamespace: "production",
+			checkBody: func(t *testing.T, body string) {
+				assert.Equal(t, "production", gjson.Get(body, "data_stream.namespace").String())
+				assert.Equal(t, "http.server.request", gjson.Get(body, "message").String())
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			encoder, _ := newEncoder(MappingECS)
+
+			resource := pcommon.NewResource()
+			tc.resourceAttrs(resource.Attributes())
+
+			scope := pcommon.NewInstrumentationScope()
+			if tc.scopeAttrs != nil {
+				tc.scopeAttrs(scope.Attributes())
+			}
+
+			span := ptrace.NewSpan()
+			span.SetTraceID(commonTraceID)
+			span.SetSpanID(tc.spanSpanID)
+			if tc.spanAttrs != nil {
+				tc.spanAttrs(span.Attributes())
+			}
+
+			spanEvent := ptrace.NewSpanEvent()
+			spanEvent.SetName(tc.eventName)
+			spanEvent.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(1, 0).UTC()))
+			tc.eventAttrs(spanEvent.Attributes())
+
+			var buf bytes.Buffer
+			idx, err := encoder.encodeSpanEvent(
+				encodingContext{resource: resource, scope: scope},
+				span, spanEvent, elasticsearch.Index{}, &buf,
+			)
+			require.NoError(t, err)
+
+			assert.Equal(t, "logs", idx.Type)
+			assert.Equal(t, tc.wantDataset, idx.Dataset)
+			assert.Equal(t, tc.wantNamespace, idx.Namespace)
+			tc.checkBody(t, buf.String())
+		})
+	}
 }

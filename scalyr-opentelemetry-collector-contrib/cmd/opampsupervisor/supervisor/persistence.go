@@ -4,25 +4,67 @@
 package supervisor
 
 import (
+	"encoding/hex"
 	"errors"
 	"os"
 
 	"github.com/google/uuid"
-	"gopkg.in/yaml.v3"
+	"github.com/open-telemetry/opamp-go/protobufs"
+	"go.uber.org/zap"
+	"go.yaml.in/yaml/v3"
 )
 
 // persistentState represents persistent state for the supervisor
 type persistentState struct {
-	InstanceID uuid.UUID `yaml:"instance_id"`
+	// InstanceID must be a valid UUID string. If it is not, a new UUIDv7 will be generated automatically.
+	InstanceID             uuid.UUID           `yaml:"instance_id"`
+	LastRemoteConfigStatus *RemoteConfigStatus `yaml:"last_remote_config_status"`
 
 	// Path to the config file that the state should be saved to.
 	// This is not marshaled.
-	configPath string `yaml:"-"`
+	configPath string      `yaml:"-"`
+	logger     *zap.Logger `yaml:"-"`
+}
+
+// RemoteConfigStatus is a custom struct that is used to marshal/unmarshal the remote config status.
+// LastRemoteConfigHash is a hex encoded string of the last remote config hash for human readability.
+type RemoteConfigStatus struct {
+	// Status is the status of the last remote config.
+	Status protobufs.RemoteConfigStatuses `yaml:"status"`
+	// LastRemoteConfigHash is a hex encoded string of the last remote config hash for human readability.
+	LastRemoteConfigHash string `yaml:"last_remote_config_hash"`
+	// ErrorMessage is the error message of the last remote config.
+	ErrorMessage string `yaml:"error_message"`
 }
 
 func (p *persistentState) SetInstanceID(id uuid.UUID) error {
 	p.InstanceID = id
 	return p.writeState()
+}
+
+func (p *persistentState) SetLastRemoteConfigStatus(status *protobufs.RemoteConfigStatus) error {
+	p.LastRemoteConfigStatus = &RemoteConfigStatus{
+		Status:               status.Status,
+		LastRemoteConfigHash: hex.EncodeToString(status.LastRemoteConfigHash),
+		ErrorMessage:         status.ErrorMessage,
+	}
+	return p.writeState()
+}
+
+func (p *persistentState) GetLastRemoteConfigStatus() *protobufs.RemoteConfigStatus {
+	if p.LastRemoteConfigStatus == nil {
+		return nil
+	}
+	lastRemoteConfigHash, err := hex.DecodeString(p.LastRemoteConfigStatus.LastRemoteConfigHash)
+	if err != nil {
+		p.logger.Error("Failed to decode last remote config hash, returning empty status", zap.Error(err))
+		return nil
+	}
+	return &protobufs.RemoteConfigStatus{
+		Status:               p.LastRemoteConfigStatus.Status,
+		LastRemoteConfigHash: lastRemoteConfigHash,
+		ErrorMessage:         p.LastRemoteConfigStatus.ErrorMessage,
+	}
 }
 
 func (p *persistentState) writeState() error {
@@ -31,24 +73,27 @@ func (p *persistentState) writeState() error {
 		return err
 	}
 
-	return os.WriteFile(p.configPath, by, 0600)
+	return os.WriteFile(p.configPath, by, 0o600)
 }
 
 // loadOrCreatePersistentState attempts to load the persistent state from disk. If it doesn't
 // exist, a new persistent state file is created.
-func loadOrCreatePersistentState(file string) (*persistentState, error) {
-	state, err := loadPersistentState(file)
+// instanceID must be a valid UUID string, or an empty string to generate a new UUIDv7 automatically.
+func loadOrCreatePersistentState(file, instanceID string, logger *zap.Logger) (*persistentState, error) {
+	state, err := loadPersistentState(file, logger)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return createNewPersistentState(file)
+		return createNewPersistentState(file, instanceID, logger)
 	case err != nil:
 		return nil, err
+	case state.InstanceID == uuid.Nil:
+		return createNewPersistentState(file, instanceID, logger)
 	default:
 		return state, nil
 	}
 }
 
-func loadPersistentState(file string) (*persistentState, error) {
+func loadPersistentState(file string, logger *zap.Logger) (*persistentState, error) {
 	var state *persistentState
 
 	by, err := os.ReadFile(file)
@@ -60,21 +105,34 @@ func loadPersistentState(file string) (*persistentState, error) {
 		return nil, err
 	}
 
+	if state == nil {
+		state = &persistentState{}
+	}
+
 	state.configPath = file
+	state.logger = logger
 
 	return state, nil
 }
 
-func createNewPersistentState(file string) (*persistentState, error) {
-	id, err := uuid.NewV7()
+func createNewPersistentState(file, instanceID string, logger *zap.Logger) (*persistentState, error) {
+	id, err := uuid.Parse(instanceID)
 	if err != nil {
-		return nil, err
+		if instanceID != "" {
+			logger.Warn("Failed to parse instance_id, generating one automatically", zap.Error(err))
+		}
+		id, err = uuid.NewV7()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	p := &persistentState{
 		InstanceID: id,
 		configPath: file,
+		logger:     logger,
 	}
 
-	return p, p.writeState()
+	err = p.writeState()
+	return p, err
 }

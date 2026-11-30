@@ -9,8 +9,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
-
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatautil"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
 )
 
 type MetricIdentity struct {
@@ -25,9 +24,11 @@ type MetricIdentity struct {
 	MetricValueType        pmetric.NumberDataPointValueType
 }
 
-const A = int32('A')
-const SEP = byte(0x1E)
-const SEPSTR = string(SEP)
+const (
+	A      = int32('A')
+	SEP    = byte(0x1E)
+	SEPSTR = string(SEP)
+)
 
 func (mi *MetricIdentity) Write(b *bytes.Buffer) {
 	b.WriteRune(A + int32(mi.MetricType))
@@ -35,7 +36,7 @@ func (mi *MetricIdentity) Write(b *bytes.Buffer) {
 	b.WriteRune(A + int32(mi.MetricValueType))
 	if mi.Resource.Attributes().Len() > 0 {
 		b.WriteByte(SEP)
-		resourceHash := pdatautil.MapHash(mi.Resource.Attributes())
+		resourceHash := xhash.MapHash(mi.Resource.Attributes())
 		b.Write(resourceHash[:])
 	}
 
@@ -43,6 +44,11 @@ func (mi *MetricIdentity) Write(b *bytes.Buffer) {
 	b.WriteString(mi.InstrumentationLibrary.Name())
 	b.WriteByte(SEP)
 	b.WriteString(mi.InstrumentationLibrary.Version())
+	if mi.InstrumentationLibrary.Attributes().Len() > 0 {
+		b.WriteByte(SEP)
+		scopeAttrsHash := xhash.MapHash(mi.InstrumentationLibrary.Attributes())
+		b.Write(scopeAttrsHash[:])
+	}
 	b.WriteByte(SEP)
 	if mi.MetricIsMonotonic {
 		b.WriteByte('Y')
@@ -57,7 +63,7 @@ func (mi *MetricIdentity) Write(b *bytes.Buffer) {
 
 	if mi.Attributes.Len() > 0 {
 		b.WriteByte(SEP)
-		attrsHash := pdatautil.MapHash(mi.Attributes)
+		attrsHash := xhash.MapHash(mi.Attributes)
 		b.Write(attrsHash[:])
 	}
 	b.WriteByte(SEP)
@@ -69,5 +75,5 @@ func (mi *MetricIdentity) IsFloatVal() bool {
 }
 
 func (mi *MetricIdentity) IsSupportedMetricType() bool {
-	return mi.MetricType == pmetric.MetricTypeSum || mi.MetricType == pmetric.MetricTypeHistogram
+	return mi.MetricType == pmetric.MetricTypeSum || mi.MetricType == pmetric.MetricTypeHistogram || mi.MetricType == pmetric.MetricTypeExponentialHistogram
 }

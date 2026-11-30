@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/gorilla/mux"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/config/configgrpc"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/consumer"
@@ -38,7 +38,7 @@ type configuration struct {
 	CollectorGRPCServerSettings configgrpc.ServerConfig
 }
 
-// Receiver type is used to receive spans that were originally intended to be sent to Skywaking.
+// Receiver type is used to receive spans that were originally intended to be sent to Skywalking.
 // This receiver is basically a Skywalking collector.
 type swReceiver struct {
 	config *configuration
@@ -135,28 +135,26 @@ func (sr *swReceiver) startCollector(host component.Host) error {
 		cln, cerr := sr.config.CollectorHTTPSettings.ToListener(ctx)
 		if cerr != nil {
 			return fmt.Errorf("failed to bind to Collector address %q: %w",
-				sr.config.CollectorHTTPSettings.Endpoint, cerr)
+				sr.config.CollectorHTTPSettings.NetAddr.Endpoint, cerr)
 		}
 
-		nr := mux.NewRouter()
-		nr.HandleFunc("/v3/segments", sr.traceReceiver.HTTPHandler).Methods(http.MethodPost)
-		sr.collectorServer, cerr = sr.config.CollectorHTTPSettings.ToServer(ctx, host, sr.settings.TelemetrySettings, nr)
+		nr := http.NewServeMux()
+		nr.HandleFunc("POST /v3/segments", sr.traceReceiver.HTTPHandler)
+		sr.collectorServer, cerr = sr.config.CollectorHTTPSettings.ToServer(ctx, host.GetExtensions(), sr.settings.TelemetrySettings, nr)
 		if cerr != nil {
 			return cerr
 		}
 
-		sr.goroutines.Add(1)
-		go func() {
-			defer sr.goroutines.Done()
+		sr.goroutines.Go(func() {
 			if errHTTP := sr.collectorServer.Serve(cln); !errors.Is(errHTTP, http.ErrServerClosed) && errHTTP != nil {
-				sr.settings.TelemetrySettings.ReportStatus(component.NewFatalErrorEvent(errHTTP))
+				componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(errHTTP))
 			}
-		}()
+		})
 	}
 
 	if sr.collectorGRPCEnabled() {
 		var err error
-		sr.grpc, err = sr.config.CollectorGRPCServerSettings.ToServer(ctx, host, sr.settings.TelemetrySettings)
+		sr.grpc, err = sr.config.CollectorGRPCServerSettings.ToServer(ctx, host.GetExtensions(), sr.settings.TelemetrySettings)
 		if err != nil {
 			return fmt.Errorf("failed to build the options for the Skywalking gRPC Collector: %w", err)
 		}
@@ -180,13 +178,11 @@ func (sr *swReceiver) startCollector(host component.Host) error {
 		v3.RegisterCLRMetricReportServiceServer(sr.grpc, &clrService{})
 		v3.RegisterBrowserPerfServiceServer(sr.grpc, sr.dummyReportService)
 
-		sr.goroutines.Add(1)
-		go func() {
-			defer sr.goroutines.Done()
+		sr.goroutines.Go(func() {
 			if errGrpc := sr.grpc.Serve(gln); !errors.Is(errGrpc, grpc.ErrServerStopped) && errGrpc != nil {
-				sr.settings.TelemetrySettings.ReportStatus(component.NewFatalErrorEvent(errGrpc))
+				componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(errGrpc))
 			}
-		}()
+		})
 	}
 
 	return nil

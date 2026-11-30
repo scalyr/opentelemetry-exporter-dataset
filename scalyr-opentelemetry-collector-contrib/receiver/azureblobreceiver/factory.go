@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/receiver/xreceiver"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/sharedcomponent"
@@ -24,9 +25,7 @@ const (
 	defaultCloud        = AzureCloudType
 )
 
-var (
-	errUnexpectedConfigurationType = errors.New("failed to cast configuration to Azure Blob Config")
-)
+var errUnexpectedConfigurationType = errors.New("failed to cast configuration to Azure Blob Config")
 
 type blobReceiverFactory struct {
 	receivers *sharedcomponent.SharedComponents
@@ -38,17 +37,19 @@ func NewFactory() receiver.Factory {
 		receivers: sharedcomponent.NewSharedComponents(),
 	}
 
-	return receiver.NewFactory(
+	return xreceiver.NewFactory(
 		metadata.Type,
 		f.createDefaultConfig,
-		receiver.WithTraces(f.createTracesReceiver, metadata.TracesStability),
-		receiver.WithLogs(f.createLogsReceiver, metadata.LogsStability))
+		xreceiver.WithTraces(f.createTracesReceiver, metadata.TracesStability),
+		xreceiver.WithLogs(f.createLogsReceiver, metadata.LogsStability),
+		xreceiver.WithDeprecatedTypeAlias(metadata.DeprecatedType),
+	)
 }
 
-func (f *blobReceiverFactory) createDefaultConfig() component.Config {
+func (*blobReceiverFactory) createDefaultConfig() component.Config {
 	return &Config{
-		Logs:           LogsConfig{ContainerName: logsContainerName},
-		Traces:         TracesConfig{ContainerName: tracesContainerName},
+		Logs:           LogsConfig{ContainerName: logsContainerName, Encoding: EncodingOTLPJSON},
+		Traces:         TracesConfig{ContainerName: tracesContainerName, Encoding: EncodingOTLPJSON},
 		Authentication: ConnectionStringAuth,
 		Cloud:          defaultCloud,
 	}
@@ -60,9 +61,7 @@ func (f *blobReceiverFactory) createLogsReceiver(
 	cfg component.Config,
 	nextConsumer consumer.Logs,
 ) (receiver.Logs, error) {
-
 	receiver, err := f.getReceiver(set, cfg)
-
 	if err != nil {
 		set.Logger.Error(err.Error())
 		return nil, err
@@ -79,9 +78,7 @@ func (f *blobReceiverFactory) createTracesReceiver(
 	cfg component.Config,
 	nextConsumer consumer.Traces,
 ) (receiver.Traces, error) {
-
 	receiver, err := f.getReceiver(set, cfg)
-
 	if err != nil {
 		set.Logger.Error(err.Error())
 		return nil, err
@@ -93,8 +90,8 @@ func (f *blobReceiverFactory) createTracesReceiver(
 
 func (f *blobReceiverFactory) getReceiver(
 	set receiver.Settings,
-	cfg component.Config) (component.Component, error) {
-
+	cfg component.Config,
+) (component.Component, error) {
 	var err error
 	r := f.receivers.GetOrAdd(cfg, func() component.Component {
 		receiverConfig, ok := cfg.(*Config)
@@ -104,14 +101,14 @@ func (f *blobReceiverFactory) getReceiver(
 			return nil
 		}
 
-		var beh blobEventHandler
-		beh, err = f.getBlobEventHandler(receiverConfig, set.Logger)
+		var beh eventHandler
+		beh, err = f.getEventHandler(receiverConfig, set.Logger)
 		if err != nil {
 			return nil
 		}
 
 		var receiver component.Component
-		receiver, err = newReceiver(set, beh)
+		receiver, err = newReceiver(set, beh, receiverConfig.Logs.Encoding, receiverConfig.Traces.Encoding, receiverConfig.Compression)
 		return receiver
 	})
 
@@ -122,13 +119,13 @@ func (f *blobReceiverFactory) getReceiver(
 	return r.Unwrap(), err
 }
 
-func (f *blobReceiverFactory) getBlobEventHandler(cfg *Config, logger *zap.Logger) (blobEventHandler, error) {
+func (*blobReceiverFactory) getEventHandler(cfg *Config, logger *zap.Logger) (eventHandler, error) {
 	var bc blobClient
 	var err error
 
 	switch cfg.Authentication {
 	case ConnectionStringAuth:
-		bc, err = newBlobClientFromConnectionString(cfg.ConnectionString, logger)
+		bc, err = newBlobClientFromConnectionString(string(cfg.ConnectionString), logger)
 		if err != nil {
 			return nil, err
 		}
@@ -141,10 +138,23 @@ func (f *blobReceiverFactory) getBlobEventHandler(cfg *Config, logger *zap.Logge
 		if err != nil {
 			return nil, err
 		}
+	case DefaultAuth:
+		cred, err := azidentity.NewDefaultAzureCredential(nil)
+		if err != nil {
+			return nil, err
+		}
+		bc, err = newBlobClientFromCredential(cfg.StorageAccountURL, cred, logger)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("unknown authentication %v", cfg.Authentication)
 	}
 
-	return newBlobEventHandler(cfg.EventHub.EndPoint, cfg.Logs.ContainerName, cfg.Traces.ContainerName, bc, logger),
+	// If Event Hub is not configured, use the Blob Event Handler
+	if cfg.EventHub.EndPoint == "" {
+		return newBlobEventHandler(cfg.Logs.ContainerName, cfg.Traces.ContainerName, bc, logger), nil
+	}
+	return newEventHubEventHandler(string(cfg.EventHub.EndPoint), cfg.Logs.ContainerName, cfg.Traces.ContainerName, bc, logger),
 		nil
 }

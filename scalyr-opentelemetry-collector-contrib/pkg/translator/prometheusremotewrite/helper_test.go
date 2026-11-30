@@ -4,20 +4,26 @@
 package prometheusremotewrite
 
 import (
+	"fmt"
+	"maps"
 	"math"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/otlptranslator"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/prompb"
+	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
-	conventions "go.opentelemetry.io/collector/semconv/v1.25.0"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/testdata"
 	prometheustranslator "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/prometheus"
@@ -53,7 +59,8 @@ func Test_isValidAggregationTemporality(t *testing.T) {
 		{
 			name: "cumulative histogram",
 			metric: getHistogramMetric(
-				"", l, pmetric.AggregationTemporalityCumulative, 0, 0, 0, []float64{}, []uint64{}),
+				"", l, pmetric.AggregationTemporalityCumulative, 0, 0, 0, []float64{}, []uint64{},
+			),
 			want: true,
 		},
 		{
@@ -84,7 +91,8 @@ func Test_isValidAggregationTemporality(t *testing.T) {
 		{
 			name: "delta histogram",
 			metric: getHistogramMetric(
-				"", l, pmetric.AggregationTemporalityDelta, 0, 0, 0, []float64{}, []uint64{}),
+				"", l, pmetric.AggregationTemporalityDelta, 0, 0, 0, []float64{}, []uint64{},
+			),
 			want: false,
 		},
 		{
@@ -115,7 +123,7 @@ func TestPrometheusConverter_addSample(t *testing.T) {
 	}
 
 	t.Run("empty_case", func(t *testing.T) {
-		converter := newPrometheusConverter()
+		converter := newPrometheusConverter(Settings{})
 		converter.addSample(nil, nil)
 		assert.Empty(t, converter.unique)
 		assert.Empty(t, converter.conflicts)
@@ -159,7 +167,7 @@ func TestPrometheusConverter_addSample(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			converter := newPrometheusConverter()
+			converter := newPrometheusConverter(Settings{})
 			converter.addSample(&tt.testCase[0].sample, tt.testCase[0].labels)
 			converter.addSample(&tt.testCase[1].sample, tt.testCase[1].labels)
 			assert.Exactly(t, tt.want, converter.unique)
@@ -171,7 +179,7 @@ func TestPrometheusConverter_addSample(t *testing.T) {
 // Test_timeSeriesSignature checks that timeSeriesSignature returns consistent and unique signatures for a distinct label set.
 func Test_timeSeriesSignature(t *testing.T) {
 	var oneKBLabels []prompb.Label
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		const name = "12345"
 		const value = "12345"
 		oneKBLabels = append(oneKBLabels, prompb.Label{Name: name, Value: value})
@@ -234,7 +242,7 @@ func Test_timeSeriesSignature(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			exp := calcSig(tt.lbs)
 			sig := timeSeriesSignature(tt.lbs)
-			assert.EqualValues(t, exp, sig)
+			assert.Equal(t, exp, sig)
 		})
 	}
 }
@@ -249,118 +257,163 @@ func Test_createLabelSet(t *testing.T) {
 		externalLabels map[string]string
 		extras         []string
 		want           []prompb.Label
+		expectErr      bool
 	}{
 		{
-			"labels_clean",
-			pcommon.NewResource(),
-			lbs1,
-			map[string]string{},
-			[]string{label31, value31, label32, value32},
-			getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32),
+			name:           "labels_clean",
+			resource:       pcommon.NewResource(),
+			orig:           lbs1,
+			externalLabels: map[string]string{},
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32),
 		},
 		{
-			"labels_with_resource",
-			func() pcommon.Resource {
+			name: "labels_with_resource",
+			resource: func() pcommon.Resource {
 				res := pcommon.NewResource()
 				res.Attributes().PutStr("service.name", "prometheus")
 				res.Attributes().PutStr("service.instance.id", "127.0.0.1:8080")
 				return res
 			}(),
-			lbs1,
-			map[string]string{},
-			[]string{label31, value31, label32, value32},
-			getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32, "job", "prometheus", "instance", "127.0.0.1:8080"),
+			orig:           lbs1,
+			externalLabels: map[string]string{},
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32, "job", "prometheus", "instance", "127.0.0.1:8080"),
 		},
 		{
-			"labels_with_nonstring_resource",
-			func() pcommon.Resource {
+			name: "labels_with_nonstring_resource",
+			resource: func() pcommon.Resource {
 				res := pcommon.NewResource()
 				res.Attributes().PutInt("service.name", 12345)
 				res.Attributes().PutBool("service.instance.id", true)
 				return res
 			}(),
-			lbs1,
-			map[string]string{},
-			[]string{label31, value31, label32, value32},
-			getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32, "job", "12345", "instance", "true"),
+			orig:           lbs1,
+			externalLabels: map[string]string{},
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32, "job", "12345", "instance", "true"),
 		},
 		{
-			"labels_duplicate_in_extras",
-			pcommon.NewResource(),
-			lbs1,
-			map[string]string{},
-			[]string{label11, value31},
-			getPromLabels(label11, value31, label12, value12),
+			name:           "labels_duplicate_in_extras",
+			resource:       pcommon.NewResource(),
+			orig:           lbs1,
+			externalLabels: map[string]string{},
+			extras:         []string{label11, value31},
+			want:           getPromLabels(label11, value31, label12, value12),
 		},
 		{
-			"labels_dirty",
-			pcommon.NewResource(),
-			lbs1Dirty,
-			map[string]string{},
-			[]string{label31 + dirty1, value31, label32, value32},
-			getPromLabels(label11+"_", value11, "key_"+label12, value12, label31+"_", value31, label32, value32),
+			name:           "labels_dirty",
+			resource:       pcommon.NewResource(),
+			orig:           lbs1Dirty,
+			externalLabels: map[string]string{},
+			extras:         []string{label31 + dirty1, value31, label32, value32},
+			want:           getPromLabels(label11+"_", value11, "_"+label12, value12, label31+"_", value31, label32, value32),
 		},
 		{
-			"no_original_case",
-			pcommon.NewResource(),
-			pcommon.NewMap(),
-			nil,
-			[]string{label31, value31, label32, value32},
-			getPromLabels(label31, value31, label32, value32),
+			name:           "no_original_case",
+			resource:       pcommon.NewResource(),
+			orig:           pcommon.NewMap(),
+			externalLabels: map[string]string{},
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(label31, value31, label32, value32),
 		},
 		{
-			"empty_extra_case",
-			pcommon.NewResource(),
-			lbs1,
-			map[string]string{},
-			[]string{"", ""},
-			getPromLabels(label11, value11, label12, value12, "", ""),
+			name:           "empty_extra_case",
+			resource:       pcommon.NewResource(),
+			orig:           lbs1,
+			externalLabels: map[string]string{},
+			extras:         []string{"", ""},
+			want:           getPromLabels(label11, value11, label12, value12, "", ""),
+			expectErr:      true,
 		},
 		{
-			"single_left_over_case",
-			pcommon.NewResource(),
-			lbs1,
-			map[string]string{},
-			[]string{label31, value31, label32},
-			getPromLabels(label11, value11, label12, value12, label31, value31),
+			name:           "single_left_over_case",
+			resource:       pcommon.NewResource(),
+			orig:           lbs1,
+			externalLabels: map[string]string{},
+			extras:         []string{label31, value31, label32},
+			want:           getPromLabels(label11, value11, label12, value12, label31, value31),
 		},
 		{
-			"valid_external_labels",
-			pcommon.NewResource(),
-			lbs1,
-			exlbs1,
-			[]string{label31, value31, label32, value32},
-			getPromLabels(label11, value11, label12, value12, label41, value41, label31, value31, label32, value32),
+			name:           "valid_external_labels",
+			resource:       pcommon.NewResource(),
+			orig:           lbs1,
+			externalLabels: exlbs1,
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(label11, value11, label12, value12, label41, value41, label31, value31, label32, value32),
 		},
 		{
-			"overwritten_external_labels",
-			pcommon.NewResource(),
-			lbs1,
-			exlbs2,
-			[]string{label31, value31, label32, value32},
-			getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32),
+			name:           "overwritten_external_labels",
+			resource:       pcommon.NewResource(),
+			orig:           lbs1,
+			externalLabels: exlbs2,
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(label11, value11, label12, value12, label31, value31, label32, value32),
 		},
 		{
-			"colliding attributes",
-			pcommon.NewResource(),
-			lbsColliding,
-			nil,
-			[]string{label31, value31, label32, value32},
-			getPromLabels(collidingSanitized, value11+";"+value12, label31, value31, label32, value32),
+			name:           "colliding attributes",
+			resource:       pcommon.NewResource(),
+			orig:           lbsColliding,
+			externalLabels: nil,
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(collidingSanitized, value11+";"+value12, label31, value31, label32, value32),
 		},
 		{
-			"sanitize_labels_starts_with_underscore",
-			pcommon.NewResource(),
-			lbs3,
-			exlbs1,
-			[]string{label31, value31, label32, value32},
-			getPromLabels(label11, value11, label12, value12, "key"+label51, value51, label41, value41, label31, value31, label32, value32),
+			name:           "existing_attribute_value_is_the_same_as_the_new_label_value",
+			resource:       pcommon.NewResource(),
+			orig:           lbsCollidingSameValue,
+			externalLabels: nil,
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(collidingSanitized, value11, label31, value31, label32, value32),
+		},
+		{
+			name:           "sanitize_labels_starts_with_underscore",
+			resource:       pcommon.NewResource(),
+			orig:           lbs3,
+			externalLabels: exlbs1,
+			extras:         []string{label31, value31, label32, value32},
+			want:           getPromLabels(label11, value11, label12, value12, label51, value51, label41, value41, label31, value31, label32, value32),
+		},
+		{
+			name: "empty_attribute_value_excluded",
+			resource: func() pcommon.Resource {
+				res := pcommon.NewResource()
+				res.Attributes().PutStr("resource.attr", "")
+				return res
+			}(),
+			orig: func() pcommon.Map {
+				m := pcommon.NewMap()
+				m.PutStr(label11, value11)
+				m.PutStr(label12, "")
+				return m
+			}(),
+			externalLabels: map[string]string{},
+			extras:         []string{label31, value31},
+			want:           getPromLabels(label11, value11, label31, value31),
+		},
+		{
+			name: "empty_service_name_excluded",
+			resource: func() pcommon.Resource {
+				res := pcommon.NewResource()
+				res.Attributes().PutStr("service.name", "")
+				res.Attributes().PutStr("service.instance.id", "")
+				return res
+			}(),
+			orig:           lbs1,
+			externalLabels: map[string]string{},
+			want:           getPromLabels(label11, value11, label12, value12),
 		},
 	}
-	// run tests
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.ElementsMatch(t, tt.want, createAttributes(tt.resource, tt.orig, tt.externalLabels, nil, true, tt.extras...))
+			labelNamer := otlptranslator.LabelNamer{PreserveMultipleUnderscores: true}
+			got, err := createAttributes(tt.resource, tt.orig, pcommon.NewInstrumentationScope(), "", tt.externalLabels, nil, true, labelNamer, false, tt.extras...)
+			if tt.expectErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.want, got)
 		})
 	}
 }
@@ -376,9 +429,10 @@ func BenchmarkCreateAttributes(b *testing.B) {
 	m.PutBool("test-bool-key", true)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		createAttributes(r, m, ext, nil, true)
+
+	for b.Loop() {
+		//nolint:errcheck
+		createAttributes(r, m, pcommon.NewInstrumentationScope(), "", ext, nil, true, otlptranslator.LabelNamer{}, false)
 	}
 }
 
@@ -463,7 +517,7 @@ func Test_getPromExemplars(t *testing.T) {
 				{
 					Value:     floatVal1,
 					Timestamp: timestamp.FromTime(tnow),
-					Labels:    []prompb.Label{getLabel(prometheustranslator.ExemplarTraceIDKey, traceIDValue1), getLabel(prometheustranslator.ExemplarSpanIDKey, spanIDValue1), getLabel(label11, value11)},
+					Labels:    []prompb.Label{getLabel(otlptranslator.ExemplarTraceIDKey, traceIDValue1), getLabel(otlptranslator.ExemplarSpanIDKey, spanIDValue1), getLabel(label11, value11)},
 				},
 			},
 		},
@@ -475,6 +529,39 @@ func Test_getPromExemplars(t *testing.T) {
 					Value:     floatVal1,
 					Timestamp: timestamp.FromTime(tnow),
 					Labels:    []prompb.Label{getLabel(label11, value11)},
+				},
+			},
+		},
+		{
+			"with_exemplars_int_value",
+			getHistogramDataPointWithExemplars(t, tnow, intVal2, traceIDValue1, spanIDValue1, label11, value11),
+			[]prompb.Exemplar{
+				{
+					Value:     float64(intVal2),
+					Timestamp: timestamp.FromTime(tnow),
+					Labels:    []prompb.Label{getLabel(otlptranslator.ExemplarTraceIDKey, traceIDValue1), getLabel(otlptranslator.ExemplarSpanIDKey, spanIDValue1), getLabel(label11, value11)},
+				},
+			},
+		},
+		{
+			"duplicate_trace_id_dropped",
+			getHistogramDataPointWithExemplars(t, tnow, floatVal1, traceIDValue1, spanIDValue1, otlptranslator.ExemplarTraceIDKey, "duplicate_val"),
+			[]prompb.Exemplar{
+				{
+					Value:     floatVal1,
+					Timestamp: timestamp.FromTime(tnow),
+					Labels:    []prompb.Label{getLabel(otlptranslator.ExemplarTraceIDKey, traceIDValue1), getLabel(otlptranslator.ExemplarSpanIDKey, spanIDValue1)},
+				},
+			},
+		},
+		{
+			"duplicate_span_id_dropped",
+			getHistogramDataPointWithExemplars(t, tnow, floatVal1, traceIDValue1, spanIDValue1, otlptranslator.ExemplarSpanIDKey, "duplicate_val"),
+			[]prompb.Exemplar{
+				{
+					Value:     floatVal1,
+					Timestamp: timestamp.FromTime(tnow),
+					Labels:    []prompb.Label{getLabel(otlptranslator.ExemplarTraceIDKey, traceIDValue1), getLabel(otlptranslator.ExemplarSpanIDKey, spanIDValue1)},
 				},
 			},
 		},
@@ -506,7 +593,7 @@ func Test_getPromExemplars(t *testing.T) {
 				{
 					Value:     floatVal1,
 					Timestamp: timestamp.FromTime(tnow),
-					Labels:    []prompb.Label{getLabel(prometheustranslator.ExemplarTraceIDKey, traceIDValue1), getLabel(prometheustranslator.ExemplarSpanIDKey, spanIDValue1)},
+					Labels:    []prompb.Label{getLabel(otlptranslator.ExemplarTraceIDKey, traceIDValue1), getLabel(otlptranslator.ExemplarSpanIDKey, spanIDValue1)},
 				},
 			},
 		},
@@ -525,11 +612,143 @@ func Test_getPromExemplars(t *testing.T) {
 	}
 }
 
+func Test_getPromExemplarsV2(t *testing.T) {
+	tnow := time.Now()
+	tests := []struct {
+		name            string
+		histogram       pmetric.HistogramDataPoint
+		expected        []writev2.Exemplar
+		expectedStrings []string
+	}{
+		{
+			name:      "with_exemplars_double_value",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, floatVal1, traceIDValue1, spanIDValue1, label11, value11),
+			expected: []writev2.Exemplar{
+				{
+					Value:      floatVal1,
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: []uint32{1, 2, 3, 4, 5, 6},
+				},
+			},
+			expectedStrings: []string{otlptranslator.ExemplarSpanIDKey, spanIDValue1, label11, value11, otlptranslator.ExemplarTraceIDKey, traceIDValue1},
+		},
+		{
+			name:      "with_exemplars_int_value",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, intVal2, traceIDValue1, spanIDValue1, label11, value11),
+			expected: []writev2.Exemplar{
+				{
+					Value:      float64(intVal2),
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: []uint32{1, 2, 3, 4, 5, 6},
+				},
+			},
+			expectedStrings: []string{otlptranslator.ExemplarSpanIDKey, spanIDValue1, label11, value11, otlptranslator.ExemplarTraceIDKey, traceIDValue1},
+		},
+		{
+			name:      "with_exemplars_without_trace_or_span",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, floatVal1, "", "", label11, value11),
+			expected: []writev2.Exemplar{
+				{
+					Value:      floatVal1,
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: []uint32{1, 2},
+				},
+			},
+			expectedStrings: []string{label11, value11},
+		},
+		{
+			name:      "duplicate_trace_id_dropped",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, floatVal1, traceIDValue1, spanIDValue1, otlptranslator.ExemplarTraceIDKey, "duplicate_val"),
+			expected: []writev2.Exemplar{
+				{
+					Value:      floatVal1,
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: []uint32{1, 2, 3, 4},
+				},
+			},
+			expectedStrings: []string{otlptranslator.ExemplarSpanIDKey, spanIDValue1, otlptranslator.ExemplarTraceIDKey, traceIDValue1},
+		},
+		{
+			name:      "duplicate_span_id_dropped",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, floatVal1, traceIDValue1, spanIDValue1, otlptranslator.ExemplarSpanIDKey, "duplicate_val"),
+			expected: []writev2.Exemplar{
+				{
+					Value:      floatVal1,
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: []uint32{1, 2, 3, 4},
+				},
+			},
+			expectedStrings: []string{otlptranslator.ExemplarSpanIDKey, spanIDValue1, otlptranslator.ExemplarTraceIDKey, traceIDValue1},
+		},
+		{
+			name:      "too_many_runes_drops_labels",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, floatVal1, "", "", keyWith129Runes, ""),
+			expected: []writev2.Exemplar{
+				{
+					Value:      floatVal1,
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: nil,
+				},
+			},
+			expectedStrings: nil,
+		},
+		{
+			name:      "runes_at_limit_bytes_over_keeps_labels",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, floatVal1, "", "", keyWith128Runes, ""),
+			expected: []writev2.Exemplar{
+				{
+					Value:      floatVal1,
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: []uint32{1, 2},
+				},
+			},
+			expectedStrings: []string{keyWith128Runes, ""},
+		},
+		{
+			name:      "too_many_runes_with_exemplar_drops_attrs_keeps_exemplar",
+			histogram: getHistogramDataPointWithExemplars(t, tnow, floatVal1, traceIDValue1, spanIDValue1, keyWith64Runes, ""),
+			expected: []writev2.Exemplar{
+				{
+					Value:      floatVal1,
+					Timestamp:  timestamp.FromTime(tnow),
+					LabelsRefs: []uint32{1, 2, 3, 4},
+				},
+			},
+			expectedStrings: []string{otlptranslator.ExemplarSpanIDKey, spanIDValue1, otlptranslator.ExemplarTraceIDKey, traceIDValue1},
+		},
+		{
+			name:            "without_exemplar",
+			histogram:       pmetric.NewHistogramDataPoint(),
+			expected:        []writev2.Exemplar{},
+			expectedStrings: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			symbols := make(map[string]uint32)
+			var counter uint32
+			var recordedStrings []string
+			symbolize := func(s string) uint32 {
+				recordedStrings = append(recordedStrings, s)
+				if id, ok := symbols[s]; ok {
+					return id
+				}
+				counter++
+				symbols[s] = counter
+				return counter
+			}
+			requests := getPromExemplarsV2(tt.histogram, symbolize)
+			assert.Exactly(t, tt.expected, requests)
+			assert.Equal(t, tt.expectedStrings, recordedStrings)
+		})
+	}
+}
+
 func TestAddResourceTargetInfo(t *testing.T) {
 	resourceAttrMap := map[string]any{
-		conventions.AttributeServiceName:       "service-name",
-		conventions.AttributeServiceNamespace:  "service-namespace",
-		conventions.AttributeServiceInstanceID: "service-instance-id",
+		"service.name":        "service-name",
+		"service.namespace":   "service-namespace",
+		"service.instance.id": "service-instance-id",
 	}
 	resourceWithServiceAttrs := pcommon.NewResource()
 	require.NoError(t, resourceWithServiceAttrs.Attributes().FromRaw(resourceAttrMap))
@@ -538,11 +757,11 @@ func TestAddResourceTargetInfo(t *testing.T) {
 	require.NoError(t, resourceWithOnlyServiceAttrs.Attributes().FromRaw(resourceAttrMap))
 	// service.name is an identifying resource attribute.
 	resourceWithOnlyServiceName := pcommon.NewResource()
-	resourceWithOnlyServiceName.Attributes().PutStr(conventions.AttributeServiceName, "service-name")
+	resourceWithOnlyServiceName.Attributes().PutStr("service.name", "service-name")
 	resourceWithOnlyServiceName.Attributes().PutStr("resource_attr", "resource-attr-val-1")
 	// service.instance.id is an identifying resource attribute.
 	resourceWithOnlyServiceID := pcommon.NewResource()
-	resourceWithOnlyServiceID.Attributes().PutStr(conventions.AttributeServiceInstanceID, "service-instance-id")
+	resourceWithOnlyServiceID.Attributes().PutStr("service.instance.id", "service-instance-id")
 	resourceWithOnlyServiceID.Attributes().PutStr("resource_attr", "resource-attr-val-1")
 	for _, tc := range []struct {
 		desc       string
@@ -618,11 +837,49 @@ func TestAddResourceTargetInfo(t *testing.T) {
 			resource:  resourceWithServiceAttrs,
 			timestamp: 0,
 		},
+		{
+			desc: "preserve leading and consecutive underscores in target_info labels",
+			resource: func() pcommon.Resource {
+				r := pcommon.NewResource()
+				r.Attributes().PutStr("service.name", "my_service")
+				r.Attributes().PutStr("_foo", "leading")
+				r.Attributes().PutStr("app__component", "backend")
+				return r
+			}(),
+			timestamp: testdata.TestMetricStartTimestamp,
+			wantLabels: []prompb.Label{
+				{Name: model.MetricNameLabel, Value: "target_info"},
+				{Name: "_foo", Value: "leading"},
+				{Name: "app__component", Value: "backend"},
+				{Name: model.JobLabel, Value: "my_service"},
+			},
+		},
+		{
+			desc: "with resource, NoTranslation strategy preserves dots in attribute names",
+			resource: func() pcommon.Resource {
+				r := pcommon.NewResource()
+				r.Attributes().PutStr("service.name", "my_service")
+				r.Attributes().PutStr("service.instance.id", "my_id")
+				r.Attributes().PutStr("server.address", "oteljob")
+				r.Attributes().PutStr("server.port", "9464")
+				return r
+			}(),
+			timestamp: testdata.TestMetricStartTimestamp,
+			settings:  Settings{TranslationStrategy: "NoTranslation"},
+			wantLabels: []prompb.Label{
+				{Name: model.MetricNameLabel, Value: "target_info"},
+				{Name: model.InstanceLabel, Value: "my_id"},
+				{Name: model.JobLabel, Value: "my_service"},
+				{Name: "server.address", Value: "oteljob"},
+				{Name: "server.port", Value: "9464"},
+			},
+		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			converter := newPrometheusConverter()
+			converter := newPrometheusConverter(tc.settings)
 
-			addResourceTargetInfo(tc.resource, tc.settings, tc.timestamp, converter)
+			err := converter.addResourceTargetInfo(tc.resource, tc.settings, tc.timestamp)
+			require.NoError(t, err)
 
 			if len(tc.wantLabels) == 0 || tc.settings.DisableTargetInfo {
 				assert.Empty(t, converter.timeSeries())
@@ -642,6 +899,113 @@ func TestAddResourceTargetInfo(t *testing.T) {
 			}
 			assert.Exactly(t, expected, converter.unique)
 			assert.Empty(t, converter.conflicts)
+		})
+	}
+}
+
+func TestTargetInfoIdentifyingResourceAttributes(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			gate := prometheustranslator.KeepIdentifyingResourceAttributesGate
+			previous := gate.IsEnabled()
+			require.NoError(t, featuregate.GlobalRegistry().Set(gate.ID(), enabled))
+			t.Cleanup(func() {
+				require.NoError(t, featuregate.GlobalRegistry().Set(gate.ID(), previous))
+			})
+			for _, strategy := range []string{"UnderscoreEscapingWithSuffixes", "NoTranslation"} {
+				for _, tc := range []struct {
+					name       string
+					attributes map[string]any
+					want       map[string]string
+				}{
+					{
+						name:       "all_service_attributes",
+						attributes: map[string]any{"service.name": "api", "service.namespace": "shop", "service.instance.id": "replica-1", "region": "west"},
+						want:       map[string]string{"job": "shop/api", "instance": "replica-1", "region": "west"},
+					},
+					{
+						name:       "only_service_name",
+						attributes: map[string]any{"service.name": "api"},
+						want:       map[string]string{"job": "api"},
+					},
+					{
+						name:       "only_service_instance_id",
+						attributes: map[string]any{"service.instance.id": "replica-1"},
+						want:       map[string]string{"instance": "replica-1"},
+					},
+					{
+						name:       "no_identifier",
+						attributes: map[string]any{"service.namespace": "shop", "region": "west"},
+					},
+				} {
+					t.Run(strategy+"/"+tc.name, func(t *testing.T) {
+						md := pmetric.NewMetrics()
+						rm := md.ResourceMetrics().AppendEmpty()
+						require.NoError(t, rm.Resource().Attributes().FromRaw(tc.attributes))
+						metric := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+						metric.SetName("requests")
+						metric.SetEmptyGauge().DataPoints().AppendEmpty().SetTimestamp(1_000_000_000)
+						settings := Settings{TranslationStrategy: strategy}
+						v1, err := FromMetrics(md, settings)
+						require.NoError(t, err)
+						v2, table, err := FromMetricsV2(md, settings)
+						require.NoError(t, err)
+						labelsByVersion := map[string][]map[string]string{"v1": {}, "v2": {}}
+						for _, ts := range v1 {
+							labels := map[string]string{}
+							for _, label := range ts.Labels {
+								labels[label.Name] = label.Value
+							}
+							labelsByVersion["v1"] = append(labelsByVersion["v1"], labels)
+						}
+						symbols := table.Symbols()
+						for _, ts := range v2 {
+							labels := map[string]string{}
+							for i := 0; i < len(ts.LabelsRefs); i += 2 {
+								labels[symbols[ts.LabelsRefs[i]]] = symbols[ts.LabelsRefs[i+1]]
+							}
+							labelsByVersion["v2"] = append(labelsByVersion["v2"], labels)
+						}
+						for version, series := range labelsByVersion {
+							t.Run(version, func(t *testing.T) {
+								wantTarget := tc.want != nil && (enabled || tc.name == "all_service_attributes")
+								var target map[string]string
+								for _, labels := range series {
+									if labels["__name__"] == "target_info" {
+										target = labels
+										continue
+									}
+									// Service attributes must not be added to ordinary metrics.
+									for key := range tc.attributes {
+										if strings.HasPrefix(key, "service.") {
+											require.NotContains(t, labels, key)
+											require.NotContains(t, labels, strings.ReplaceAll(key, ".", "_"))
+										}
+									}
+								}
+								if !wantTarget {
+									require.Nil(t, target)
+									return
+								}
+								want := maps.Clone(tc.want)
+								want["__name__"] = "target_info"
+								if enabled {
+									for key, value := range tc.attributes {
+										if strings.HasPrefix(key, "service.") {
+											if strategy != "NoTranslation" {
+												key = strings.ReplaceAll(key, ".", "_")
+											}
+											want[key] = value.(string)
+										}
+									}
+								}
+								require.Equal(t, want, target)
+							})
+						}
+						require.Equal(t, tc.attributes, rm.Resource().Attributes().AsRaw())
+					})
+				}
+			}
 		})
 	}
 }
@@ -698,9 +1062,6 @@ func TestPrometheusConverter_AddSummaryDataPoints(t *testing.T) {
 				labels := []prompb.Label{
 					{Name: model.MetricNameLabel, Value: "test_summary" + countStr},
 				}
-				createdLabels := []prompb.Label{
-					{Name: model.MetricNameLabel, Value: "test_summary" + createdSuffix},
-				}
 				sumLabels := []prompb.Label{
 					{Name: model.MetricNameLabel, Value: "test_summary" + sumStr},
 				}
@@ -715,12 +1076,6 @@ func TestPrometheusConverter_AddSummaryDataPoints(t *testing.T) {
 						Labels: sumLabels,
 						Samples: []prompb.Sample{
 							{Value: 0, Timestamp: convertTimeStamp(ts)},
-						},
-					},
-					timeSeriesSignature(createdLabels): {
-						Labels: createdLabels,
-						Samples: []prompb.Sample{
-							{Value: float64(convertTimeStamp(ts)), Timestamp: convertTimeStamp(ts)},
 						},
 					},
 				}
@@ -765,16 +1120,17 @@ func TestPrometheusConverter_AddSummaryDataPoints(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			metric := tt.metric()
-			converter := newPrometheusConverter()
+			converter := newPrometheusConverter(Settings{})
 
-			converter.addSummaryDataPoints(
+			err := converter.addSummaryDataPoints(
 				metric.Summary().DataPoints(),
 				pcommon.NewResource(),
-				Settings{
-					ExportCreatedMetric: true,
-				},
+				pcommon.NewInstrumentationScope(),
+				"",
+				Settings{},
 				metric.Name(),
 			)
+			require.NoError(t, err)
 
 			assert.Equal(t, tt.want(), converter.unique)
 			assert.Empty(t, converter.conflicts)
@@ -785,9 +1141,12 @@ func TestPrometheusConverter_AddSummaryDataPoints(t *testing.T) {
 func TestPrometheusConverter_AddHistogramDataPoints(t *testing.T) {
 	ts := pcommon.Timestamp(time.Now().UnixNano())
 	tests := []struct {
-		name   string
-		metric func() pmetric.Metric
-		want   func() map[uint64]*prompb.TimeSeries
+		name     string
+		metric   func() pmetric.Metric
+		settings Settings
+		want     func() map[uint64]*prompb.TimeSeries
+		wantErr  bool
+		check    func(t *testing.T, converter *prometheusConverter)
 	}{
 		{
 			name: "histogram with start time",
@@ -806,9 +1165,6 @@ func TestPrometheusConverter_AddHistogramDataPoints(t *testing.T) {
 				labels := []prompb.Label{
 					{Name: model.MetricNameLabel, Value: "test_hist" + countStr},
 				}
-				createdLabels := []prompb.Label{
-					{Name: model.MetricNameLabel, Value: "test_hist" + createdSuffix},
-				}
 				infLabels := []prompb.Label{
 					{Name: model.MetricNameLabel, Value: "test_hist_bucket"},
 					{Name: model.BucketLabel, Value: "+Inf"},
@@ -824,12 +1180,6 @@ func TestPrometheusConverter_AddHistogramDataPoints(t *testing.T) {
 						Labels: labels,
 						Samples: []prompb.Sample{
 							{Value: 0, Timestamp: convertTimeStamp(ts)},
-						},
-					},
-					timeSeriesSignature(createdLabels): {
-						Labels: createdLabels,
-						Samples: []prompb.Sample{
-							{Value: float64(convertTimeStamp(ts)), Timestamp: convertTimeStamp(ts)},
 						},
 					},
 				}
@@ -871,29 +1221,140 @@ func TestPrometheusConverter_AddHistogramDataPoints(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:     "NHCB only",
+			metric:   newTestExplicitHistogram,
+			settings: Settings{ConvertExplicitHistogramsToNHCB: true},
+			check: func(t *testing.T, converter *prometheusConverter) {
+				require.Len(t, converter.unique, 1, "NHCB-only emits a single native series")
+				for _, series := range converter.unique {
+					require.Len(t, series.Histograms, 1)
+					assert.Empty(t, series.Samples, "no classic samples in NHCB-only mode")
+					assert.Equal(t, histogram.CustomBucketsSchema, series.Histograms[0].Schema)
+				}
+				require.NotNil(t, findSeriesTS(converter, "test_hist"), "native series uses the base metric name")
+			},
+		},
+		{
+			name:     "NHCB with classic kept",
+			metric:   newTestExplicitHistogram,
+			settings: Settings{ConvertExplicitHistogramsToNHCB: true, KeepClassicHistograms: true},
+			check: func(t *testing.T, converter *prometheusConverter) {
+				var nativeSeries, classicSamples int
+				for _, series := range converter.unique {
+					nativeSeries += len(series.Histograms)
+					classicSamples += len(series.Samples)
+				}
+				assert.Equal(t, 1, nativeSeries, "one NHCB datapoint emitted alongside classic")
+				assert.Positive(t, classicSamples, "classic _bucket/_sum/_count still emitted")
+				require.NotNil(t, findSeriesTS(converter, "test_hist"), "native series present under base name")
+				require.NotNil(t, findSeriesTS(converter, "test_hist_bucket"), "classic _bucket series present")
+				require.NotNil(t, findSeriesTS(converter, "test_hist_count"), "classic _count series present")
+			},
+		},
+		{
+			name: "NHCB carries exemplars",
+			metric: func() pmetric.Metric {
+				metric := newTestExplicitHistogram()
+				ex := metric.Histogram().DataPoints().At(0).Exemplars().AppendEmpty()
+				ex.SetTimestamp(testHistTimestamp)
+				ex.SetDoubleValue(7)
+				return metric
+			},
+			settings: Settings{ConvertExplicitHistogramsToNHCB: true},
+			check: func(t *testing.T, converter *prometheusConverter) {
+				nativeTS := findSeriesTS(converter, "test_hist")
+				require.NotNil(t, nativeTS)
+				require.Len(t, nativeTS.Exemplars, 1, "exemplar carried onto the NHCB series")
+				assert.Equal(t, 7.0, nativeTS.Exemplars[0].Value)
+			},
+		},
+		{
+			name:     "classic mode does not emit the bare metric name",
+			metric:   newTestExplicitHistogram,
+			settings: Settings{},
+			check: func(t *testing.T, converter *prometheusConverter) {
+				for _, series := range converter.unique {
+					assert.Empty(t, series.Histograms, "no native histograms when conversion is off")
+				}
+				assert.Nil(t, findSeriesTS(converter, "test_hist"),
+					"classic mode emits only _bucket/_sum/_count, never the bare name")
+			},
+		},
+		{
+			name: "NHCB drops data point without sum",
+			metric: func() pmetric.Metric {
+				metric := newTestExplicitHistogram()
+				metric.Histogram().DataPoints().At(0).RemoveSum()
+				return metric
+			},
+			settings: Settings{ConvertExplicitHistogramsToNHCB: true},
+			wantErr:  true,
+			check: func(t *testing.T, converter *prometheusConverter) {
+				assert.Empty(t, converter.unique, "no series emitted for a data point without sum")
+			},
+		},
+		{
+			name: "NHCB conversion error keeps classic",
+			metric: func() pmetric.Metric {
+				metric := newTestExplicitHistogram()
+				metric.Histogram().DataPoints().At(0).ExplicitBounds().FromRaw([]float64{1, math.NaN(), 3})
+				return metric
+			},
+			settings: Settings{ConvertExplicitHistogramsToNHCB: true, KeepClassicHistograms: true},
+			wantErr:  true,
+			check: func(t *testing.T, converter *prometheusConverter) {
+				if ts := findSeriesTS(converter, "test_hist"); ts != nil {
+					assert.Empty(t, ts.Histograms, "no native histogram appended on conversion error")
+				}
+				require.NotNil(t, findSeriesTS(converter, "test_hist_count"), "classic series still emitted on NHCB error")
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			metric := tt.metric()
-			converter := newPrometheusConverter()
+			converter := newPrometheusConverter(tt.settings)
 
-			converter.addHistogramDataPoints(
+			err := converter.addHistogramDataPoints(
 				metric.Histogram().DataPoints(),
 				pcommon.NewResource(),
-				Settings{
-					ExportCreatedMetric: true,
-				},
+				pcommon.NewInstrumentationScope(),
+				"",
+				tt.settings,
 				metric.Name(),
 			)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 
-			assert.Equal(t, tt.want(), converter.unique)
-			assert.Empty(t, converter.conflicts)
+			if tt.want != nil {
+				assert.Equal(t, tt.want(), converter.unique)
+				assert.Empty(t, converter.conflicts)
+			}
+			if tt.check != nil {
+				tt.check(t, converter)
+			}
 		})
 	}
 }
 
+// findSeriesTS returns the unique RW1 time series whose __name__ label equals name, or nil.
+func findSeriesTS(c *prometheusConverter, name string) *prompb.TimeSeries {
+	for _, ts := range c.unique {
+		for _, l := range ts.Labels {
+			if l.Name == model.MetricNameLabel && l.Value == name {
+				return ts
+			}
+		}
+	}
+	return nil
+}
+
 func TestPrometheusConverter_getOrCreateTimeSeries(t *testing.T) {
-	converter := newPrometheusConverter()
+	converter := newPrometheusConverter(Settings{})
 	lbls := []prompb.Label{
 		{
 			Name:  "key1",
@@ -1050,7 +1511,145 @@ func TestCreateLabels(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			lbls := createLabels(tc.metricName, tc.baseLabels, tc.extras...)
-			assert.Equal(t, lbls, tc.expected)
+			assert.Equal(t, tc.expected, lbls)
 		})
 	}
+}
+
+func TestScopeAttributesExported(t *testing.T) {
+	// Create a metric with scope attributes
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	// Set resource attributes just to be sure
+	rm.Resource().Attributes().PutStr("service.name", "test-service")
+
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.SetSchemaUrl("https://opentelemetry.io/schemas/1.7.0")
+	scope := sm.Scope()
+	scope.SetName("test-scope")
+	scope.SetVersion("1.0.0")
+	scope.Attributes().PutStr("scope.attr", "scope-value")
+
+	m := sm.Metrics().AppendEmpty()
+	m.SetName("test_metric")
+	m.SetEmptyGauge()
+	dp := m.Gauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(pcommon.Timestamp(time.Now().UnixNano()))
+	dp.SetIntValue(1)
+
+	// Convert to Prometheus Remote Write format
+	tsMap, err := FromMetrics(md, Settings{})
+	require.NoError(t, err)
+	require.NotEmpty(t, tsMap)
+
+	// Verify labels
+	// We expect one time series
+	require.Len(t, tsMap, 1)
+
+	// Get the first time series (key is "0")
+	ts, ok := tsMap["0"]
+	require.True(t, ok)
+
+	labels := make(map[string]string)
+	for _, l := range ts.Labels {
+		labels[l.Name] = l.Value
+	}
+
+	// Check for scope attributes
+	assert.Equal(t, "test-scope", labels["otel_scope_name"], "otel_scope_name should be present")
+	assert.Equal(t, "1.0.0", labels["otel_scope_version"], "otel_scope_version should be present")
+	assert.Equal(t, "https://opentelemetry.io/schemas/1.7.0", labels["otel_scope_schema_url"], "otel_scope_schema_url should be present")
+	assert.Equal(t, "scope-value", labels["otel_scope_scope_attr"], "scope attribute should be present with prefix")
+}
+
+func TestDisableScopeInfo(t *testing.T) {
+	// Create a metric with scope attributes
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	// Set resource attributes just to be sure
+	rm.Resource().Attributes().PutStr("service.name", "test-service")
+
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.SetSchemaUrl("https://opentelemetry.io/schemas/1.7.0")
+	scope := sm.Scope()
+	scope.SetName("test-scope")
+	scope.SetVersion("1.0.0")
+	scope.Attributes().PutStr("scope.attr", "scope-value")
+
+	m := sm.Metrics().AppendEmpty()
+	m.SetName("test_metric")
+	m.SetEmptyGauge()
+	dp := m.Gauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(pcommon.Timestamp(time.Now().UnixNano()))
+	dp.SetIntValue(1)
+
+	// Convert to Prometheus Remote Write format with DisableScopeInfo = true
+	tsMap, err := FromMetrics(md, Settings{DisableScopeInfo: true})
+	require.NoError(t, err)
+	require.NotEmpty(t, tsMap)
+
+	// Verify labels
+	// We expect one time series
+	require.Len(t, tsMap, 1)
+
+	// Get the first time series (key is "0")
+	ts, ok := tsMap["0"]
+	require.True(t, ok)
+
+	labels := make(map[string]string)
+	for _, l := range ts.Labels {
+		labels[l.Name] = l.Value
+	}
+
+	// Check that scope attributes are NOT present
+	assert.NotContains(t, labels, "otel_scope_name")
+	assert.NotContains(t, labels, "otel_scope_version")
+	assert.NotContains(t, labels, "otel_scope_schema_url")
+	assert.NotContains(t, labels, "otel_scope_scope_attr")
+}
+
+func TestConflictingScopeAttributesDropped(t *testing.T) {
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "test-service")
+
+	sm := rm.ScopeMetrics().AppendEmpty()
+	scope := sm.Scope()
+	scope.SetName("test-scope")
+	scope.SetVersion("1.0.0")
+	scope.Attributes().PutStr("name", "dropped-name")
+	scope.Attributes().PutStr("version", "dropped-version")
+	scope.Attributes().PutStr("schema_url", "dropped-schema-url")
+	scope.Attributes().PutStr("schema.url", "dropped-sanitized-schema-url")
+	scope.Attributes().PutStr("a_b", "val2")
+	scope.Attributes().PutStr("a.b", "val1")
+	scope.Attributes().PutStr("empty_attr", "")
+	scope.Attributes().PutStr("valid_attr", "valid-value")
+
+	m := sm.Metrics().AppendEmpty()
+	m.SetName("test_metric")
+	m.SetEmptyGauge()
+	dp := m.Gauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(pcommon.Timestamp(time.Now().UnixNano()))
+	dp.SetIntValue(1)
+
+	tsMap, err := FromMetrics(md, Settings{})
+	require.NoError(t, err)
+	require.NotEmpty(t, tsMap)
+	require.Len(t, tsMap, 1)
+
+	ts, ok := tsMap["0"]
+	require.True(t, ok)
+
+	labels := make(map[string]string)
+	for _, l := range ts.Labels {
+		labels[l.Name] = l.Value
+	}
+
+	assert.Equal(t, "test-scope", labels["otel_scope_name"], "otel_scope_name should come from scope.Name(), not attribute")
+	assert.Equal(t, "1.0.0", labels["otel_scope_version"], "otel_scope_version should come from scope.Version(), not attribute")
+	assert.NotContains(t, labels, "otel_scope_schema_url", "schema_url and schema.url should not be exported as scope attribute when SchemaUrl() is empty")
+	assert.Equal(t, "val1;val2", labels["otel_scope_a_b"], "colliding scope attributes should be concatenated in lexicographical order of original keys")
+	assert.NotContains(t, labels, "otel_scope_empty_attr", "empty scope attribute value should be omitted")
+	assert.Equal(t, "valid-value", labels["otel_scope_valid_attr"], "valid scope attribute should be present")
 }

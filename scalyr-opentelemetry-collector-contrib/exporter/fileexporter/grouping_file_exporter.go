@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -18,6 +19,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
 )
@@ -30,6 +32,7 @@ type groupingFileExporter struct {
 	pathSuffix    string
 	attribute     string
 	maxOpenFiles  int
+	dirPerm       os.FileMode
 	newFileWriter func(path string) (*fileWriter, error)
 
 	mutex   sync.Mutex
@@ -150,18 +153,51 @@ func (e *groupingFileExporter) consumeLogs(ctx context.Context, ld plog.Logs) er
 	return nil
 }
 
+func (e *groupingFileExporter) consumeProfiles(ctx context.Context, pd pprofile.Profiles) error {
+	if pd.ResourceProfiles().Len() == 0 {
+		return nil
+	}
+
+	groups := make(map[string][]pprofile.ResourceProfiles)
+
+	for i := 0; i < pd.ResourceProfiles().Len(); i++ {
+		rProfiles := pd.ResourceProfiles().At(i)
+		group(e, groups, rProfiles.Resource(), rProfiles)
+	}
+
+	var errs error
+	for pathSegment, rProfilesSlice := range groups {
+		profiles := pprofile.NewProfiles()
+		for _, rProfiles := range rProfilesSlice {
+			rProfiles.CopyTo(profiles.ResourceProfiles().AppendEmpty())
+		}
+
+		buf, err := e.marshaller.marshalProfiles(profiles)
+		if err != nil {
+			errs = errors.Join(errs, err)
+			continue
+		}
+
+		err = e.write(ctx, pathSegment, buf)
+		if err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+
+	if errs != nil {
+		return consumererror.NewPermanent(errs)
+	}
+
+	return nil
+}
+
 func (e *groupingFileExporter) write(_ context.Context, pathSegment string, buf []byte) error {
 	writer, err := e.getWriter(pathSegment)
 	if err != nil {
 		return err
 	}
 
-	err = writer.export(buf)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return errors.Join(writer.export(buf), writer.release())
 }
 
 func (e *groupingFileExporter) getWriter(pathSegment string) (*fileWriter, error) {
@@ -172,10 +208,11 @@ func (e *groupingFileExporter) getWriter(pathSegment string) (*fileWriter, error
 
 	writer, ok := e.writers.Get(fullPath)
 	if ok {
+		writer.acquire()
 		return writer, nil
 	}
 
-	err := os.MkdirAll(path.Dir(fullPath), 0755)
+	err := os.MkdirAll(path.Dir(fullPath), e.dirPerm)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +221,7 @@ func (e *groupingFileExporter) getWriter(pathSegment string) (*fileWriter, error
 	if err != nil {
 		return nil, err
 	}
-
+	writer.acquire()
 	e.writers.Add(fullPath, writer)
 
 	writer.start()
@@ -202,6 +239,9 @@ func cleanPathPrefix(pathPrefix string) string {
 }
 
 func (e *groupingFileExporter) fullPath(pathSegment string) string {
+	// Normalize to forward slashes on Windows to match path package behavior
+	pathSegment = filepath.ToSlash(pathSegment)
+
 	if strings.HasPrefix(pathSegment, "./") {
 		pathSegment = pathSegment[1:]
 	} else if strings.HasPrefix(pathSegment, "../") {
@@ -218,7 +258,7 @@ func (e *groupingFileExporter) fullPath(pathSegment string) string {
 }
 
 func (e *groupingFileExporter) onEvict(_ string, writer *fileWriter) {
-	err := writer.shutdown()
+	err := writer.evict()
 	if err != nil {
 		e.logger.Warn("Failed to close file", zap.Error(err), zap.String("path", writer.path))
 	}
@@ -250,16 +290,21 @@ func (e *groupingFileExporter) Start(_ context.Context, host component.Host) err
 	if err != nil {
 		return err
 	}
-	export := buildExportFunc(e.conf)
+	export := buildExportFunc(e.conf, e.marshaller.lineDelimited)
+
+	e.dirPerm, err = e.conf.dirPermissions()
+	if err != nil {
+		return err
+	}
 
 	pathParts := strings.Split(e.conf.Path, "*")
 
-	e.pathPrefix = cleanPathPrefix(pathParts[0])
+	e.pathPrefix = filepath.ToSlash(cleanPathPrefix(pathParts[0]))
 	e.attribute = e.conf.GroupBy.ResourceAttribute
-	e.pathSuffix = pathParts[1]
+	e.pathSuffix = filepath.ToSlash(pathParts[1])
 	e.maxOpenFiles = e.conf.GroupBy.MaxOpenFiles
 	e.newFileWriter = func(path string) (*fileWriter, error) {
-		return newFileWriter(path, e.conf.Append, nil, e.conf.FlushInterval, export)
+		return newFileWriter(path, e.conf.Append, e.conf.Rotation, e.conf.FlushInterval, export, e.conf.Compression, int(e.conf.CompressionParams.Level), e.logger)
 	}
 
 	writers, err := simplelru.NewLRU(e.conf.GroupBy.MaxOpenFiles, e.onEvict)
@@ -282,8 +327,13 @@ func (e *groupingFileExporter) Shutdown(context.Context) error {
 		return nil
 	}
 
-	e.writers.Purge()
+	var errs error
+	for _, writer := range e.writers.Values() {
+		if err := writer.evict(); err != nil {
+			errs = errors.Join(errs, fmt.Errorf("close %s: %w", writer.path, err))
+		}
+	}
 	e.writers = nil
 
-	return nil
+	return errs
 }

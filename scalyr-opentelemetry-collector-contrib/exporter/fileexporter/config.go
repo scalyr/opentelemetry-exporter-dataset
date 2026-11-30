@@ -6,10 +6,13 @@ package fileexporter // import "github.com/open-telemetry/opentelemetry-collecto
 import (
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/confmap"
 )
 
@@ -18,9 +21,14 @@ const (
 	backupsFieldName  = "max_backups"
 )
 
+var (
+	errInvalidOctal          = errors.New("directory_permissions value must be a valid octal representation")
+	errInvalidPermissionBits = errors.New("directory_permissions contain invalid bits for file access")
+	errDirPermsRequireCreate = errors.New("directory_permissions requires create_directory to be true")
+)
+
 // Config defines configuration for file exporter.
 type Config struct {
-
 	// Path of the file to write to. Path is relative to current directory.
 	Path string `mapstructure:"path"`
 
@@ -30,8 +38,7 @@ type Config struct {
 	// - true:  appends to the file.
 	Append bool `mapstructure:"append"`
 
-	// Rotation defines an option about rotation of telemetry files. Ignored
-	// when GroupByAttribute is used.
+	// Rotation defines an option about rotation of telemetry files.
 	Rotation *Rotation `mapstructure:"rotation"`
 
 	// FormatType define the data format of encoded telemetry data
@@ -48,12 +55,26 @@ type Config struct {
 	// Supported compression algorithms:`zstd`
 	Compression string `mapstructure:"compression"`
 
+	// CompressionParams defines compression parameters.
+	// For zstd the following levels are supported:
+	//   - SpeedFastest: 1
+	//   - SpeedDefault: 3
+	//   - SpeedBetterCompression: 6
+	//   - SpeedBestCompression: 11
+	CompressionParams configcompression.CompressionParams `mapstructure:"compression_params"`
+
 	// FlushInterval is the duration between flushes.
 	// See time.ParseDuration for valid values.
 	FlushInterval time.Duration `mapstructure:"flush_interval"`
 
 	// GroupBy enables writing to separate files based on a resource attribute.
 	GroupBy *GroupBy `mapstructure:"group_by"`
+
+	// CreateDirectory specifies that the parent directory of the output file should be created automatically on start.
+	CreateDirectory bool `mapstructure:"create_directory"`
+	// DirectoryPermissions specifies permissions used when creating directories (minus process umask).
+	// Value must be an octal string like "0755".
+	DirectoryPermissions string `mapstructure:"directory_permissions"`
 }
 
 // Rotation an option to rolling log files
@@ -80,7 +101,7 @@ type Rotation struct {
 }
 
 type GroupBy struct {
-	// Enables group_by. When group_by is enabled, rotation setting is ignored.  Default is false.
+	// Enables group_by. Default is false.
 	Enabled bool `mapstructure:"enabled"`
 
 	// ResourceAttribute specifies the name of the resource attribute that
@@ -101,17 +122,23 @@ func (cfg *Config) Validate() error {
 	if cfg.Path == "" {
 		return errors.New("path must be non-empty")
 	}
-	if cfg.Append && cfg.Compression != "" {
-		return fmt.Errorf("append and compression enabled at the same time is not supported")
-	}
 	if cfg.Append && cfg.Rotation != nil {
-		return fmt.Errorf("append and rotation enabled at the same time is not supported")
+		return errors.New("append and rotation enabled at the same time is not supported")
+	}
+	if cfg.Rotation != nil && (cfg.Rotation.MaxMegabytes < 0 || cfg.Rotation.MaxDays < 0 || cfg.Rotation.MaxBackups < 0) {
+		return errors.New("rotation max_megabytes, max_days and max_backups must not be negative")
 	}
 	if cfg.FormatType != formatTypeJSON && cfg.FormatType != formatTypeProto {
 		return errors.New("format type is not supported")
 	}
 	if cfg.Compression != "" && cfg.Compression != compressionZSTD {
 		return errors.New("compression is not supported")
+	}
+	if cfg.Compression != "" {
+		ct := configcompression.Type(cfg.Compression)
+		if err := ct.ValidateParams(cfg.CompressionParams); err != nil {
+			return fmt.Errorf("invalid compression_params: %w", err)
+		}
 	}
 	if cfg.FlushInterval < 0 {
 		return errors.New("flush_interval must be larger than zero")
@@ -120,19 +147,48 @@ func (cfg *Config) Validate() error {
 	if cfg.GroupBy != nil && cfg.GroupBy.Enabled {
 		pathParts := strings.Split(cfg.Path, "*")
 		if len(pathParts) != 2 {
-			return errors.New("path must contain exatcly one * when group_by is enabled")
+			return errors.New("path must contain exactly one * when group_by is enabled")
 		}
 
-		if len(pathParts[0]) == 0 {
+		if pathParts[0] == "" {
 			return errors.New("path must not start with * when group_by is enabled")
 		}
 
 		if cfg.GroupBy.ResourceAttribute == "" {
 			return errors.New("resource_attribute must not be empty when group_by is enabled")
 		}
+
+		if cfg.GroupBy.MaxOpenFiles <= 0 {
+			return errors.New("max_open_files must be positive when group_by is enabled")
+		}
+	}
+
+	// If directory auto-creation is enabled, validate permissions.
+	if cfg.CreateDirectory {
+		if _, err := cfg.dirPermissions(); err != nil {
+			return err
+		}
+	} else if cfg.DirectoryPermissions != "" {
+		// If not creating directories, directory_permissions must not be set.
+		return errDirPermsRequireCreate
 	}
 
 	return nil
+}
+
+// dirPermissions returns the mode used when creating directories, defaulting to 0755.
+func (cfg *Config) dirPermissions() (os.FileMode, error) {
+	if cfg.DirectoryPermissions == "" {
+		return 0o755, nil
+	}
+	permissions, err := strconv.ParseInt(cfg.DirectoryPermissions, 8, 32)
+	if err != nil {
+		return 0, errInvalidOctal
+	}
+	if permissions&int64(os.ModePerm) != permissions {
+		return 0, errInvalidPermissionBits
+	}
+	return os.FileMode(permissions), nil
 }
 
 // Unmarshal a confmap.Conf into the config struct.

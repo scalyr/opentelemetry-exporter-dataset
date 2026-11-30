@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/expr-lang/expr"
-
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/observer"
 )
 
@@ -42,8 +40,14 @@ func evalBackticksInConfigValue(configValue string, env observer.EndpointEnv) (a
 			if i+1 == len(configValue) {
 				return nil, errors.New(`encountered escape (\) without value at end of expression`)
 			}
-			output.WriteByte(configValue[i+1])
-			i++
+			if configValue[i+1] != '`' {
+				if exprStartIndex == -1 {
+					output.WriteByte(configValue[i])
+				}
+			} else {
+				output.WriteByte(configValue[i+1])
+				i++
+			}
 		case '`':
 			if exprStartIndex == -1 {
 				// Opening backtick encountered, expression starts one after current index.
@@ -56,7 +60,7 @@ func evalBackticksInConfigValue(configValue string, env observer.EndpointEnv) (a
 				if strings.TrimSpace(exprText) == "" {
 					return nil, errors.New("expression is empty")
 				}
-				res, err := expr.Eval(exprText, env)
+				res, err := evalConfigExpression(exprText, env)
 				if err != nil {
 					return nil, err
 				}

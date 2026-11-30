@@ -9,37 +9,42 @@ import (
 )
 
 func TestResourceBuilder(t *testing.T) {
-	for _, test := range []string{"default", "all_set", "none_set"} {
-		t.Run(test, func(t *testing.T) {
-			cfg := loadResourceAttributesConfig(t, test)
+	for _, tt := range []string{"default", "all_set", "none_set"} {
+		t.Run(tt, func(t *testing.T) {
+			cfg := loadResourceAttributesConfig(t, tt)
 			rb := NewResourceBuilder(cfg)
+			rb.SetAzuremonitorSubscription("azuremonitor.subscription-val")
 			rb.SetAzuremonitorSubscriptionID("azuremonitor.subscription_id-val")
 			rb.SetAzuremonitorTenantID("azuremonitor.tenant_id-val")
 
 			res := rb.Emit()
 			assert.Equal(t, 0, rb.Emit().Attributes().Len()) // Second call should return empty Resource
 
-			switch test {
+			switch tt {
 			case "default":
 				assert.Equal(t, 0, res.Attributes().Len())
 			case "all_set":
-				assert.Equal(t, 2, res.Attributes().Len())
+				assert.Equal(t, 3, res.Attributes().Len())
 			case "none_set":
 				assert.Equal(t, 0, res.Attributes().Len())
 				return
 			default:
-				assert.Failf(t, "unexpected test case: %s", test)
+				assert.Failf(t, "unexpected test case: %s", tt)
 			}
-
-			val, ok := res.Attributes().Get("azuremonitor.subscription_id")
-			assert.Equal(t, test == "all_set", ok)
+			azuremonitorSubscriptionAttrVal, ok := res.Attributes().Get("azuremonitor.subscription")
+			assert.Equal(t, tt == "all_set", ok)
 			if ok {
-				assert.EqualValues(t, "azuremonitor.subscription_id-val", val.Str())
+				assert.Equal(t, "azuremonitor.subscription-val", azuremonitorSubscriptionAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("azuremonitor.tenant_id")
-			assert.Equal(t, test == "all_set", ok)
+			azuremonitorSubscriptionIDAttrVal, ok := res.Attributes().Get("azuremonitor.subscription_id")
+			assert.Equal(t, tt == "all_set", ok)
 			if ok {
-				assert.EqualValues(t, "azuremonitor.tenant_id-val", val.Str())
+				assert.Equal(t, "azuremonitor.subscription_id-val", azuremonitorSubscriptionIDAttrVal.Str())
+			}
+			azuremonitorTenantIDAttrVal, ok := res.Attributes().Get("azuremonitor.tenant_id")
+			assert.Equal(t, tt == "all_set", ok)
+			if ok {
+				assert.Equal(t, "azuremonitor.tenant_id-val", azuremonitorTenantIDAttrVal.Str())
 			}
 		})
 	}

@@ -4,67 +4,54 @@
 package metrics // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor/internal/metrics"
 
 import (
-	"go.opentelemetry.io/collector/featuregate"
+	"maps"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottldatapoint"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlexemplar"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlmetric"
+	xprofilefuncs "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/xprofile/ottlfuncs"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/ottlfuncs"
+	xottlfuncs "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/xottl/ottlfuncs"
 )
 
-var useConvertBetweenSumAndGaugeMetricContext = featuregate.GlobalRegistry().MustRegister(
-	"processor.transform.ConvertBetweenSumAndGaugeMetricContext",
-	featuregate.StageAlpha,
-	featuregate.WithRegisterDescription("When enabled will use metric context for conversion between sum and gauge"),
-)
+func DataPointFunctions() map[string]ottl.Factory[*ottldatapoint.TransformContext] {
+	functions := xottlfuncs.WithExperimentalConverters(xprofilefuncs.WithProfileConverters(ottlfuncs.StandardFuncs[*ottldatapoint.TransformContext]()))
 
-func DataPointFunctions() map[string]ottl.Factory[ottldatapoint.TransformContext] {
-	functions := ottlfuncs.StandardFuncs[ottldatapoint.TransformContext]()
-
-	datapointFunctions := ottl.CreateFactoryMap[ottldatapoint.TransformContext](
+	datapointFunctions := ottl.CreateFactoryMap(
 		newConvertSummarySumValToSumFactory(),
 		newConvertSummaryCountValToSumFactory(),
+		newMergeHistogramBucketsFactory(),
 	)
 
-	if !useConvertBetweenSumAndGaugeMetricContext.IsEnabled() {
-		for _, f := range []ottl.Factory[ottldatapoint.TransformContext]{
-			newConvertDatapointSumToGaugeFactory(),
-			newConvertDatapointGaugeToSumFactory(),
-		} {
-			datapointFunctions[f.Name()] = f
-		}
-	}
-
-	for k, v := range datapointFunctions {
-		functions[k] = v
-	}
+	maps.Copy(functions, datapointFunctions)
 
 	return functions
 }
 
-func MetricFunctions() map[string]ottl.Factory[ottlmetric.TransformContext] {
-	functions := ottlfuncs.StandardFuncs[ottlmetric.TransformContext]()
+func ExemplarFunctions() map[string]ottl.Factory[*ottlexemplar.TransformContext] {
+	return xottlfuncs.WithExperimentalConverters(xprofilefuncs.WithProfileConverters(ottlfuncs.StandardFuncs[*ottlexemplar.TransformContext]()))
+}
+
+func MetricFunctions() map[string]ottl.Factory[*ottlmetric.TransformContext] {
+	functions := xottlfuncs.WithExperimentalConverters(xprofilefuncs.WithProfileConverters(ottlfuncs.StandardFuncs[*ottlmetric.TransformContext]()))
 
 	metricFunctions := ottl.CreateFactoryMap(
 		newExtractSumMetricFactory(),
 		newExtractCountMetricFactory(),
+		newExtractAvgMetricFactory(),
+		newExtractPercentileMetricFactory(),
+		newConvertGaugeToSumFactory(),
+		newConvertSumToGaugeFactory(),
 		newCopyMetricFactory(),
 		newScaleMetricFactory(),
 		newAggregateOnAttributesFactory(),
+		newconvertExponentialHistToExplicitHistFactory(),
+		newAggregateOnAttributeValueFactory(),
+		newConvertSummaryQuantileValToGaugeFactory(),
 	)
 
-	if useConvertBetweenSumAndGaugeMetricContext.IsEnabled() {
-		for _, f := range []ottl.Factory[ottlmetric.TransformContext]{
-			newConvertSumToGaugeFactory(),
-			newConvertGaugeToSumFactory(),
-		} {
-			metricFunctions[f.Name()] = f
-		}
-	}
-
-	for k, v := range metricFunctions {
-		functions[k] = v
-	}
+	maps.Copy(functions, metricFunctions)
 
 	return functions
 }

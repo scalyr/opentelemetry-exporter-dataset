@@ -17,7 +17,9 @@ const (
 	LogFilePathResolved   = "log.file.path_resolved"
 	LogFileOwnerName      = "log.file.owner.name"
 	LogFileOwnerGroupName = "log.file.owner.group.name"
+	LogFilePermissions    = "log.file.permissions"
 	LogFileRecordNumber   = "log.file.record_number"
+	LogFileRecordOffset   = "log.file.record_offset"
 )
 
 type Resolver struct {
@@ -27,10 +29,11 @@ type Resolver struct {
 	IncludeFilePathResolved   bool `mapstructure:"include_file_path_resolved,omitempty"`
 	IncludeFileOwnerName      bool `mapstructure:"include_file_owner_name,omitempty"`
 	IncludeFileOwnerGroupName bool `mapstructure:"include_file_owner_group_name,omitempty"`
+	IncludeFilePermissions    bool `mapstructure:"include_file_permissions,omitempty"`
 }
 
 func (r *Resolver) Resolve(file *os.File) (attributes map[string]any, err error) {
-	var path = file.Name()
+	path := file.Name()
 	// size 2 is sufficient if not resolving symlinks. This optimizes for the most performant cases.
 	attributes = make(map[string]any, 2)
 	if r.IncludeFileName {
@@ -39,8 +42,12 @@ func (r *Resolver) Resolve(file *os.File) (attributes map[string]any, err error)
 	if r.IncludeFilePath {
 		attributes[LogFilePath] = path
 	}
-	if r.IncludeFileOwnerName || r.IncludeFileOwnerGroupName {
-		err = r.addOwnerInfo(file, attributes)
+	if r.IncludeFileOwnerName || r.IncludeFileOwnerGroupName || r.IncludeFilePermissions {
+		// On windows, addPermissionInfo always returns a non-nil error (owner/permission info
+		// isn't implemented there), which makes this comparison tautological on that platform
+		// (see the SA4023 exclusion for this file in .golangci.yml). It's still required for
+		// the non-windows implementation, which can return nil.
+		err = r.addPermissionInfo(file, attributes)
 		if err != nil {
 			return nil, err
 		}

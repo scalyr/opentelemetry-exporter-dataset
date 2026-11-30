@@ -25,7 +25,7 @@ var transformFuncWithError = func(v any) (any, error) {
 
 func TestResync(t *testing.T) {
 	o := NewObjStore(transformFunc, zap.NewNop())
-	assert.Nil(t, o.Resync())
+	assert.NoError(t, o.Resync())
 }
 
 func TestGet(t *testing.T) {
@@ -68,7 +68,7 @@ func TestGetList(t *testing.T) {
 		"20036b33-cb03-489b-b778-e516b4dae519": "a",
 	}
 	val := o.List()
-	assert.Equal(t, 1, len(val))
+	assert.Len(t, val, 1)
 	expected := o.objs["20036b33-cb03-489b-b778-e516b4dae519"]
 	assert.Equal(t, expected, val[0])
 }
@@ -84,7 +84,6 @@ func TestDelete(t *testing.T) {
 				UID:       "bc5f5839-f62e-44b9-a79e-af250d92dcb1",
 				Name:      "kube-proxy-csm88",
 				Namespace: "kube-system",
-				SelfLink:  "/api/v1/namespaces/kube-system/pods/kube-proxy-csm88",
 			},
 			Status: v1.PodStatus{
 				Phase: "Running",
@@ -95,7 +94,6 @@ func TestDelete(t *testing.T) {
 				UID:       "75ab40d2-552a-4c05-82c9-0ddcb3008657",
 				Name:      "coredns-7554568866-26jdf",
 				Namespace: "kube-system",
-				SelfLink:  "/api/v1/namespaces/kube-system/pods/coredns-7554568866-26jdf",
 			},
 			Status: v1.PodStatus{
 				Phase: "Running",
@@ -108,7 +106,6 @@ func TestDelete(t *testing.T) {
 			UID:       "bc5f5839-f62e-44b9-a79e-af250d92dcb1",
 			Name:      "kube-proxy-csm88",
 			Namespace: "kube-system",
-			SelfLink:  "/api/v1/namespaces/kube-system/pods/kube-proxy-csm88",
 		},
 		Status: v1.PodStatus{
 			Phase: "Running",
@@ -119,7 +116,7 @@ func TestDelete(t *testing.T) {
 	assert.True(t, o.refreshed)
 
 	keys := o.ListKeys()
-	assert.Equal(t, 1, len(keys))
+	assert.Len(t, keys, 1)
 	assert.Equal(t, "75ab40d2-552a-4c05-82c9-0ddcb3008657", keys[0])
 }
 
@@ -134,7 +131,6 @@ func TestAdd(t *testing.T) {
 			UID:       "bc5f5839-f62e-44b9-a79e-af250d92dcb1",
 			Name:      "kube-proxy-csm88",
 			Namespace: "kube-system",
-			SelfLink:  "/api/v1/namespaces/kube-system/pods/kube-proxy-csm88",
 		},
 		Status: v1.PodStatus{
 			Phase: "Running",
@@ -152,7 +148,6 @@ func TestUpdate(t *testing.T) {
 				UID:       "bc5f5839-f62e-44b9-a79e-af250d92dcb1",
 				Name:      "kube-proxy-csm88",
 				Namespace: "kube-system",
-				SelfLink:  "/api/v1/namespaces/kube-system/pods/kube-proxy-csm88",
 			},
 			Status: v1.PodStatus{
 				Phase: "Running",
@@ -164,7 +159,6 @@ func TestUpdate(t *testing.T) {
 			UID:       "bc5f5839-f62e-44b9-a79e-af250d92dcb1",
 			Name:      "kube-proxy-csm88",
 			Namespace: "kube-system",
-			SelfLink:  "/api/v1/namespaces/kube-system/pods/kube-proxy-csm88",
 		},
 		Status: v1.PodStatus{
 			Phase: "Stopped",
@@ -174,11 +168,11 @@ func TestUpdate(t *testing.T) {
 	assert.NoError(t, err)
 
 	keys := o.ListKeys()
-	assert.Equal(t, 1, len(keys))
+	assert.Len(t, keys, 1)
 	assert.Equal(t, "bc5f5839-f62e-44b9-a79e-af250d92dcb1", keys[0])
 
 	values := o.List()
-	assert.Equal(t, 1, len(values))
+	assert.Len(t, values, 1)
 	assert.Equal(t, updatedObj, values[0])
 }
 
@@ -190,7 +184,6 @@ func TestReplace(t *testing.T) {
 				UID:       "bc5f5839-f62e-44b9-a79e-af250d92dcb1",
 				Name:      "kube-proxy-csm88",
 				Namespace: "kube-system",
-				SelfLink:  "/api/v1/namespaces/kube-system/pods/kube-proxy-csm88",
 			},
 			Status: v1.PodStatus{
 				Phase: "Running",
@@ -201,7 +194,6 @@ func TestReplace(t *testing.T) {
 				UID:       "75ab40d2-552a-4c05-82c9-0ddcb3008657",
 				Name:      "coredns-7554568866-26jdf",
 				Namespace: "kube-system",
-				SelfLink:  "/api/v1/namespaces/kube-system/pods/coredns-7554568866-26jdf",
 			},
 			Status: v1.PodStatus{
 				Phase: "Running",

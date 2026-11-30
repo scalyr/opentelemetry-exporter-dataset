@@ -12,19 +12,19 @@
     },
 	"asserts": {
 		"msg": {
-			"$numberInt": "0"
+			"$numberInt": "1"
 		},
 		"regular": {
-			"$numberInt": "0"
+			"$numberInt": "2"
 		},
 		"rollovers": {
-			"$numberInt": "0"
+			"$numberInt": "9"
 		},
 		"user": {
-			"$numberInt": "0"
+			"$numberInt": "3"
 		},
 		"warning": {
-			"$numberInt": "0"
+			"$numberInt": "4"
 		}
 	},
 	"connections": {
@@ -125,24 +125,24 @@
 	"globalLock": {
 		"activeClients": {
 			"readers": {
-				"$numberInt": "0"
+				"$numberInt": "1"
 			},
 			"total": {
-				"$numberInt": "16"
+				"$numberInt": "3"
 			},
 			"writers": {
-				"$numberInt": "0"
+				"$numberInt": "2"
 			}
 		},
 		"currentQueue": {
 			"readers": {
-				"$numberInt": "0"
+				"$numberInt": "5"
 			},
 			"total": {
-				"$numberInt": "0"
+				"$numberInt": "12"
 			},
 			"writers": {
-				"$numberInt": "0"
+				"$numberInt": "7"
 			}
 		},
 		"totalTime": {
@@ -364,6 +364,16 @@
 		}
 	},
 	"metrics": {
+		"getLastError": {
+			"wtime": {
+				"num": {
+					"$numberInt": "4"
+				},
+				"totalMillis": {
+					"$numberInt": "2500"
+				}
+			}
+		},
 		"cursor": {
             "timedOut": {
                 "$numberLong": "0"
@@ -379,6 +389,22 @@
                     "$numberLong": "0"
                 }
             }
+        },
+        "queryExecutor": {
+            "scanned": {
+                "$numberLong": "123456"
+            },
+            "scannedObjects": {
+                "$numberLong": "234567"
+            },
+            "collectionScans": {
+                "nonTailable": {
+                    "$numberLong": "900"
+                },
+                "total": {
+                    "$numberLong": "1200"
+                }
+            }
         }
 	},
 	"process": "mongod",
@@ -392,11 +418,63 @@
 	"wiredTiger": {
 		"cache": {
 			"pages read into cache": 14,
-			"pages requested from the cache": 215
+			"pages requested from the cache": 215,
+			"bytes read into cache": 10
 		},
 		"session": {
 			"open session count": {
 				"$numberInt": "19"
+			}
+		},
+		"checkpoint": {
+			"total succeed number of checkpoints": {
+				"$numberInt": "42"
+			}
+		},
+		"log": {
+			"log bytes written": {
+				"$numberLong": "1048576000"
+			},
+			"log write operations": {
+				"$numberLong": "12345"
+			},
+			"log sync operations": {
+				"$numberLong": "2345"
+			},
+			"log flush operations": {
+				"$numberLong": "8100"
+			},
+			"log sync time duration (usecs)": {
+				"$numberLong": "5000000"
+			}
+		},
+		"connection": {
+			"total fsync I/Os": {
+				"$numberLong": "42"
+			}
+		},
+		"concurrentTransactions": {
+			"read": {
+				"out": {
+					"$numberInt": "3"
+				},
+				"available": {
+					"$numberInt": "125"
+				},
+				"totalTickets": {
+					"$numberInt": "128"
+				}
+			},
+			"write": {
+				"out": {
+					"$numberInt": "1"
+				},
+				"available": {
+					"$numberInt": "127"
+				},
+				"totalTickets": {
+					"$numberInt": "128"
+				}
 			}
 		}
 	},

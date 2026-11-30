@@ -11,10 +11,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/k8sconfig"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/metadata"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/pod"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -44,7 +46,12 @@ func TestLoadConfig(t *testing.T) {
 					AuthType: k8sconfig.AuthTypeServiceAccount,
 				},
 				MetadataCollectionInterval: 30 * time.Minute,
-				MetricsBuilderConfig:       metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig:       metadata.NewDefaultMetricsBuilderConfig(),
+				ContainerMetricsConfig: pod.ContainerMetricsConfig{
+					CollectSidecarContainerMetrics:   true,
+					CollectAllInitContainerMetrics:   true,
+					CollectEphemeralContainerMetrics: true,
+				},
 			},
 		},
 		{
@@ -57,7 +64,7 @@ func TestLoadConfig(t *testing.T) {
 					AuthType: k8sconfig.AuthTypeServiceAccount,
 				},
 				MetadataCollectionInterval: 5 * time.Minute,
-				MetricsBuilderConfig:       metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig:       metadata.NewDefaultMetricsBuilderConfig(),
 			},
 		},
 	}
@@ -71,7 +78,7 @@ func TestLoadConfig(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sub.Unmarshal(cfg))
 
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}
@@ -83,9 +90,9 @@ func TestInvalidConfig(t *testing.T) {
 		Distribution:       distributionKubernetes,
 		CollectionInterval: 30 * time.Second,
 	}
-	err := component.ValidateConfig(cfg)
+	err := confmap.Validate(cfg)
 	assert.Error(t, err)
-	assert.Equal(t, "invalid authType for kubernetes: ", err.Error())
+	assert.ErrorContains(t, err, "invalid authType for kubernetes: ")
 
 	// Wrong distro
 	cfg = &Config{
@@ -93,7 +100,8 @@ func TestInvalidConfig(t *testing.T) {
 		Distribution:       "wrong",
 		CollectionInterval: 30 * time.Second,
 	}
-	err = component.ValidateConfig(cfg)
+	expectedErr := "\"wrong\" is not a supported distribution. Must be one of: \"openshift\", \"kubernetes\""
+	err = confmap.Validate(cfg)
 	assert.Error(t, err)
-	assert.Equal(t, "\"wrong\" is not a supported distribution. Must be one of: \"openshift\", \"kubernetes\"", err.Error())
+	assert.ErrorContains(t, err, expectedErr)
 }

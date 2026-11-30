@@ -21,7 +21,8 @@ func NewFactory() processor.Factory {
 	return processor.NewFactory(
 		metadata.Type,
 		createDefaultConfig,
-		processor.WithLogs(createLogsProcessor, metadata.LogsStability))
+		processor.WithLogs(createLogsProcessor, metadata.LogsStability),
+	)
 }
 
 // Note: This isn't a valid configuration because the processor would do no work.
@@ -37,7 +38,8 @@ func createLogsProcessor(
 	_ context.Context,
 	set processor.Settings,
 	cfg component.Config,
-	nextConsumer consumer.Logs) (processor.Logs, error) {
+	nextConsumer consumer.Logs,
+) (processor.Logs, error) {
 	pCfg, ok := cfg.(*Config)
 	if !ok {
 		return nil, errors.New("could not initialize logs transform processor")
