@@ -1,25 +1,23 @@
-FROM python:3.11-slim-bullseye
+# Every base image is pinned by tag and digest; Dependabot bumps both, and the
+# Python tag is the source of truth for the repo's Python version (see
+# scripts/sync-versions.sh).
+FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
 
-ENV POETRY_HOME="/opt/poetry" \
-    POETRY_VERSION=1.4.0
-ENV PATH="$POETRY_HOME/bin:$PATH"
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
-RUN apt-get update
-RUN apt-get install -y curl
+# uv installs exactly what uv.lock lists, into the image's Python.
+COPY --from=uv /uv /bin/uv
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PATH="/code/.venv/bin:$PATH"
 
-RUN curl -sSL https://install.python-poetry.org | python3 -
-RUN poetry --version
-
-# Copy only requirements to cache them in docker layer
+# Copy only the lock first so the dependency layer is cached.
 WORKDIR /code
-COPY poetry.lock pyproject.toml /code/
+COPY pyproject.toml uv.lock .python-version /code/
+RUN uv sync --frozen --no-dev
 
-# Project initialization:
-RUN poetry config virtualenvs.create false
-RUN poetry install --no-interaction --no-ansi --no-root
-
-# Creating folders, and files for a project:
 COPY . /code
 
 # https://www.uvicorn.org/settings/
-CMD ["poetry", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--workers", "20"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--workers", "20"]

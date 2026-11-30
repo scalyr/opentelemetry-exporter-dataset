@@ -1,20 +1,16 @@
 import asyncio
-from collections import defaultdict
 import copy
 import gzip
 import json
 import logging
 import random
-from struct import unpack
 import time
-from typing import Any, Callable, Dict, List, Optional, Union, Literal
 import zlib
+from collections import defaultdict
+from struct import unpack
+from typing import Any, Callable, Dict, List, Optional, Union
 
-from fastapi import FastAPI
-from fastapi import Header
-from fastapi import Request
-from fastapi import Response
-from fastapi import status
+from fastapi import FastAPI, Header, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -28,9 +24,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
-requests_stats = defaultdict(
-    lambda: defaultdict(int)
-)  # type: Dict[str, Dict[str, int]]
+requests_stats = defaultdict(lambda: defaultdict(int))  # type: Dict[str, Dict[str, int]]
 events_stats = defaultdict(lambda: defaultdict(int))  # type: Dict[str, Dict[str, int]]
 
 events_stats["total"]["total"] = 0
@@ -195,11 +189,14 @@ class AddEventsResponse(BaseModel):
     bytesCharged: int
 
 
+# Every field the client may omit has a default: pydantic v2 treats
+# `Optional[X]` without one as required, while dataset-go (the collector's
+# client) tags all of them `omitempty` (pkg/api/add_events/add_events.go).
 class Event(BaseModel):
-    sev: Optional[int]
-    ts: Optional[str]
-    log: Optional[str]
-    thread: Optional[str]
+    sev: Optional[int] = None
+    ts: Optional[str] = None
+    log: Optional[str] = None
+    thread: Optional[str] = None
     attrs: Dict[str, Any]
 
 
@@ -213,25 +210,21 @@ class Log(BaseModel):
     attrs: Dict[str, Any]
 
 
+# The collector sends only serverHost; an empty {} is valid too.
 class SessionInfo(BaseModel):
-    serverType: Optional[str]
-    serverId: Optional[str]
-    region: Optional[str]
-
-class Empty(BaseModel):
-    class Config:
-        extra = "forbid"
+    serverHost: Optional[str] = None
+    serverType: Optional[str] = None
+    serverId: Optional[str] = None
+    region: Optional[str] = None
 
 
 class AddEventsRequestParams(BaseModel):
     token: str
     session: str
-    # NOTE: sessionInfo being empty dict aka {} is valid and accepted by DataSet API so we also
-    # handle it here
-    sessionInfo: Optional[SessionInfo] | Empty
-    events: Optional[List[Event]]
-    threads: Optional[List[Thread]]
-    logs: Optional[List[Log]]
+    sessionInfo: Optional[SessionInfo] = None
+    events: Optional[List[Event]] = None
+    threads: Optional[List[Thread]] = None
+    logs: Optional[List[Log]] = None
 
 
 @app.get("/")

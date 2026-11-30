@@ -1,24 +1,18 @@
-[tool.poetry]
+# Generates mock log lines for the e2e tests. Managed by uv like the repo's dev
+# tools (see the root pyproject.toml); no runtime dependencies, run it with
+# `uv run python generate.py`. Linted by the root ruff and ty hooks.
+[project]
 name = "logs-generator"
 version = "0.0.1"
-description = ""
-authors = ["Martin Majlis <martin.majlis@sentinelone.com>"]
-readme = "README.md"
-packages = [{include = ".."}]
+requires-python = ">=3.15"
+dependencies = []
 
-[tool.poetry.dependencies]
-python = "^3.9"
+[tool.uv]
+package = false
 
-[tool.poetry.scripts]
-generate = "generate:main"
-
-
-[tool.poetry.group.dev.dependencies]
-mypy = "^1.11.1"
-black = "^24.8.0"
-flake8 = "^7.1.1"
-isort = "^5.12.0"
-
-[build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+# The repo is public: lock against PyPI, never a private mirror from a
+# developer's own uv config.
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true

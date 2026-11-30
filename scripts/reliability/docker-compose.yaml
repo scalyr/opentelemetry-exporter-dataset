@@ -61,13 +61,15 @@ services:
     logging: *logging
 
   server-control-rel:
-    image: curlimages/curl
+    image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
     container_name: server-control-rel
     deploy:
       resources:
         limits:
           memory: 500M
-    restart: unless-stopped
+    # No restart policy: this one-shot script ends the run (test.sh uses
+    # --abort-on-container-exit), and a restarting container keeps
+    # `docker compose up` from returning, so the CI step timed out.
     depends_on:
       - dataset-dummy-server-rel
     volumes:

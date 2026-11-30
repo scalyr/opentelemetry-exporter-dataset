@@ -1,0 +1,65 @@
+name: Sync versions on Dependabot Docker updates
+
+# Dependabot keeps the Docker images current, but cannot edit the other files
+# that name the Python or Go version (scripts/sync-versions.sh lists them), so
+# its docker PRs would fail `sync-versions.sh --check`. This runs the sync on
+# those PRs and pushes the result to the PR branch.
+#
+# A push made with GITHUB_TOKEN triggers no workflows, so the workflows that
+# hold the required checks are then started with workflow_dispatch on the PR
+# branch; their check runs land on the new head commit, which is what branch
+# protection and auto-merge evaluate. After this push Dependabot no longer
+# rebases the PR itself; comment `@dependabot recreate` if main moves on.
+#
+# Runs on `pull_request`, not `pull_request_target`, like auto-merge.yaml:
+# the branch is Dependabot's, and only its docker updates are touched.
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  sync:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      (startsWith(github.head_ref, 'dependabot/docker/') ||
+       startsWith(github.head_ref, 'dependabot/docker_compose/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # push the sync commit
+      actions: write  # dispatch the workflows with the required checks
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.head_ref }}
+          # The last step pushes the sync commit with these credentials.
+          persist-credentials: true  # zizmor: ignore[artipacked]
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Sync with the Docker images
+        run: ./scripts/sync-versions.sh
+
+      - name: Push and re-run the required checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          if git diff --quiet; then
+            echo "Already in sync; the PR's own CI run is valid."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -u
+          git commit -m "Sync Python and Go versions with the Docker images"
+          git push origin "HEAD:${BRANCH}"
+          for workflow in code-quality.yaml e2e-test.yaml benchmarks.yaml; do
+            gh workflow run "${workflow}" --ref "${BRANCH}"
+          done

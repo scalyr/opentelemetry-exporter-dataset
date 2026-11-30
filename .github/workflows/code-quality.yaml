@@ -1,6 +1,9 @@
 name: Check code quality
 
 on:
+  # Started by dependabot-sync-versions.yaml and upgrade.yaml, whose GITHUB_TOKEN
+  # pushes and PRs trigger no workflows.
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -21,52 +24,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # One job, not a Go-version matrix: the hooks lint files, not the exporter
+  # build, and the Go tools need the Go version tools/go.mod declares.
   code_quality_lint:
-    name: Code Quality, Lint - ${{ matrix.go }}
+    name: Code Quality, Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      matrix:
-        go: ['1.21', '1.22']
+    timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          submodules: 'true'
-          token: ${{ github.token }}
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      # Python and every Python tool come from uv.lock (pyproject.toml).
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          python-version: 3.11
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Check every uv.lock matches its pyproject.toml
+        run: |
+          uv lock --check
+          uv lock --check --project dummy-server
+          uv lock --check --project logs-generator
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: ${{ matrix.go }}
+          # The images' Go (scripts/sync-versions.sh), not tools/go.mod's floor.
+          go-version-file: .go-version
           cache: true
-          cache-dependency-path: |
-            dataset-go/go.sum
-            opentelemetry-collector-contrib/go.sum
-            opentelemetry-collector-releases/go.sum
-            scalyr-opentelemetry-collector-contrib/go.sum
+          cache-dependency-path: tools/go.sum
 
-      - name: Install Go Dev tools
-        run: |
-          ./dataset-go/scripts/install-dev-tools.sh
+      - name: Check Python and Go versions match the Docker images
+        run: ./scripts/sync-versions.sh --check
 
-      - name: Install pre-commit
-        run: |
-          python -m pip install -U pip
-          python -m pip install pre-commit
+      - name: Test the scripts in scripts/
+        run: make test-scripts
 
-      - name: Install pre-commit hooks
-        run: |
-          pre-commit install
+      - name: Install pinned dev tools and the git hook
+        run: make pre-commit-install
 
       - name: Run pre-commit
-        run: |
-          pre-commit run -a
+        run: make lint
 
       - name: Notify Slack on Failure
         if: ${{ failure() && github.ref_name == 'main' }}
@@ -78,27 +79,100 @@ jobs:
           steps: ${{ toJson(steps) }}
           channel: '#eng-dataset-o11y'
 
-  unit_tests:
-    name: OTel Unit Tests - ${{ matrix.go }}
+  # Computes the Go and Python versions at run time (scripts/go-versions.sh,
+  # scripts/python-versions.sh): each floor up to the latest supported release,
+  # so a new release is tested on the next run and nothing drifts from go.mod
+  # or requires-python. python-versions.sh fails once the floor is end-of-life.
+  versions:
+    name: Resolve Go and Python versions
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      go-matrix: ${{ steps.go.outputs.matrix }}
+      python-matrix: ${{ steps.python.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: go
+        shell: bash  # adds -o pipefail, so a script failure is not masked by tee
+        run: ./scripts/go-versions.sh | tee -a "$GITHUB_OUTPUT"
+      - id: python
+        shell: bash
+        run: ./scripts/python-versions.sh | tee -a "$GITHUB_OUTPUT"
+
+  python_apps:
+    name: Python Apps - ${{ matrix.python }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       matrix:
-        go: ['1.21', '1.22']
+        python: ${{ fromJSON(needs.versions.outputs.python-matrix) }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: '**/uv.lock'
+
+      # Each app's .venv on this matrix Python (overriding .python-version);
+      # ty, a root dev tool, then checks the code against that environment.
+      - name: Sync the apps on Python ${{ matrix.python }}
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: |
+          uv sync --frozen
+          uv sync --frozen --project dummy-server --python "${PYTHON}"
+          uv sync --frozen --project logs-generator --python "${PYTHON}"
+
+      - name: Type-check with ty
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: |
+          uv run --frozen ty check --project dummy-server --python dummy-server/.venv --python-version "${PYTHON}"
+          uv run --frozen ty check --project logs-generator --python logs-generator/.venv --python-version "${PYTHON}"
+
+      - name: Test dummy-server
+        working-directory: dummy-server
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: uv run --frozen --python "${PYTHON}" pytest test.py test_add_events.py
+
+      - name: Run logs-generator
+        working-directory: logs-generator
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: uv run --frozen --python "${PYTHON}" python generate.py --lines=10 --seed=42
+
+  unit_tests:
+    name: OTel Unit Tests - ${{ matrix.go }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        go: ${{ fromJSON(needs.versions.outputs.go-matrix) }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
           submodules: 'true'
           token: ${{ github.token }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: 3.11
+          python-version-file: .python-version
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: ${{ matrix.go }}
           cache: true
@@ -107,10 +181,6 @@ jobs:
             opentelemetry-collector-contrib/go.sum
             opentelemetry-collector-releases/go.sum
             scalyr-opentelemetry-collector-contrib/go.sum
-
-      - name: Install Go Dev tools
-        run: |
-          ./dataset-go/scripts/install-dev-tools.sh
 
       - name: OTel Unit Tests
         run: |
@@ -122,7 +192,7 @@ jobs:
 
       - name: Upload coverage reports to Codecov
         if: ${{ github.event_name != 'schedule' }}
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./scalyr-opentelemetry-collector-contrib/exporter/datasetexporter/coverage.txt

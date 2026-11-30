@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
+#
+# Replaces the dataset-go version in the files that pin it (literal string
+# replacement; see replace_version in common.sh). Used by scripts/upgrade.sh.
+#
+# Usage: $0 -f <from_version> -t <to_version>
+#
+# Environment:
+#   REPO_ROOT  repository root (default: parent of this script's directory)
 
-set -e
+set -euo pipefail
 
-SCRIPT_DIR=$(readlink -f "$(dirname "${BASH_SOURCE[0]}")")
-# shellcheck disable=SC1090,SC1091
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck disable=SC1091
 source "${SCRIPT_DIR}/common.sh"
-
 enable_debug_mode_if_set
 
-source "${SCRIPT_DIR}/check-for-gnu-tools.sh"
-
-ROOT_DIR=$(readlink -f "${SCRIPT_DIR}/..")
+ROOT_DIR=${REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}
 
 FROM_VERSION=""
 TO_VERSION=""
@@ -59,18 +64,5 @@ fi
 
 log "Updating dataset-go versions in files from ${FROM_VERSION} to ${TO_VERSION}"
 
-
-function update() {
-  from=${2//v/};
-  to=${3//v/};
-  if [ ! -f "${1}" ]; then
-    echo "File ${1} does not exist"
-    exit 1
-  fi
-  echo "Updating file ${1}: from ${from} to ${to}"
-  sed -i '' "s/${from}/${to}/g" "${1}"
-  git --no-pager diff "${1}"
-}
-
-update "${ROOT_DIR}/otelcol-builder.datasetexporter-latest.yaml" "${FROM_VERSION}" "${TO_VERSION}"
-update "${ROOT_DIR}/otelcol-builder.yaml" "${FROM_VERSION}" "${TO_VERSION}"
+replace_version "${ROOT_DIR}/otelcol-builder.datasetexporter-latest.yaml" "${FROM_VERSION}" "${TO_VERSION}"
+replace_version "${ROOT_DIR}/otelcol-builder.yaml" "${FROM_VERSION}" "${TO_VERSION}"

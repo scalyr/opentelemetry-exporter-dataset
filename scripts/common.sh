@@ -15,3 +15,19 @@ function enable_debug_mode_if_set() {
     set -x
   fi
 }
+
+# replace_version FILE FROM TO : replaces every literal FROM with TO in FILE
+# (a leading "v" is dropped from both, so v0.1.0 and 0.1.0 are equivalent).
+# Literal, not a regex, so the dots in a version match only dots; works with
+# GNU and BSD tools alike.
+function replace_version() {
+  local file="$1" from="${2#v}" to="${3#v}" content
+  if [[ ! -f "${file}" ]]; then
+    echo "ERROR: ${file} does not exist" >&2
+    return 1
+  fi
+  content=$(<"${file}")
+  # The replacement stays unquoted: bash 3.2 (macOS) would keep the quotes.
+  printf '%s\n' "${content//"${from}"/${to}}" >"${file}"
+  echo "Updated ${file}: ${from} -> ${to}"
+}
