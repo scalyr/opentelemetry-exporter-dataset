@@ -1,0 +1,27 @@
+extensions:
+  opamp:
+    instance_uid: "{{.InstanceUid}}"
+    server:
+      ws:
+        endpoint: "ws://127.0.0.1:{{.SupervisorPort}}/v1/opamp"
+        tls:
+          insecure: true
+    ppid: {{.PID}}
+    ppid_poll_interval: {{.PPIDPollInterval}}
+{{- if .ReportRawConfig}}
+    reports_raw_config: true
+{{- end}}
+    capabilities:
+      reports_available_components: {{.ReportsAvailableComponents}}
+{{- if .IncludeResourceAttributes}}
+    agent_description:
+      include_resource_attributes: true
+{{- end}}
+
+service:
+  extensions: [opamp]
+  telemetry:
+    resource:
+      attributes:
+        - name: service.instance.id
+          value: "{{.InstanceUid}}"

@@ -1,0 +1,32 @@
+name: "Close stale issues"
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "12 5 * * *" # arbitrary time not to DDOS GitHub
+
+permissions:
+  contents: read
+
+jobs:
+  stale:
+    permissions:
+      issues: write # required for closing stale issues
+    runs-on: ubuntu-slim
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check rate_limit before
+        run: gh api /rate_limit
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          close-issue-message: 'This issue has been closed as inactive because it has been stale for 120 days with no activity.'
+          close-issue-label: 'closed as inactive'
+          days-before-issue-stale: -1 # Stale label is applied by mark-issues-as-stale.yml
+          days-before-issue-close: 60
+          exempt-issue-labels: 'never stale'
+          ascending: true
+          operations-per-run: 6000
+      - name: Check rate_limit after
+        run: gh api /rate_limit
+

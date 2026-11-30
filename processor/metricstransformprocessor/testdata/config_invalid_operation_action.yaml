@@ -1,0 +1,6 @@
+metrics_transform:
+  transforms:
+    - include: old_name
+      action: update
+      operations:
+        - action: invalid

@@ -1,38 +1,55 @@
+local/
+vendor/
+
+# Dev Container
+/.devcontainer/
+
+# GoLand IDEA
+/.idea/
+*.iml
+
+# VS Code
+.vscode
+*.code-workspace
+
+# Cursor
+.cursor
+
+# Project IDX
+.idx/
+
 # Binaries for programs and plugins
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
+bin/
+dist/
+.tools/
 
-# Test binary, built with `go test -c`
-*.test
+# Emacs
+*~
+\#*\#
 
-# Output of the go coverage tool, specifically when used with LiteIDE
-*.out
+# Miscellaneous files
+*.sw[op]
+*.DS_Store
+__debug_bin*
 
-# folder created by Idea
-.idea
+# Coverage
+coverage/*
+*-coverage.txt
+integration-coverage.html
+internal/tools/testresults/*
 
-# Dependency directories (remove the comment below to include it)
-vendor/
+# Wix
+*.wixobj
+*.wixpdb
 
-# ignore generated collector
-otelcol-dataset
+go.work*
 
-out*.log
+/result
 
-# test data
-otc/
-logs-*.log
-benchmark.log
-
-# nodejs packages
-node_modules/
-
-# python virtualenv
-.venv
-
-# temporary files
-/traces.json
-/logs.json
+# API compatibility snapshots
+/internal/data/apidiff/
