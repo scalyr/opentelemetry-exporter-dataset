@@ -84,6 +84,7 @@ dist:
   module: github.com/open-telemetry/opentelemetry-collector-contrib/cmd/otelcontribcol
   name: otelcontribcol
   description: Local OpenTelemetry Collector Contrib binary, testing only.
+  output_path: ./cmd/otelcontribcol
   version: 0.106.1-dev
   otelcol_version: 0.106.1
 exporters:
@@ -135,7 +136,7 @@ else
 fi
 generated="${repo}/otelcol-builder.datasetexporter-latest.yaml"
 if grep -q '^  name: otelcol-contrib-datasetexporter-latest$' "${generated}" &&
-  grep -q '^  output_path: ./_build$' "${generated}" &&
+  [[ "$(grep -c '^  output_path:' "${generated}")" == 1 ]] && grep -q '^  output_path: ./_build$' "${generated}" &&
   ! grep -q 'module:' "${generated}" && ! grep -q '=> \.\./\.\./' "${generated}" &&
   grep -q 'datasetexporter => ./../scalyr-opentelemetry-collector-contrib/exporter/datasetexporter$' "${generated}" &&
   grep -q 'go-ieproxy => github.com/mattn/go-ieproxy v0.0.1$' "${generated}"; then

@@ -40,6 +40,8 @@ trap 'rm -f "${tmp}"' EXIT
   awk -v description="${DESCRIPTION}" '
     # The distribution is built from this directory, not as a module.
     /^ *module: / { next }
+    # Upstream may set its own output_path (0.166 does); ours is added below.
+    /^  output_path: / { next }
     # Upstream replaces point into the contrib checkout (../../); ours are below.
     / +=> +\.\.\/\.\.\// { next }
     /name: / { sub(/name: .*/, "name: otelcol-contrib-datasetexporter-latest") }
