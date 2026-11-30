@@ -105,9 +105,11 @@ For the configuration option you should check [documentation](datasetexporter/RE
 Every linter and build tool is pinned, so local runs and CI use the same versions:
 Python tools (pre-commit and everything its hooks run) in [pyproject.toml](pyproject.toml) / `uv.lock`,
 Go tools (goimports, gocyclo, the OCB builder) in [tools/go.mod](tools/go.mod).
+The Python apps [dummy-server](dummy-server) and [logs-generator](logs-generator) are uv projects too,
+each with its own `uv.lock` so its Docker build context stays self-contained.
 You need only [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Go](https://go.dev/doc/install).
 
-* `make pre-commit-install` - install all the pinned tools and the git pre-commit hook
+* `make pre-commit-install` - install all the pinned tools, both Python apps' environments, and the git pre-commit hook
 * `make lint` - run every pre-commit hook on all files
 * `make dev-tools-update` - upgrade the pinned tools (Dependabot also does this weekly)
 * `make help` - list the documented targets

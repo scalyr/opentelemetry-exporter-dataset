@@ -12,15 +12,15 @@ docker-run:
       dataset-dummy-server
 
 local-build:
-	poetry install --no-interaction --no-ansi --no-root
+	uv sync --frozen
 local-run: run
 
 run: run-http
 run-http:
-	poetry run uvicorn main:app --port 8000 --host 0.0.0.0 --reload
+	uv run --frozen uvicorn main:app --port 8000 --host 0.0.0.0 --reload
 
 run-https:
-	poetry run uvicorn main:app --port 8443 --host 0.0.0.0 --ssl-keyfile=./localhost+3-key.pem --ssl-certfile=./localhost+3.pem --reload
+	uv run --frozen uvicorn main:app --port 8443 --host 0.0.0.0 --ssl-keyfile=./localhost+3-key.pem --ssl-certfile=./localhost+3.pem --reload
 
 set-http-code:
 	curl -X GET 'http://127.0.0.1:8000/params/?http_code='$(CODE)
@@ -61,7 +61,7 @@ stats:
 
 coverage: tests
 tests:
-	poetry run pytest test.py
+	uv run --frozen pytest test.py
 
 set-state-ok: \
 	reset-api-message \
@@ -73,7 +73,3 @@ set-state-ok: \
 set-state-retry-later: set-state-ok
 	$(MAKE) set-http-code CODE=429
 	$(MAKE) set-retry-after-s RETRY_AFTER=30
-
-gen-requirements:
-	poetry export -f requirements.txt -o requirements.txt
-	poetry export --dev -f requirements.txt -o requirements-dev.txt

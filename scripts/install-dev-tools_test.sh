@@ -101,10 +101,17 @@ else
   fail "syncs the locked tools, then installs the git hook with the locked pre-commit" "got: ${first_two}"
 fi
 
-if [[ "$(sed -n '3,$p' "${calls}")" == "go -C ${repo_root}/tools build tool" ]]; then
+if [[ "$(sed -n '3p' "${calls}")" == "go -C ${repo_root}/tools build tool" ]]; then
   pass "builds the Go tools pinned in tools/go.mod after the Python tools"
 else
   fail "builds the Go tools pinned in tools/go.mod after the Python tools" "calls: $(cat "${calls}")"
+fi
+
+want=$'uv sync --frozen --project '"${repo_root}"$'/dummy-server\nuv sync --frozen --project '"${repo_root}"'/logs-generator'
+if [[ "$(sed -n '4,$p' "${calls}")" == "${want}" ]]; then
+  pass "syncs each Python project from its own uv.lock, last"
+else
+  fail "syncs each Python project from its own uv.lock, last" "calls: $(cat "${calls}")"
 fi
 
 # --- Sad path ----------------------------------------------------------------
@@ -148,36 +155,81 @@ else
   fail "works when started from a subdirectory" "rc=${rc}; output: ${out}"
 fi
 
-# --- Seam: the committed lock matches pyproject.toml --------------------------
+# --- Seam and conformance: every uv project (dev tools and the Python apps) ---
 
-if command -v uv >/dev/null; then
-  if lock_out=$(cd "${repo_root}" && uv lock --check 2>&1); then
-    pass "uv.lock is up to date with pyproject.toml"
+# Every directory with a pyproject.toml must be a uv project; Poetry is gone.
+uv_projects=". dummy-server logs-generator"
+found_projects=$(cd "${repo_root}" && git ls-files -- '*pyproject.toml' | xargs -n1 dirname | sort | tr '\n' ' ')
+if [[ "${found_projects}" == "$(tr ' ' '\n' <<<"${uv_projects}" | sort | tr '\n' ' ')" ]]; then
+  pass "the checked uv projects are every pyproject.toml in the repo"
+else
+  fail "the checked uv projects are every pyproject.toml in the repo" "found: ${found_projects}"
+fi
+leftovers=$(cd "${repo_root}" && {
+  git ls-files -- '*poetry.lock'
+  git ls-files -z -- '*pyproject.toml' '*/Dockerfile' '*/Makefile' |
+    grep -zvE '^(dataset-go|opentelemetry-collector-contrib|opentelemetry-collector-releases|scalyr-opentelemetry-collector-contrib)/' |
+    xargs -0 grep -il 'poetry' || true
+})
+if [[ -z "${leftovers}" ]]; then
+  pass "no Poetry left in the uv projects"
+else
+  fail "no Poetry left in the uv projects" "${leftovers}"
+fi
+
+for project in ${uv_projects}; do
+  dir="${repo_root}/${project}"
+  label="${project}/uv.lock"
+  [[ "${project}" == . ]] && label="uv.lock"
+
+  if command -v uv >/dev/null; then
+    if lock_out=$(cd "${dir}" && uv lock --check 2>&1); then
+      pass "${label} is up to date with its pyproject.toml"
+    else
+      fail "${label} is up to date with its pyproject.toml" "${lock_out}"
+    fi
   else
-    fail "uv.lock is up to date with pyproject.toml" "${lock_out}"
+    skip "uv not installed; ${label} consistency not checked"
   fi
-else
-  skip "uv not installed; uv.lock consistency not checked"
-fi
 
-# A developer's own index (UV_INDEX_URL, uv.toml) must not leak into the lock.
-other_sources=$(grep -oE 'registry = "[^"]*"|url = "https://[^/"]*' "${repo_root}/uv.lock" |
-  grep -vE 'registry = "https://pypi.org/simple"|url = "https://files.pythonhosted.org' | sort -u)
-if [[ -z "${other_sources}" ]]; then
-  pass "uv.lock resolves only from PyPI"
-else
-  fail "uv.lock resolves only from PyPI" "${other_sources}"
-fi
+  # A developer's own index (UV_INDEX_URL, uv.toml) must not leak into the lock.
+  other_sources=$(grep -oE 'registry = "[^"]*"|url = "https://[^/"]*' "${dir}/uv.lock" |
+    grep -vE 'registry = "https://pypi.org/simple"|url = "https://files.pythonhosted.org' | sort -u)
+  if [[ -z "${other_sources}" ]]; then
+    pass "${label} resolves only from PyPI"
+  else
+    fail "${label} resolves only from PyPI" "${other_sources}"
+  fi
 
-# .python-version (what uv installs) must be the requires-python floor, so
-# the version everyone runs is the oldest one the lock promises to support.
-floor=$(sed -n 's/^requires-python = ">=\([0-9.]*\)"$/\1/p' "${repo_root}/pyproject.toml")
-pinned=$(cat "${repo_root}/.python-version" 2>/dev/null)
-if [[ -n "${floor}" && "${pinned}" == "${floor}" ]]; then
-  pass ".python-version matches the requires-python floor (${floor})"
-else
-  fail ".python-version matches the requires-python floor" "requires-python >=${floor:-?}, .python-version ${pinned:-missing}"
-fi
+  # .python-version (what uv installs) must be the requires-python floor, so
+  # the version everyone runs is the oldest one the lock promises to support.
+  floor=$(sed -n 's/^requires-python = ">=\([0-9.]*\)"$/\1/p' "${dir}/pyproject.toml")
+  pinned=$(cat "${dir}/.python-version" 2>/dev/null)
+  if [[ -n "${floor}" && "${pinned}" == "${floor}" ]]; then
+    pass "${project}/.python-version matches the requires-python floor (${floor})"
+  else
+    fail "${project}/.python-version matches the requires-python floor" \
+      "requires-python >=${floor:-?}, .python-version ${pinned:-missing}"
+  fi
+
+  # The image must run the Python the lock was resolved and tested for, and
+  # install from the lock (UV_PYTHON_DOWNLOADS=never keeps uv on that Python).
+  # (The root Dockerfile builds the Go collector.)
+  if [[ "${project}" != . ]]; then
+    base=$(sed -n 's/^FROM python:\([0-9.]*\)-.*/\1/p' "${dir}/Dockerfile")
+    if [[ "${base}" == "${pinned}" ]]; then
+      pass "${project}/Dockerfile uses Python ${pinned}"
+    else
+      fail "${project}/Dockerfile uses Python ${pinned:-?}" "FROM python:${base:-?}"
+    fi
+    if grep -q 'uv sync --frozen --no-dev' "${dir}/Dockerfile" &&
+      grep -q 'UV_PYTHON_DOWNLOADS=never' "${dir}/Dockerfile"; then
+      pass "${project}/Dockerfile installs from uv.lock into the image's Python"
+    else
+      fail "${project}/Dockerfile installs from uv.lock into the image's Python"
+    fi
+  fi
+done
 
 # --- Conformance: every local hook runs a tool pinned in pyproject.toml -------
 

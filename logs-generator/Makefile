@@ -25,17 +25,12 @@ docker-run-with-args:
 
 .PHONY: local-build
 local-build:
-	poetry install --no-interaction --no-ansi --no-root
+	uv sync --frozen
 
 .PHONY: local-run
 local-run:
-	poetry run generate
+	uv run --frozen python generate.py
 
 .PHONY: local-run-with-args
 local-run-with-args:
-	poetry run generate --lines=50 --line-length-mu=30 --line-length-sigma=1 --seed=42
-
-
-gen-requirements:
-	poetry export -f requirements.txt -o requirements.txt
-	poetry export --dev -f requirements.txt -o requirements-dev.txt
+	uv run --frozen python generate.py --lines=50 --line-length-mu=30 --line-length-sigma=1 --seed=42

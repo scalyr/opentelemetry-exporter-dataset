@@ -1,26 +1,32 @@
-[tool.poetry]
+# Fake DataSet addEvents server used by the e2e, reliability and benchmark
+# tests. Managed by uv like the repo's dev tools (see the root pyproject.toml);
+# not a package, so `uv sync` installs only the dependencies.
+[project]
 name = "dummy-server"
 version = "0.0.1"
-description = ""
-authors = ["Martin Majlis <martin.majlis@sentinelone.com>"]
-readme = "README.md"
-packages = [{include = "dummy_server"}]
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.111.1,<0.112",
+  "pyhocon>=0.3.61,<0.4",
+  "uvicorn>=0.30.5,<0.31",
+]
 
-[tool.poetry.dependencies]
-python = "^3.9"
-fastapi = "^0.111.1"
-uvicorn = "^0.30.5"
-pyhocon = "^0.3.61"
+[dependency-groups]
+dev = [
+  "black>=24.8.0,<25",
+  "ddt>=1.6.0,<2",
+  "flake8>=7.1.1,<8",
+  "isort>=5.13.2,<6",
+  "mypy>=1.11.0,<2",
+  "pytest>=8.3.2,<9",
+]
 
+[tool.uv]
+package = false
 
-[tool.poetry.group.dev.dependencies]
-mypy = "^1.11.0"
-black = "^24.8.0"
-flake8 = "^7.1.1"
-isort = "^5.13.2"
-ddt = "^1.6.0"
-pytest = "^8.3.2"
-
-[build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+# The repo is public: lock against PyPI, never a private mirror from a
+# developer's own uv config.
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true

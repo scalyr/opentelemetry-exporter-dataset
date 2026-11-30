@@ -40,8 +40,11 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Check uv.lock matches pyproject.toml
-        run: uv lock --check
+      - name: Check every uv.lock matches its pyproject.toml
+        run: |
+          uv lock --check
+          uv lock --check --project dummy-server
+          uv lock --check --project logs-generator
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0

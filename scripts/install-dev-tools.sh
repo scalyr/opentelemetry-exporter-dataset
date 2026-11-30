@@ -17,12 +17,16 @@
 # `make pre-commit-install` and by the Code Quality workflow.
 #
 # - Python tools (pre-commit and the tools its hooks run) come from uv.lock.
+# - The Python projects in PYTHON_PROJECTS (each with its own uv.lock, so its
+#   Docker build context stays self-contained) get their own .venv.
 # - Go tools come from tools/go.mod; building them here only warms the cache
 #   for scripts/go-tool.sh; nothing is put on PATH.
 #
 # Usage: scripts/install-dev-tools.sh
 
 set -euo pipefail
+
+PYTHON_PROJECTS="dummy-server logs-generator"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${root}"
@@ -41,3 +45,6 @@ uv sync --frozen
 # commit` also runs the locked pre-commit.
 uv run --frozen pre-commit install
 go -C "${root}/tools" build tool
+for project in ${PYTHON_PROJECTS}; do
+  uv sync --frozen --project "${root}/${project}"
+done

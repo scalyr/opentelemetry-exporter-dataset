@@ -1,23 +1,17 @@
 FROM python:3.11-slim-bullseye
 
-ENV POETRY_HOME="/opt/poetry" \
-    POETRY_VERSION=1.4.0
-ENV PATH="$POETRY_HOME/bin:$PATH"
+# uv, pinned; installs exactly what uv.lock lists, into the image's Python.
+COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /bin/uv
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PATH="/code/.venv/bin:$PATH"
 
-RUN apt-get update
-RUN apt-get install -y curl
-
-RUN curl -sSL https://install.python-poetry.org | python3 -
-RUN poetry --version
-
-# Copy only requirements to cache them in docker layer
+# Copy only the lock first so the dependency layer is cached.
 WORKDIR /code
-COPY poetry.lock pyproject.toml /code/
+COPY pyproject.toml uv.lock .python-version /code/
+RUN uv sync --frozen --no-dev
 
-# Project initialization:
-RUN poetry config virtualenvs.create false
-RUN poetry install --no-interaction --no-ansi --no-root
-
-# Creating folders, and files for a project:
 COPY . /code
-ENTRYPOINT ["poetry", "run", "generate"]
+
+ENTRYPOINT ["python", "generate.py"]

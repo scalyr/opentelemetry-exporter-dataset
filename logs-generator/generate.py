@@ -30,3 +30,7 @@ def main():
         print(f"{prefix}" + "A" * (line_length - len(prefix)))
 
     g(args.lines, args.lines)
+
+
+if __name__ == "__main__":
+    main()

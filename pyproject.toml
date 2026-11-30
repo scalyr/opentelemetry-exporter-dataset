@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Python dev tools only: this is not a Python package (dummy-server/ and
-# logs-generator/ keep their own Poetry projects). Every tool that pre-commit
+# logs-generator/ are separate uv projects). Every tool that pre-commit
 # runs is pinned here (and, with hashes, in uv.lock) so that local runs and CI
 # use identical versions and Dependabot's `uv` ecosystem bumps them.
 # Go tools are pinned the same way in tools/go.mod.
