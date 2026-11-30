@@ -20,7 +20,7 @@ type point struct {
 }
 
 func assertStatsEqualToMetrics(t *testing.T, podmanStats *containerStats, md pmetric.Metrics) {
-	assert.Equal(t, md.ResourceMetrics().Len(), 1)
+	assert.Equal(t, 1, md.ResourceMetrics().Len())
 	rsm := md.ResourceMetrics().At(0)
 
 	resourceAttrs := map[string]string{
@@ -35,10 +35,10 @@ func assertStatsEqualToMetrics(t *testing.T, podmanStats *containerStats, md pme
 		assert.Equal(t, v, attr.Str())
 	}
 
-	assert.Equal(t, rsm.ScopeMetrics().Len(), 1)
+	assert.Equal(t, 1, rsm.ScopeMetrics().Len())
 
 	metrics := rsm.ScopeMetrics().At(0).Metrics()
-	assert.Equal(t, metrics.Len(), 11)
+	assert.Equal(t, 11, metrics.Len())
 
 	for i := 0; i < metrics.Len(); i++ {
 		m := metrics.At(i)
@@ -50,9 +50,9 @@ func assertStatsEqualToMetrics(t *testing.T, podmanStats *containerStats, md pme
 		case "container.memory.percent":
 			assertMetricEqual(t, m, pmetric.MetricTypeGauge, []point{{doubleVal: podmanStats.MemPerc}})
 		case "container.network.io.usage.tx_bytes":
-			assertMetricEqual(t, m, pmetric.MetricTypeSum, []point{{intVal: podmanStats.NetInput}})
-		case "container.network.io.usage.rx_bytes":
 			assertMetricEqual(t, m, pmetric.MetricTypeSum, []point{{intVal: podmanStats.NetOutput}})
+		case "container.network.io.usage.rx_bytes":
+			assertMetricEqual(t, m, pmetric.MetricTypeSum, []point{{intVal: podmanStats.NetInput}})
 
 		case "container.blockio.io_service_bytes_recursive.write":
 			assertMetricEqual(t, m, pmetric.MetricTypeSum, []point{{intVal: podmanStats.BlockOutput}})
@@ -73,7 +73,7 @@ func assertStatsEqualToMetrics(t *testing.T, podmanStats *containerStats, md pme
 			assertMetricEqual(t, m, pmetric.MetricTypeSum, points)
 
 		default:
-			t.Errorf(fmt.Sprintf("unexpected metric: %s", m.Name()))
+			t.Errorf("unexpected metric: %s", m.Name())
 		}
 	}
 }
@@ -99,15 +99,15 @@ func assertMetricEqual(t *testing.T, m pmetric.Metric, dt pmetric.MetricType, pt
 }
 
 func assertPoints(t *testing.T, dpts pmetric.NumberDataPointSlice, pts []point) {
-	assert.Equal(t, dpts.Len(), len(pts))
+	assert.Len(t, pts, dpts.Len())
 	for i, expected := range pts {
 		got := dpts.At(i)
 		assert.Equal(t, got.IntValue(), int64(expected.intVal))
-		assert.Equal(t, got.DoubleValue(), expected.doubleVal)
+		assert.Equal(t, expected.doubleVal, got.DoubleValue())
 		for k, expectedV := range expected.attributes {
 			gotV, exists := got.Attributes().Get(k)
 			assert.True(t, exists)
-			assert.Equal(t, gotV.Str(), expectedV)
+			assert.Equal(t, expectedV, gotV.Str())
 		}
 	}
 }

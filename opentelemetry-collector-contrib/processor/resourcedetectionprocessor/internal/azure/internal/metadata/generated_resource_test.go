@@ -9,15 +9,17 @@ import (
 )
 
 func TestResourceBuilder(t *testing.T) {
-	for _, test := range []string{"default", "all_set", "none_set"} {
-		t.Run(test, func(t *testing.T) {
-			cfg := loadResourceAttributesConfig(t, test)
+	for _, tt := range []string{"default", "all_set", "none_set"} {
+		t.Run(tt, func(t *testing.T) {
+			cfg := loadResourceAttributesConfig(t, tt)
 			rb := NewResourceBuilder(cfg)
+			rb.SetAzureResourceGroupName("azure.resource_group.name-val")
 			rb.SetAzureResourcegroupName("azure.resourcegroup.name-val")
 			rb.SetAzureVMName("azure.vm.name-val")
 			rb.SetAzureVMScalesetName("azure.vm.scaleset.name-val")
 			rb.SetAzureVMSize("azure.vm.size-val")
 			rb.SetCloudAccountID("cloud.account.id-val")
+			rb.SetCloudAvailabilityZone("cloud.availability_zone-val")
 			rb.SetCloudPlatform("cloud.platform-val")
 			rb.SetCloudProvider("cloud.provider-val")
 			rb.SetCloudRegion("cloud.region-val")
@@ -27,67 +29,76 @@ func TestResourceBuilder(t *testing.T) {
 			res := rb.Emit()
 			assert.Equal(t, 0, rb.Emit().Attributes().Len()) // Second call should return empty Resource
 
-			switch test {
+			switch tt {
 			case "default":
-				assert.Equal(t, 10, res.Attributes().Len())
+				assert.Equal(t, 11, res.Attributes().Len())
 			case "all_set":
-				assert.Equal(t, 10, res.Attributes().Len())
+				assert.Equal(t, 12, res.Attributes().Len())
 			case "none_set":
 				assert.Equal(t, 0, res.Attributes().Len())
 				return
 			default:
-				assert.Failf(t, "unexpected test case: %s", test)
+				assert.Failf(t, "unexpected test case: %s", tt)
 			}
-
-			val, ok := res.Attributes().Get("azure.resourcegroup.name")
+			azureResourceGroupNameAttrVal, ok := res.Attributes().Get("azure.resource_group.name")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "azure.resourcegroup.name-val", val.Str())
+				assert.Equal(t, "azure.resource_group.name-val", azureResourceGroupNameAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("azure.vm.name")
+			azureResourcegroupNameAttrVal, ok := res.Attributes().Get("azure.resourcegroup.name")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "azure.vm.name-val", val.Str())
+				assert.Equal(t, "azure.resourcegroup.name-val", azureResourcegroupNameAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("azure.vm.scaleset.name")
+			azureVMNameAttrVal, ok := res.Attributes().Get("azure.vm.name")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "azure.vm.scaleset.name-val", val.Str())
+				assert.Equal(t, "azure.vm.name-val", azureVMNameAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("azure.vm.size")
+			azureVMScalesetNameAttrVal, ok := res.Attributes().Get("azure.vm.scaleset.name")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "azure.vm.size-val", val.Str())
+				assert.Equal(t, "azure.vm.scaleset.name-val", azureVMScalesetNameAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("cloud.account.id")
+			azureVMSizeAttrVal, ok := res.Attributes().Get("azure.vm.size")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "cloud.account.id-val", val.Str())
+				assert.Equal(t, "azure.vm.size-val", azureVMSizeAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("cloud.platform")
+			cloudAccountIDAttrVal, ok := res.Attributes().Get("cloud.account.id")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "cloud.platform-val", val.Str())
+				assert.Equal(t, "cloud.account.id-val", cloudAccountIDAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("cloud.provider")
+			cloudAvailabilityZoneAttrVal, ok := res.Attributes().Get("cloud.availability_zone")
+			assert.Equal(t, tt == "all_set", ok)
+			if ok {
+				assert.Equal(t, "cloud.availability_zone-val", cloudAvailabilityZoneAttrVal.Str())
+			}
+			cloudPlatformAttrVal, ok := res.Attributes().Get("cloud.platform")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "cloud.provider-val", val.Str())
+				assert.Equal(t, "cloud.platform-val", cloudPlatformAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("cloud.region")
+			cloudProviderAttrVal, ok := res.Attributes().Get("cloud.provider")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "cloud.region-val", val.Str())
+				assert.Equal(t, "cloud.provider-val", cloudProviderAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("host.id")
+			cloudRegionAttrVal, ok := res.Attributes().Get("cloud.region")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "host.id-val", val.Str())
+				assert.Equal(t, "cloud.region-val", cloudRegionAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("host.name")
+			hostIDAttrVal, ok := res.Attributes().Get("host.id")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "host.name-val", val.Str())
+				assert.Equal(t, "host.id-val", hostIDAttrVal.Str())
+			}
+			hostNameAttrVal, ok := res.Attributes().Get("host.name")
+			assert.True(t, ok)
+			if ok {
+				assert.Equal(t, "host.name-val", hostNameAttrVal.Str())
 			}
 		})
 	}

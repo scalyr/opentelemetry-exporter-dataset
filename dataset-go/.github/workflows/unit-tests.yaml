@@ -11,7 +11,6 @@ on:
     - cron: '0 6 * * *'
 
 permissions:
-  actions: write  # Needed for skip-duplicate-jobs job
   contents: read
 
 jobs:
@@ -20,33 +19,49 @@ jobs:
   pre_job:
     name: Skip Duplicate Jobs Pre Job
     runs-on: ubuntu-latest
+    permissions:
+      actions: write  # cancels superseded runs of this workflow
+      contents: read
     outputs:
       should_skip: ${{ steps.skip_check.outputs.should_skip }}
     steps:
       - id: skip_check
-        uses: fkirc/skip-duplicate-actions@f75f66ce1886f00957d99748a42c724f4330bdcf # v5.3.1
+        uses: fkirc/skip-duplicate-actions@b974a9395958c231af965b70070979a577efa578 # v5.3.2
         with:
           cancel_others: 'true'
           github_token: ${{ github.token }}
 
+  # Computes the Go versions at run time (go.mod floor up to the latest supported
+  # release, see scripts/go-versions.sh), so nothing can drift from go.mod.
+  versions:
+    name: Resolve Go versions
+    runs-on: ubuntu-latest
+    outputs:
+      primary: ${{ steps.read.outputs.primary }}
+      matrix: ${{ steps.read.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        shell: bash  # adds -o pipefail, so a script failure is not masked by tee
+        run: ./scripts/go-versions.sh | tee -a "$GITHUB_OUTPUT"
+
   build:
     strategy:
-      # keep in sync with https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/.github/workflows/build-and-test.yml#L237
       matrix:
-        go: ['1.21', '1.22']
+        go: ${{ fromJSON(needs.versions.outputs.matrix) }}
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    needs: pre_job
+    needs: [pre_job, versions]
     if: ${{ needs.pre_job.outputs.should_skip != 'true' || github.ref_name == 'main' }}
 
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: 3.11
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go }}
           cache: true
@@ -65,3 +80,20 @@ jobs:
         if: github.ref_name == 'main'
         run: |
           make test-many-times COUNT=2
+
+  # Stable check name for branch protection: the matrix job names embed Go
+  # versions, which change whenever a Go release ships or go.mod is raised.
+  result:
+    name: Unit Tests result
+    if: always()
+    needs: [pre_job, versions, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          VERSIONS: ${{ needs.versions.result }}
+          JOB: ${{ needs.build.result }}
+          SKIPPED_AS_DUPLICATE: ${{ needs.pre_job.outputs.should_skip }}
+        run: |
+          echo "versions=${VERSIONS} build=${JOB} skipped_as_duplicate=${SKIPPED_AS_DUPLICATE}"
+          [[ "${VERSIONS}" == success ]] || exit 1
+          [[ "${JOB}" == success || ( "${JOB}" == skipped && "${SKIPPED_AS_DUPLICATE}" == true ) ]]

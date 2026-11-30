@@ -4,14 +4,13 @@
 package journaldreceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/journaldreceiver"
 
 import (
-	"context"
 	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumertest"
+	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/journaldreceiver/internal/metadata"
@@ -20,7 +19,7 @@ import (
 func TestNewFactory(t *testing.T) {
 	t.Run("NewFactoryCorrectType", func(t *testing.T) {
 		factory := NewFactory()
-		require.EqualValues(t, metadata.Type, factory.Type())
+		require.Equal(t, metadata.Type, factory.Type())
 	})
 }
 
@@ -36,10 +35,10 @@ func TestCreateAndShutdown(t *testing.T) {
 	cfg := defaultConfig.(*JournaldConfig) // This cast should work on all platforms.
 	cfg.InputConfig.Dmesg = true           // Setting this property just to confirm availability on all platforms.
 
-	ctx := context.Background()
-	settings := receivertest.NewNopSettings()
+	ctx := t.Context()
+	settings := receivertest.NewNopSettings(metadata.Type)
 	sink := new(consumertest.LogsSink)
-	receiver, err := factory.CreateLogsReceiver(ctx, settings, cfg, sink)
+	receiver, err := factory.CreateLogs(ctx, settings, cfg, sink)
 
 	if runtime.GOOS == "linux" {
 		assert.NoError(t, err)
@@ -47,7 +46,7 @@ func TestCreateAndShutdown(t *testing.T) {
 		assert.NoError(t, receiver.Shutdown(ctx))
 	} else {
 		assert.Error(t, err)
-		assert.IsType(t, component.ErrDataTypeIsNotSupported, err)
+		assert.ErrorIs(t, err, pipeline.ErrSignalNotSupported)
 		assert.Nil(t, receiver)
 	}
 }

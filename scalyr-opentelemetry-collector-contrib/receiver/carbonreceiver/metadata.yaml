@@ -1,4 +1,9 @@
+display_name: Carbon Receiver
 type: carbon
+
+description: |
+  The [Carbon](https://github.com/graphite-project/carbon) Receiver supports Carbon's
+  [plaintext protocol](https://graphite.readthedocs.io/en/stable/feeding-carbon.html#the-plaintext-protocol).
 
 status:
   class: receiver
@@ -6,8 +11,6 @@ status:
     beta: [metrics]
   distributions: [contrib]
   codeowners:
-    active: [aboguszewski-sumo]
-
-# TODO: Update the exporter to pass the tests
-tests:
-  skip_lifecycle: true
+    active: [atoulme]
+    emeritus: [aboguszewski-sumo]
+    seeking_new: true

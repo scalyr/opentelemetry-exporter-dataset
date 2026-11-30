@@ -1,3 +1,6 @@
 status:
+  disable_codecov_badge: true
+  class: pkg
   codeowners:
-    active: [atoulme, dmitryax]
+    active: [atoulme]
+    emeritus: [dmitryax]

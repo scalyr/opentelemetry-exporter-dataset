@@ -1,5 +1,5 @@
-type: experimental_metricsgeneration
-scope_name: otelcol/metricsgeneration
+display_name: Metrics Generation Processor
+type: metricsgeneration
 
 status:
   class: processor
@@ -7,7 +7,13 @@ status:
     alpha: [metrics]
   distributions: [contrib]
   codeowners:
-    active: [Aneurysm9]
-
+    active: [Aneurysm9, crobert-1]
+feature_gates:
+  - id: metricsgeneration.MatchAttributes
+    description: >-
+      When enabled, the metric calculations will only be done between data points whose attributes match.
+    stage: alpha
+    from_version: "v0.112.0"
+    reference_url: https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/35425
 tests:
   config:

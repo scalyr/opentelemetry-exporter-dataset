@@ -17,8 +17,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// This is basically the reverse of the test in the signalfxreceiver for
-// converting from events to logs
+// This verifies the SignalFx event to log translation in the reverse direction.
 func TestLogDataToSignalFxEvents(t *testing.T) {
 	now := time.Now()
 	msec := now.UnixNano() / 1e6
@@ -48,6 +47,7 @@ func TestLogDataToSignalFxEvents(t *testing.T) {
 		resourceLog.Resource().Attributes().PutStr("k0", "should use ILL attr value instead")
 		resourceLog.Resource().Attributes().PutStr("k3", "v3")
 		resourceLog.Resource().Attributes().PutInt("k4", 123)
+		resourceLog.Resource().Attributes().PutStr("com.splunk.signalfx.access_token", "hunter2")
 
 		ilLogs := resourceLog.ScopeLogs()
 		logSlice := ilLogs.AppendEmpty().LogRecords()
@@ -167,7 +167,7 @@ func mapToEventProps(m map[string]any) []*sfxpb.Property {
 
 func buildNDimensions(n uint) []*sfxpb.Dimension {
 	d := make([]*sfxpb.Dimension, 0, n)
-	for i := uint(0); i < n; i++ {
+	for i := range n {
 		idx := int(i)
 		suffix := strconv.Itoa(idx)
 		d = append(d, &sfxpb.Dimension{

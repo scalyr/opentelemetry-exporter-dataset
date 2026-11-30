@@ -24,30 +24,33 @@ func TestResourceAttributesConfig(t *testing.T) {
 		{
 			name: "all_set",
 			want: ResourceAttributesConfig{
-				CloudPlatform:         ResourceAttributeConfig{Enabled: true},
-				CloudProvider:         ResourceAttributeConfig{Enabled: true},
-				DeploymentEnvironment: ResourceAttributeConfig{Enabled: true},
-				ServiceInstanceID:     ResourceAttributeConfig{Enabled: true},
-				ServiceVersion:        ResourceAttributeConfig{Enabled: true},
+				CloudPlatform:             ResourceAttributeConfig{Enabled: true},
+				CloudProvider:             ResourceAttributeConfig{Enabled: true},
+				DeploymentEnvironment:     ResourceAttributeConfig{Enabled: true},
+				DeploymentEnvironmentName: ResourceAttributeConfig{Enabled: true},
+				DeploymentID:              ResourceAttributeConfig{Enabled: true},
+				ServiceInstanceID:         ResourceAttributeConfig{Enabled: true},
+				ServiceVersion:            ResourceAttributeConfig{Enabled: true},
 			},
 		},
 		{
 			name: "none_set",
 			want: ResourceAttributesConfig{
-				CloudPlatform:         ResourceAttributeConfig{Enabled: false},
-				CloudProvider:         ResourceAttributeConfig{Enabled: false},
-				DeploymentEnvironment: ResourceAttributeConfig{Enabled: false},
-				ServiceInstanceID:     ResourceAttributeConfig{Enabled: false},
-				ServiceVersion:        ResourceAttributeConfig{Enabled: false},
+				CloudPlatform:             ResourceAttributeConfig{Enabled: false},
+				CloudProvider:             ResourceAttributeConfig{Enabled: false},
+				DeploymentEnvironment:     ResourceAttributeConfig{Enabled: false},
+				DeploymentEnvironmentName: ResourceAttributeConfig{Enabled: false},
+				DeploymentID:              ResourceAttributeConfig{Enabled: false},
+				ServiceInstanceID:         ResourceAttributeConfig{Enabled: false},
+				ServiceVersion:            ResourceAttributeConfig{Enabled: false},
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := loadResourceAttributesConfig(t, tt.name)
-			if diff := cmp.Diff(tt.want, cfg, cmpopts.IgnoreUnexported(ResourceAttributeConfig{})); diff != "" {
-				t.Errorf("Config mismatch (-expected +actual):\n%s", diff)
-			}
+			diff := cmp.Diff(tt.want, cfg, cmpopts.IgnoreUnexported(ResourceAttributeConfig{}))
+			require.Emptyf(t, diff, "Config mismatch (-expected +actual):\n%s", diff)
 		})
 	}
 }

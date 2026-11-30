@@ -4,8 +4,10 @@
 package elasticsearchexporter
 
 import (
+	"compress/gzip"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,8 +17,9 @@ import (
 	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configoptional"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
-	"go.opentelemetry.io/collector/exporter/exporterbatcher"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/metadata"
@@ -32,12 +35,7 @@ func TestConfig(t *testing.T) {
 	defaultLogstashFormatCfg.(*Config).Endpoints = []string{"http://localhost:9200"}
 	defaultLogstashFormatCfg.(*Config).LogstashFormat.Enabled = true
 
-	defaultRawCfg := createDefaultConfig()
-	defaultRawCfg.(*Config).Endpoints = []string{"http://localhost:9200"}
-	defaultRawCfg.(*Config).Mapping.Mode = "raw"
-
-	defaultMaxIdleConns := 100
-	defaultIdleConnTimeout := 90 * time.Second
+	defaultCompression := configcompression.TypeGzip
 
 	tests := []struct {
 		configFile string
@@ -50,37 +48,43 @@ func TestConfig(t *testing.T) {
 			expected:   defaultCfg,
 		},
 		{
-			id:         component.NewIDWithName(metadata.Type, "trace"),
 			configFile: "config.yaml",
+			id:         component.NewIDWithName(metadata.Type, "trace"),
 			expected: &Config{
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:      false,
-					NumConsumers: exporterhelper.NewDefaultQueueSettings().NumConsumers,
-					QueueSize:    exporterhelper.NewDefaultQueueSettings().QueueSize,
-				},
-				Endpoints: []string{"https://elastic.example.com:9200"},
-				Index:     "",
-				LogsIndex: "logs-generic-default",
-				LogsDynamicIndex: DynamicIndexSetting{
-					Enabled: false,
-				},
-				MetricsIndex: "metrics-generic-default",
-				MetricsDynamicIndex: DynamicIndexSetting{
-					Enabled: true,
+				QueueBatchConfig: configoptional.Some(func() exporterhelper.QueueBatchConfig {
+					qs := exporterhelper.NewDefaultQueueConfig()
+					qs.QueueSize = 10
+					qs.BlockOnOverflow = true
+					batch := qs.Batch.GetOrInsertDefault()
+					batch.FlushTimeout = 10 * time.Second
+					batch.Sizer = exporterhelper.RequestSizerTypeBytes
+					batch.MinSize = 1000000
+					batch.MaxSize = 5000000
+					return qs
+				}()),
+				Endpoints: []string{
+					"https://elastic.example.com:9200",
 				},
 				TracesIndex: "trace_index",
-				TracesDynamicIndex: DynamicIndexSetting{
+				LogsDynamicID: DynamicIDSettings{
+					Enabled: false,
+				},
+				TracesDynamicID: DynamicIDSettings{
+					Enabled: false,
+				},
+				LogsDynamicPipeline: DynamicPipelineSettings{
 					Enabled: false,
 				},
 				Pipeline: "mypipeline",
-				ClientConfig: confighttp.ClientConfig{
-					Timeout:         2 * time.Minute,
-					MaxIdleConns:    &defaultMaxIdleConns,
-					IdleConnTimeout: &defaultIdleConnTimeout,
-					Headers: map[string]configopaque.String{
-						"myheader": "test",
-					},
+				ClientConfig: withDefaultHTTPClientConfig(func(cfg *confighttp.ClientConfig) {
+					cfg.Timeout = 2 * time.Minute
+					cfg.Headers = configopaque.MapList{
+						{Name: "myheader", Value: "test"},
+					}
+					cfg.Compression = defaultCompression
+					cfg.CompressionParams.Level = gzip.BestSpeed
 				},
+				),
 				Authentication: AuthenticationSettings{
 					User:     "elastic",
 					Password: "search",
@@ -89,33 +93,42 @@ func TestConfig(t *testing.T) {
 				Discovery: DiscoverySettings{
 					OnStart: true,
 				},
-				Flush: FlushSettings{
-					Bytes: 10485760,
-				},
 				Retry: RetrySettings{
 					Enabled:         true,
-					MaxRequests:     5,
+					MaxRetries:      5,
 					InitialInterval: 100 * time.Millisecond,
 					MaxInterval:     1 * time.Minute,
-					RetryOnStatus:   []int{http.StatusTooManyRequests, http.StatusInternalServerError},
+					RetryOnStatus: []int{
+						http.StatusTooManyRequests,
+						http.StatusInternalServerError,
+					},
+					RetryOnDocumentStatus: []int{
+						http.StatusTooManyRequests,
+						http.StatusInternalServerError,
+						http.StatusBadGateway,
+						http.StatusServiceUnavailable,
+						http.StatusGatewayTimeout,
+					},
 				},
 				Mapping: MappingsSettings{
-					Mode:  "none",
-					Dedot: true,
+					AllowedModes: []string{
+						"bodymap",
+						"ecs",
+						"none",
+						"otel",
+						"raw",
+					},
 				},
 				LogstashFormat: LogstashFormatSettings{
 					Enabled:         false,
 					PrefixSeparator: "-",
 					DateFormat:      "%Y.%m.%d",
 				},
-				Batcher: BatcherConfig{
-					FlushTimeout: 30 * time.Second,
-					MinSizeConfig: exporterbatcher.MinSizeConfig{
-						MinSizeItems: 5000,
-					},
-					MaxSizeConfig: exporterbatcher.MaxSizeConfig{
-						MaxSizeItems: 10000,
-					},
+				TelemetrySettings: TelemetrySettings{
+					LogFailedDocsInputRateLimit: time.Second,
+				},
+				VersionDetection: VersionDetectionSettings{
+					Enabled: true,
 				},
 			},
 		},
@@ -123,34 +136,37 @@ func TestConfig(t *testing.T) {
 			id:         component.NewIDWithName(metadata.Type, "log"),
 			configFile: "config.yaml",
 			expected: &Config{
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:      true,
-					NumConsumers: exporterhelper.NewDefaultQueueSettings().NumConsumers,
-					QueueSize:    exporterhelper.NewDefaultQueueSettings().QueueSize,
-				},
+				QueueBatchConfig: configoptional.Some(func() exporterhelper.QueueBatchConfig {
+					qs := exporterhelper.NewDefaultQueueConfig()
+					qs.QueueSize = 10
+					qs.BlockOnOverflow = true
+					batch := qs.Batch.GetOrInsertDefault()
+					batch.FlushTimeout = 10 * time.Second
+					batch.Sizer = exporterhelper.RequestSizerTypeBytes
+					batch.MinSize = 1000000
+					batch.MaxSize = 5000000
+					return qs
+				}()),
 				Endpoints: []string{"http://localhost:9200"},
-				Index:     "",
 				LogsIndex: "my_log_index",
-				LogsDynamicIndex: DynamicIndexSetting{
+				LogsDynamicID: DynamicIDSettings{
 					Enabled: false,
 				},
-				MetricsIndex: "metrics-generic-default",
-				MetricsDynamicIndex: DynamicIndexSetting{
-					Enabled: true,
+				TracesDynamicID: DynamicIDSettings{
+					Enabled: false,
 				},
-				TracesIndex: "traces-generic-default",
-				TracesDynamicIndex: DynamicIndexSetting{
+				LogsDynamicPipeline: DynamicPipelineSettings{
 					Enabled: false,
 				},
 				Pipeline: "mypipeline",
-				ClientConfig: confighttp.ClientConfig{
-					Timeout:         2 * time.Minute,
-					MaxIdleConns:    &defaultMaxIdleConns,
-					IdleConnTimeout: &defaultIdleConnTimeout,
-					Headers: map[string]configopaque.String{
-						"myheader": "test",
-					},
-				},
+				ClientConfig: withDefaultHTTPClientConfig(func(cfg *confighttp.ClientConfig) {
+					cfg.Timeout = 2 * time.Minute
+					cfg.Headers = configopaque.MapList{
+						{Name: "myheader", Value: "test"},
+					}
+					cfg.Compression = defaultCompression
+					cfg.CompressionParams.Level = gzip.BestSpeed
+				}),
 				Authentication: AuthenticationSettings{
 					User:     "elastic",
 					Password: "search",
@@ -159,33 +175,33 @@ func TestConfig(t *testing.T) {
 				Discovery: DiscoverySettings{
 					OnStart: true,
 				},
-				Flush: FlushSettings{
-					Bytes: 10485760,
-				},
 				Retry: RetrySettings{
 					Enabled:         true,
-					MaxRequests:     5,
+					MaxRetries:      5,
 					InitialInterval: 100 * time.Millisecond,
 					MaxInterval:     1 * time.Minute,
 					RetryOnStatus:   []int{http.StatusTooManyRequests, http.StatusInternalServerError},
+					RetryOnDocumentStatus: []int{
+						http.StatusTooManyRequests,
+						http.StatusInternalServerError,
+						http.StatusBadGateway,
+						http.StatusServiceUnavailable,
+						http.StatusGatewayTimeout,
+					},
 				},
 				Mapping: MappingsSettings{
-					Mode:  "none",
-					Dedot: true,
+					AllowedModes: []string{"bodymap", "ecs", "none", "otel", "raw"},
 				},
 				LogstashFormat: LogstashFormatSettings{
 					Enabled:         false,
 					PrefixSeparator: "-",
 					DateFormat:      "%Y.%m.%d",
 				},
-				Batcher: BatcherConfig{
-					FlushTimeout: 30 * time.Second,
-					MinSizeConfig: exporterbatcher.MinSizeConfig{
-						MinSizeItems: 5000,
-					},
-					MaxSizeConfig: exporterbatcher.MaxSizeConfig{
-						MaxSizeItems: 10000,
-					},
+				TelemetrySettings: TelemetrySettings{
+					LogFailedDocsInputRateLimit: time.Second,
+				},
+				VersionDetection: VersionDetectionSettings{
+					Enabled: true,
 				},
 			},
 		},
@@ -193,34 +209,37 @@ func TestConfig(t *testing.T) {
 			id:         component.NewIDWithName(metadata.Type, "metric"),
 			configFile: "config.yaml",
 			expected: &Config{
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:      true,
-					NumConsumers: exporterhelper.NewDefaultQueueSettings().NumConsumers,
-					QueueSize:    exporterhelper.NewDefaultQueueSettings().QueueSize,
-				},
-				Endpoints: []string{"http://localhost:9200"},
-				Index:     "",
-				LogsIndex: "logs-generic-default",
-				LogsDynamicIndex: DynamicIndexSetting{
+				QueueBatchConfig: configoptional.Some(func() exporterhelper.QueueBatchConfig {
+					qs := exporterhelper.NewDefaultQueueConfig()
+					qs.QueueSize = 10
+					qs.BlockOnOverflow = true
+					batch := qs.Batch.GetOrInsertDefault()
+					batch.FlushTimeout = 10 * time.Second
+					batch.Sizer = exporterhelper.RequestSizerTypeBytes
+					batch.MinSize = 1000000
+					batch.MaxSize = 5000000
+					return qs
+				}()),
+				Endpoints:    []string{"http://localhost:9200"},
+				MetricsIndex: "my_metric_index",
+				LogsDynamicID: DynamicIDSettings{
 					Enabled: false,
 				},
-				MetricsIndex: "my_metric_index",
-				MetricsDynamicIndex: DynamicIndexSetting{
-					Enabled: true,
+				TracesDynamicID: DynamicIDSettings{
+					Enabled: false,
 				},
-				TracesIndex: "traces-generic-default",
-				TracesDynamicIndex: DynamicIndexSetting{
+				LogsDynamicPipeline: DynamicPipelineSettings{
 					Enabled: false,
 				},
 				Pipeline: "mypipeline",
-				ClientConfig: confighttp.ClientConfig{
-					Timeout:         2 * time.Minute,
-					MaxIdleConns:    &defaultMaxIdleConns,
-					IdleConnTimeout: &defaultIdleConnTimeout,
-					Headers: map[string]configopaque.String{
-						"myheader": "test",
-					},
-				},
+				ClientConfig: withDefaultHTTPClientConfig(func(cfg *confighttp.ClientConfig) {
+					cfg.Timeout = 2 * time.Minute
+					cfg.Headers = configopaque.MapList{
+						{Name: "myheader", Value: "test"},
+					}
+					cfg.Compression = defaultCompression
+					cfg.CompressionParams.Level = gzip.BestSpeed
+				}),
 				Authentication: AuthenticationSettings{
 					User:     "elastic",
 					Password: "search",
@@ -229,33 +248,33 @@ func TestConfig(t *testing.T) {
 				Discovery: DiscoverySettings{
 					OnStart: true,
 				},
-				Flush: FlushSettings{
-					Bytes: 10485760,
-				},
 				Retry: RetrySettings{
 					Enabled:         true,
-					MaxRequests:     5,
+					MaxRetries:      5,
 					InitialInterval: 100 * time.Millisecond,
 					MaxInterval:     1 * time.Minute,
 					RetryOnStatus:   []int{http.StatusTooManyRequests, http.StatusInternalServerError},
+					RetryOnDocumentStatus: []int{
+						http.StatusTooManyRequests,
+						http.StatusInternalServerError,
+						http.StatusBadGateway,
+						http.StatusServiceUnavailable,
+						http.StatusGatewayTimeout,
+					},
 				},
 				Mapping: MappingsSettings{
-					Mode:  "none",
-					Dedot: true,
+					AllowedModes: []string{"bodymap", "ecs", "none", "otel", "raw"},
 				},
 				LogstashFormat: LogstashFormatSettings{
 					Enabled:         false,
 					PrefixSeparator: "-",
 					DateFormat:      "%Y.%m.%d",
 				},
-				Batcher: BatcherConfig{
-					FlushTimeout: 30 * time.Second,
-					MinSizeConfig: exporterbatcher.MinSizeConfig{
-						MinSizeItems: 5000,
-					},
-					MaxSizeConfig: exporterbatcher.MaxSizeConfig{
-						MaxSizeItems: 10000,
-					},
+				TelemetrySettings: TelemetrySettings{
+					LogFailedDocsInputRateLimit: time.Second,
+				},
+				VersionDetection: VersionDetectionSettings{
+					Enabled: true,
 				},
 			},
 		},
@@ -265,11 +284,6 @@ func TestConfig(t *testing.T) {
 			expected:   defaultLogstashFormatCfg,
 		},
 		{
-			id:         component.NewIDWithName(metadata.Type, "raw"),
-			configFile: "config.yaml",
-			expected:   defaultRawCfg,
-		},
-		{
 			id:         component.NewIDWithName(metadata.Type, "cloudid"),
 			configFile: "config.yaml",
 			expected: withDefaultConfig(func(cfg *Config) {
@@ -277,34 +291,102 @@ func TestConfig(t *testing.T) {
 			}),
 		},
 		{
-			id:         component.NewIDWithName(metadata.Type, "deprecated_index"),
-			configFile: "config.yaml",
-			expected: withDefaultConfig(func(cfg *Config) {
-				cfg.Endpoints = []string{"https://elastic.example.com:9200"}
-				cfg.Index = "my_log_index"
-			}),
-		},
-		{
 			id:         component.NewIDWithName(metadata.Type, "confighttp_endpoint"),
 			configFile: "config.yaml",
 			expected: withDefaultConfig(func(cfg *Config) {
-				cfg.Endpoint = "https://elastic.example.com:9200"
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
 			}),
 		},
 		{
-			id:         component.NewIDWithName(metadata.Type, "batcher_disabled"),
+			id:         component.NewIDWithName(metadata.Type, "compression_none"),
 			configFile: "config.yaml",
 			expected: withDefaultConfig(func(cfg *Config) {
-				cfg.Endpoint = "https://elastic.example.com:9200"
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
 
-				enabled := false
-				cfg.Batcher.Enabled = &enabled
+				cfg.ClientConfig.Compression = "none"
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "compression_gzip"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+
+				cfg.ClientConfig.Compression = "gzip"
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "include_source_on_error"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+				includeSource := true
+				cfg.IncludeSourceOnError = &includeSource
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "metadata_keys"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+
+				cfg.MetadataKeys = []string{"x-test-1", "x-test-2"}
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "sendingqueue_disabled"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+
+				cfg.QueueBatchConfig = configoptional.None[exporterhelper.QueueBatchConfig]()
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "sendingqueue_enabled"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+
+				cfg.QueueBatchConfig.Get().NumConsumers = 100
+				batch := cfg.QueueBatchConfig.Get().Batch.GetOrInsertDefault()
+				batch.Sizer = exporterhelper.RequestSizerTypeItems
+				batch.FlushTimeout = time.Second
+				batch.MinSize = 1000
+				batch.MaxSize = 5000
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "suppress_conflict_errors"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+
+				cfg.SuppressConflictErrors = true
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "retry_on_document_status"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+				cfg.Retry.RetryOnStatus = []int{http.StatusTooManyRequests, http.StatusInternalServerError}
+				cfg.Retry.RetryOnDocumentStatus = []int{http.StatusBadRequest, http.StatusConflict}
+			}),
+		},
+		{
+			id:         component.NewIDWithName(metadata.Type, "retry_on_document_status_empty"),
+			configFile: "config.yaml",
+			expected: withDefaultConfig(func(cfg *Config) {
+				cfg.ClientConfig.Endpoint = "https://elastic.example.com:9200"
+				cfg.Retry.RetryOnStatus = []int{http.StatusTooManyRequests, http.StatusInternalServerError}
+				cfg.Retry.RetryOnDocumentStatus = []int{}
 			}),
 		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.id.String(), func(t *testing.T) {
+		t.Run(strings.ReplaceAll(tt.id.String(), "/", "_"), func(t *testing.T) {
 			factory := NewFactory()
 			cfg := factory.CreateDefaultConfig()
 
@@ -315,8 +397,35 @@ func TestConfig(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sub.Unmarshal(cfg))
 
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
+
 			assert.Equal(t, tt.expected, cfg)
+		})
+	}
+}
+
+func TestConfigRejectsRemovedBatchSettings(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]map[string]any{
+		"flush": {
+			"flush": map[string]any{
+				"bytes":    1001,
+				"interval": "11s",
+			},
+		},
+		"num_workers": {
+			"num_workers": 11,
+		},
+	}
+
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := createDefaultConfig()
+			err := confmap.NewFromStringMap(input).Unmarshal(cfg)
+			require.ErrorContains(t, err, "has invalid keys: "+name+", use sending_queue instead")
 		})
 	}
 }
@@ -366,17 +475,17 @@ func TestConfig_Validate(t *testing.T) {
 		},
 		"endpoint and endpoints both set": {
 			config: withDefaultConfig(func(cfg *Config) {
-				cfg.Endpoint = "http://test:9200"
+				cfg.ClientConfig.Endpoint = "http://test:9200"
 				cfg.Endpoints = []string{"http://test:9200"}
 			}),
 			err: "exactly one of [endpoint, endpoints, cloudid] must be specified",
 		},
-		"invalid mapping mode": {
+		"invalid allowed mapping modes": {
 			config: withDefaultConfig(func(cfg *Config) {
 				cfg.Endpoints = []string{"http://test:9200"}
-				cfg.Mapping.Mode = "invalid"
+				cfg.Mapping.AllowedModes = []string{"foo"}
 			}),
-			err: `unknown mapping mode "invalid"`,
+			err: `unknown allowed mapping mode name "foo"`,
 		},
 		"invalid scheme": {
 			config: withDefaultConfig(func(cfg *Config) {
@@ -387,16 +496,22 @@ func TestConfig_Validate(t *testing.T) {
 		"compression unsupported": {
 			config: withDefaultConfig(func(cfg *Config) {
 				cfg.Endpoints = []string{"http://test:9200"}
-				cfg.Compression = configcompression.TypeGzip
+				cfg.ClientConfig.Compression = configcompression.TypeSnappy
 			}),
-			err: `compression is not currently configurable`,
+			err: `compression must be one of [none, gzip]`,
+		},
+		"duplicate metadata_keys specified": {
+			config: withDefaultConfig(func(cfg *Config) {
+				cfg.Endpoints = []string{"http://test:9200"}
+				cfg.MetadataKeys = []string{"x-test-1", "x-test-2", "x-test-1"}
+			}),
+			err: `metadata_keys must be case-insenstive and unique, found duplicate: x-test-1`,
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			err := tt.config.Validate()
-			assert.EqualError(t, err, tt.err)
+			assert.ErrorContains(t, confmap.Validate(tt.config), tt.err)
 		})
 	}
 }
@@ -405,21 +520,72 @@ func TestConfig_Validate_Environment(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
 		t.Setenv("ELASTICSEARCH_URL", "http://test:9200")
 		config := withDefaultConfig()
-		err := config.Validate()
+		err := confmap.Validate(config)
 		require.NoError(t, err)
 	})
 	t.Run("invalid", func(t *testing.T) {
 		t.Setenv("ELASTICSEARCH_URL", "http://valid:9200, *:!")
 		config := withDefaultConfig()
-		err := config.Validate()
-		assert.EqualError(t, err, `invalid endpoint "*:!": parse "*:!": first path segment in URL cannot contain colon`)
+		err := confmap.Validate(config)
+		assert.ErrorContains(t, err, `invalid endpoint "*:!": parse "*:!": first path segment in URL cannot contain colon`)
 	})
+}
+
+func TestParseCloudID(t *testing.T) {
+	tests := map[string]struct {
+		input       string
+		expectedURL string
+		expectError bool
+	}{
+		"valid cloudid with multiple dollar signs": {
+			input:       "foo:YmFyLmNsb3VkLmVzLmlvJGFiYzEyMyRkZWY0NTY=",
+			expectedURL: "https://abc123.bar.cloud.es.io",
+			expectError: false,
+		},
+		"valid cloudid with two parts": {
+			input:       "test:ZG9tYWluLmNvbSRlcy1pZA==",
+			expectedURL: "https://es-id.domain.com",
+			expectError: false,
+		},
+		"missing colon": {
+			input:       "invalid",
+			expectError: true,
+		},
+		"invalid base64": {
+			input:       "test:!!!invalid!!!",
+			expectError: true,
+		},
+		"missing dollar sign": {
+			input:       "test:YWJj",
+			expectError: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			url, err := parseCloudID(tt.input)
+			if tt.expectError {
+				assert.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.expectedURL, url.String())
+			}
+		})
+	}
 }
 
 func withDefaultConfig(fns ...func(*Config)) *Config {
 	cfg := createDefaultConfig().(*Config)
 	for _, fn := range fns {
 		fn(cfg)
+	}
+	return cfg
+}
+
+func withDefaultHTTPClientConfig(fns ...func(config *confighttp.ClientConfig)) confighttp.ClientConfig {
+	cfg := confighttp.NewDefaultClientConfig()
+	for _, fn := range fns {
+		fn(&cfg)
 	}
 	return cfg
 }

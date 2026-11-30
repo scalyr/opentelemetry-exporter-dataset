@@ -3,16 +3,34 @@
 package metadata
 
 import (
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/filter"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/strmatch"
 )
 
-// AttributeCPUReservationType specifies the a value cpu_reservation_type attribute.
+const (
+	AggregationStrategySum = "sum"
+	AggregationStrategyAvg = "avg"
+	AggregationStrategyMin = "min"
+	AggregationStrategyMax = "max"
+)
+
+// dataPointKey hashes dp's attributes and timestamps for O(1) dedup lookup.
+func dataPointKey(dp pmetric.NumberDataPoint) uint64 {
+	return xhash.Hash64(
+		xhash.WithMap(dp.Attributes()),
+		xhash.WithUint64(uint64(dp.StartTimestamp())),
+		xhash.WithUint64(uint64(dp.Timestamp())),
+	)
+}
+
+// AttributeCPUReservationType specifies the value cpu_reservation_type attribute.
 type AttributeCPUReservationType int
 
 const (
@@ -38,7 +56,37 @@ var MapAttributeCPUReservationType = map[string]AttributeCPUReservationType{
 	"used":  AttributeCPUReservationTypeUsed,
 }
 
-// AttributeDiskDirection specifies the a value disk_direction attribute.
+// AttributeCPUState specifies the value cpu_state attribute.
+type AttributeCPUState int
+
+const (
+	_ AttributeCPUState = iota
+	AttributeCPUStateIdle
+	AttributeCPUStateReady
+	AttributeCPUStateWait
+)
+
+// String returns the string representation of the AttributeCPUState.
+func (av AttributeCPUState) String() string {
+	switch av {
+	case AttributeCPUStateIdle:
+		return "idle"
+	case AttributeCPUStateReady:
+		return "ready"
+	case AttributeCPUStateWait:
+		return "wait"
+	}
+	return ""
+}
+
+// MapAttributeCPUState is a helper map of string to AttributeCPUState attribute value.
+var MapAttributeCPUState = map[string]AttributeCPUState{
+	"idle":  AttributeCPUStateIdle,
+	"ready": AttributeCPUStateReady,
+	"wait":  AttributeCPUStateWait,
+}
+
+// AttributeDiskDirection specifies the value disk_direction attribute.
 type AttributeDiskDirection int
 
 const (
@@ -64,7 +112,7 @@ var MapAttributeDiskDirection = map[string]AttributeDiskDirection{
 	"write": AttributeDiskDirectionWrite,
 }
 
-// AttributeDiskState specifies the a value disk_state attribute.
+// AttributeDiskState specifies the value disk_state attribute.
 type AttributeDiskState int
 
 const (
@@ -90,7 +138,7 @@ var MapAttributeDiskState = map[string]AttributeDiskState{
 	"used":      AttributeDiskStateUsed,
 }
 
-// AttributeDiskType specifies the a value disk_type attribute.
+// AttributeDiskType specifies the value disk_type attribute.
 type AttributeDiskType int
 
 const (
@@ -116,7 +164,7 @@ var MapAttributeDiskType = map[string]AttributeDiskType{
 	"physical": AttributeDiskTypePhysical,
 }
 
-// AttributeEntityStatus specifies the a value entity_status attribute.
+// AttributeEntityStatus specifies the value entity_status attribute.
 type AttributeEntityStatus int
 
 const (
@@ -150,7 +198,7 @@ var MapAttributeEntityStatus = map[string]AttributeEntityStatus{
 	"gray":   AttributeEntityStatusGray,
 }
 
-// AttributeHostPowerState specifies the a value host_power_state attribute.
+// AttributeHostPowerState specifies the value host_power_state attribute.
 type AttributeHostPowerState int
 
 const (
@@ -184,7 +232,7 @@ var MapAttributeHostPowerState = map[string]AttributeHostPowerState{
 	"unknown": AttributeHostPowerStateUnknown,
 }
 
-// AttributeMemoryGrantedType specifies the a value memory_granted_type attribute.
+// AttributeMemoryGrantedType specifies the value memory_granted_type attribute.
 type AttributeMemoryGrantedType int
 
 const (
@@ -210,7 +258,7 @@ var MapAttributeMemoryGrantedType = map[string]AttributeMemoryGrantedType{
 	"shared":  AttributeMemoryGrantedTypeShared,
 }
 
-// AttributeMemoryUsageType specifies the a value memory_usage_type attribute.
+// AttributeMemoryUsageType specifies the value memory_usage_type attribute.
 type AttributeMemoryUsageType int
 
 const (
@@ -240,7 +288,7 @@ var MapAttributeMemoryUsageType = map[string]AttributeMemoryUsageType{
 	"overhead": AttributeMemoryUsageTypeOverhead,
 }
 
-// AttributeThroughputDirection specifies the a value throughput_direction attribute.
+// AttributeThroughputDirection specifies the value throughput_direction attribute.
 type AttributeThroughputDirection int
 
 const (
@@ -266,7 +314,101 @@ var MapAttributeThroughputDirection = map[string]AttributeThroughputDirection{
 	"received":    AttributeThroughputDirectionReceived,
 }
 
-// AttributeVMCountPowerState specifies the a value vm_count_power_state attribute.
+// AttributeVcenterAlarmState specifies the value vcenter.alarm.state attribute.
+type AttributeVcenterAlarmState int
+
+const (
+	_ AttributeVcenterAlarmState = iota
+	AttributeVcenterAlarmStateRed
+	AttributeVcenterAlarmStateYellow
+)
+
+// String returns the string representation of the AttributeVcenterAlarmState.
+func (av AttributeVcenterAlarmState) String() string {
+	switch av {
+	case AttributeVcenterAlarmStateRed:
+		return "red"
+	case AttributeVcenterAlarmStateYellow:
+		return "yellow"
+	}
+	return ""
+}
+
+// MapAttributeVcenterAlarmState is a helper map of string to AttributeVcenterAlarmState attribute value.
+var MapAttributeVcenterAlarmState = map[string]AttributeVcenterAlarmState{
+	"red":    AttributeVcenterAlarmStateRed,
+	"yellow": AttributeVcenterAlarmStateYellow,
+}
+
+// AttributeVcenterDatastoreMaintenanceState specifies the value vcenter.datastore.maintenance.state attribute.
+type AttributeVcenterDatastoreMaintenanceState int
+
+const (
+	_ AttributeVcenterDatastoreMaintenanceState = iota
+	AttributeVcenterDatastoreMaintenanceStateNormal
+	AttributeVcenterDatastoreMaintenanceStateEnteringMaintenance
+	AttributeVcenterDatastoreMaintenanceStateInMaintenance
+	AttributeVcenterDatastoreMaintenanceStateUnknown
+)
+
+// String returns the string representation of the AttributeVcenterDatastoreMaintenanceState.
+func (av AttributeVcenterDatastoreMaintenanceState) String() string {
+	switch av {
+	case AttributeVcenterDatastoreMaintenanceStateNormal:
+		return "normal"
+	case AttributeVcenterDatastoreMaintenanceStateEnteringMaintenance:
+		return "entering_maintenance"
+	case AttributeVcenterDatastoreMaintenanceStateInMaintenance:
+		return "in_maintenance"
+	case AttributeVcenterDatastoreMaintenanceStateUnknown:
+		return "unknown"
+	}
+	return ""
+}
+
+// MapAttributeVcenterDatastoreMaintenanceState is a helper map of string to AttributeVcenterDatastoreMaintenanceState attribute value.
+var MapAttributeVcenterDatastoreMaintenanceState = map[string]AttributeVcenterDatastoreMaintenanceState{
+	"normal":               AttributeVcenterDatastoreMaintenanceStateNormal,
+	"entering_maintenance": AttributeVcenterDatastoreMaintenanceStateEnteringMaintenance,
+	"in_maintenance":       AttributeVcenterDatastoreMaintenanceStateInMaintenance,
+	"unknown":              AttributeVcenterDatastoreMaintenanceStateUnknown,
+}
+
+// AttributeVcenterHostConnectionState specifies the value vcenter.host.connection.state attribute.
+type AttributeVcenterHostConnectionState int
+
+const (
+	_ AttributeVcenterHostConnectionState = iota
+	AttributeVcenterHostConnectionStateConnected
+	AttributeVcenterHostConnectionStateDisconnected
+	AttributeVcenterHostConnectionStateNotResponding
+	AttributeVcenterHostConnectionStateUnknown
+)
+
+// String returns the string representation of the AttributeVcenterHostConnectionState.
+func (av AttributeVcenterHostConnectionState) String() string {
+	switch av {
+	case AttributeVcenterHostConnectionStateConnected:
+		return "connected"
+	case AttributeVcenterHostConnectionStateDisconnected:
+		return "disconnected"
+	case AttributeVcenterHostConnectionStateNotResponding:
+		return "not_responding"
+	case AttributeVcenterHostConnectionStateUnknown:
+		return "unknown"
+	}
+	return ""
+}
+
+// MapAttributeVcenterHostConnectionState is a helper map of string to AttributeVcenterHostConnectionState attribute value.
+var MapAttributeVcenterHostConnectionState = map[string]AttributeVcenterHostConnectionState{
+	"connected":      AttributeVcenterHostConnectionStateConnected,
+	"disconnected":   AttributeVcenterHostConnectionStateDisconnected,
+	"not_responding": AttributeVcenterHostConnectionStateNotResponding,
+	"unknown":        AttributeVcenterHostConnectionStateUnknown,
+}
+
+// AttributeVMCountPowerState specifies the value vm_count_power_state attribute.
 type AttributeVMCountPowerState int
 
 const (
@@ -300,7 +442,7 @@ var MapAttributeVMCountPowerState = map[string]AttributeVMCountPowerState{
 	"unknown":   AttributeVMCountPowerStateUnknown,
 }
 
-// AttributeVsanLatencyType specifies the a value vsan_latency_type attribute.
+// AttributeVsanLatencyType specifies the value vsan_latency_type attribute.
 type AttributeVsanLatencyType int
 
 const (
@@ -326,7 +468,7 @@ var MapAttributeVsanLatencyType = map[string]AttributeVsanLatencyType{
 	"write": AttributeVsanLatencyTypeWrite,
 }
 
-// AttributeVsanOperationType specifies the a value vsan_operation_type attribute.
+// AttributeVsanOperationType specifies the value vsan_operation_type attribute.
 type AttributeVsanOperationType int
 
 const (
@@ -356,7 +498,7 @@ var MapAttributeVsanOperationType = map[string]AttributeVsanOperationType{
 	"unmap": AttributeVsanOperationTypeUnmap,
 }
 
-// AttributeVsanThroughputDirection specifies the a value vsan_throughput_direction attribute.
+// AttributeVsanThroughputDirection specifies the value vsan_throughput_direction attribute.
 type AttributeVsanThroughputDirection int
 
 const (
@@ -382,17 +524,396 @@ var MapAttributeVsanThroughputDirection = map[string]AttributeVsanThroughputDire
 	"write": AttributeVsanThroughputDirectionWrite,
 }
 
+var MetricsInfo = metricsInfo{
+	VcenterClusterCPUEffective: metricInfo{
+		Name: "vcenter.cluster.cpu.effective",
+	},
+	VcenterClusterCPULimit: metricInfo{
+		Name: "vcenter.cluster.cpu.limit",
+	},
+	VcenterClusterHostCount: metricInfo{
+		Name:       "vcenter.cluster.host.count",
+		Attributes: []string{"host_effective"},
+	},
+	VcenterClusterMemoryEffective: metricInfo{
+		Name: "vcenter.cluster.memory.effective",
+	},
+	VcenterClusterMemoryLimit: metricInfo{
+		Name: "vcenter.cluster.memory.limit",
+	},
+	VcenterClusterVMCount: metricInfo{
+		Name:       "vcenter.cluster.vm.count",
+		Attributes: []string{"vm_count_power_state"},
+	},
+	VcenterClusterVMTemplateCount: metricInfo{
+		Name: "vcenter.cluster.vm_template.count",
+	},
+	VcenterClusterVsanCongestions: metricInfo{
+		Name: "vcenter.cluster.vsan.congestions",
+	},
+	VcenterClusterVsanLatencyAvg: metricInfo{
+		Name:       "vcenter.cluster.vsan.latency.avg",
+		Attributes: []string{"vsan_latency_type"},
+	},
+	VcenterClusterVsanOperations: metricInfo{
+		Name:       "vcenter.cluster.vsan.operations",
+		Attributes: []string{"vsan_operation_type"},
+	},
+	VcenterClusterVsanThroughput: metricInfo{
+		Name:       "vcenter.cluster.vsan.throughput",
+		Attributes: []string{"vsan_throughput_direction"},
+	},
+	VcenterDatacenterClusterCount: metricInfo{
+		Name:       "vcenter.datacenter.cluster.count",
+		Attributes: []string{"entity_status"},
+	},
+	VcenterDatacenterCPULimit: metricInfo{
+		Name: "vcenter.datacenter.cpu.limit",
+	},
+	VcenterDatacenterDatastoreCount: metricInfo{
+		Name: "vcenter.datacenter.datastore.count",
+	},
+	VcenterDatacenterDiskSpace: metricInfo{
+		Name:       "vcenter.datacenter.disk.space",
+		Attributes: []string{"disk_state"},
+	},
+	VcenterDatacenterHostCount: metricInfo{
+		Name:       "vcenter.datacenter.host.count",
+		Attributes: []string{"entity_status", "host_power_state"},
+	},
+	VcenterDatacenterMemoryLimit: metricInfo{
+		Name: "vcenter.datacenter.memory.limit",
+	},
+	VcenterDatacenterVMCount: metricInfo{
+		Name:       "vcenter.datacenter.vm.count",
+		Attributes: []string{"entity_status", "vm_count_power_state"},
+	},
+	VcenterDatastoreAlarmCount: metricInfo{
+		Name:       "vcenter.datastore.alarm.count",
+		Attributes: []string{"vcenter.alarm.state"},
+	},
+	VcenterDatastoreDiskUsage: metricInfo{
+		Name:       "vcenter.datastore.disk.usage",
+		Attributes: []string{"disk_state"},
+	},
+	VcenterDatastoreDiskUtilization: metricInfo{
+		Name: "vcenter.datastore.disk.utilization",
+	},
+	VcenterDatastoreMaintenanceStatus: metricInfo{
+		Name:       "vcenter.datastore.maintenance.status",
+		Attributes: []string{"vcenter.datastore.maintenance.state"},
+	},
+	VcenterHostAlarmCount: metricInfo{
+		Name:       "vcenter.host.alarm.count",
+		Attributes: []string{"vcenter.alarm.state"},
+	},
+	VcenterHostConnectionStatus: metricInfo{
+		Name:       "vcenter.host.connection.status",
+		Attributes: []string{"vcenter.host.connection.state"},
+	},
+	VcenterHostCPUCapacity: metricInfo{
+		Name: "vcenter.host.cpu.capacity",
+	},
+	VcenterHostCPUReserved: metricInfo{
+		Name:       "vcenter.host.cpu.reserved",
+		Attributes: []string{"cpu_reservation_type"},
+	},
+	VcenterHostCPUUsage: metricInfo{
+		Name: "vcenter.host.cpu.usage",
+	},
+	VcenterHostCPUUtilization: metricInfo{
+		Name: "vcenter.host.cpu.utilization",
+	},
+	VcenterHostDiskLatencyAvg: metricInfo{
+		Name:       "vcenter.host.disk.latency.avg",
+		Attributes: []string{"disk_direction", "object_name"},
+	},
+	VcenterHostDiskLatencyMax: metricInfo{
+		Name:       "vcenter.host.disk.latency.max",
+		Attributes: []string{"object_name"},
+	},
+	VcenterHostDiskThroughput: metricInfo{
+		Name:       "vcenter.host.disk.throughput",
+		Attributes: []string{"disk_direction", "object_name"},
+	},
+	VcenterHostMemoryActive: metricInfo{
+		Name: "vcenter.host.memory.active",
+	},
+	VcenterHostMemoryBallooned: metricInfo{
+		Name: "vcenter.host.memory.ballooned",
+	},
+	VcenterHostMemoryCapacity: metricInfo{
+		Name: "vcenter.host.memory.capacity",
+	},
+	VcenterHostMemoryGranted: metricInfo{
+		Name: "vcenter.host.memory.granted",
+	},
+	VcenterHostMemoryUsage: metricInfo{
+		Name: "vcenter.host.memory.usage",
+	},
+	VcenterHostMemoryUtilization: metricInfo{
+		Name: "vcenter.host.memory.utilization",
+	},
+	VcenterHostNetworkPacketDropRate: metricInfo{
+		Name:       "vcenter.host.network.packet.drop.rate",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterHostNetworkPacketErrorRate: metricInfo{
+		Name:       "vcenter.host.network.packet.error.rate",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterHostNetworkPacketRate: metricInfo{
+		Name:       "vcenter.host.network.packet.rate",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterHostNetworkThroughput: metricInfo{
+		Name:       "vcenter.host.network.throughput",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterHostNetworkUsage: metricInfo{
+		Name:       "vcenter.host.network.usage",
+		Attributes: []string{"object_name"},
+	},
+	VcenterHostPowerStatus: metricInfo{
+		Name:       "vcenter.host.power.status",
+		Attributes: []string{"host_power_state"},
+	},
+	VcenterHostUptime: metricInfo{
+		Name: "vcenter.host.uptime",
+	},
+	VcenterHostVsanCacheHitRate: metricInfo{
+		Name: "vcenter.host.vsan.cache.hit_rate",
+	},
+	VcenterHostVsanCongestions: metricInfo{
+		Name: "vcenter.host.vsan.congestions",
+	},
+	VcenterHostVsanLatencyAvg: metricInfo{
+		Name:       "vcenter.host.vsan.latency.avg",
+		Attributes: []string{"vsan_latency_type"},
+	},
+	VcenterHostVsanOperations: metricInfo{
+		Name:       "vcenter.host.vsan.operations",
+		Attributes: []string{"vsan_operation_type"},
+	},
+	VcenterHostVsanThroughput: metricInfo{
+		Name:       "vcenter.host.vsan.throughput",
+		Attributes: []string{"vsan_throughput_direction"},
+	},
+	VcenterResourcePoolCPUShares: metricInfo{
+		Name: "vcenter.resource_pool.cpu.shares",
+	},
+	VcenterResourcePoolCPUUsage: metricInfo{
+		Name: "vcenter.resource_pool.cpu.usage",
+	},
+	VcenterResourcePoolMemoryBallooned: metricInfo{
+		Name: "vcenter.resource_pool.memory.ballooned",
+	},
+	VcenterResourcePoolMemoryGranted: metricInfo{
+		Name:       "vcenter.resource_pool.memory.granted",
+		Attributes: []string{"memory_granted_type"},
+	},
+	VcenterResourcePoolMemoryShares: metricInfo{
+		Name: "vcenter.resource_pool.memory.shares",
+	},
+	VcenterResourcePoolMemorySwapped: metricInfo{
+		Name: "vcenter.resource_pool.memory.swapped",
+	},
+	VcenterResourcePoolMemoryUsage: metricInfo{
+		Name:       "vcenter.resource_pool.memory.usage",
+		Attributes: []string{"memory_usage_type"},
+	},
+	VcenterVMCPUReadiness: metricInfo{
+		Name: "vcenter.vm.cpu.readiness",
+	},
+	VcenterVMCPUTime: metricInfo{
+		Name:       "vcenter.vm.cpu.time",
+		Attributes: []string{"cpu_state", "object_name"},
+	},
+	VcenterVMCPUUsage: metricInfo{
+		Name: "vcenter.vm.cpu.usage",
+	},
+	VcenterVMCPUUtilization: metricInfo{
+		Name: "vcenter.vm.cpu.utilization",
+	},
+	VcenterVMDiskLatencyAvg: metricInfo{
+		Name:       "vcenter.vm.disk.latency.avg",
+		Attributes: []string{"disk_direction", "disk_type", "object_name"},
+	},
+	VcenterVMDiskLatencyMax: metricInfo{
+		Name:       "vcenter.vm.disk.latency.max",
+		Attributes: []string{"object_name"},
+	},
+	VcenterVMDiskThroughput: metricInfo{
+		Name:       "vcenter.vm.disk.throughput",
+		Attributes: []string{"disk_direction", "object_name"},
+	},
+	VcenterVMDiskUsage: metricInfo{
+		Name:       "vcenter.vm.disk.usage",
+		Attributes: []string{"disk_state"},
+	},
+	VcenterVMDiskUtilization: metricInfo{
+		Name: "vcenter.vm.disk.utilization",
+	},
+	VcenterVMMemoryBallooned: metricInfo{
+		Name: "vcenter.vm.memory.ballooned",
+	},
+	VcenterVMMemoryGranted: metricInfo{
+		Name: "vcenter.vm.memory.granted",
+	},
+	VcenterVMMemorySwapped: metricInfo{
+		Name: "vcenter.vm.memory.swapped",
+	},
+	VcenterVMMemorySwappedSsd: metricInfo{
+		Name: "vcenter.vm.memory.swapped_ssd",
+	},
+	VcenterVMMemoryUsage: metricInfo{
+		Name: "vcenter.vm.memory.usage",
+	},
+	VcenterVMMemoryUtilization: metricInfo{
+		Name: "vcenter.vm.memory.utilization",
+	},
+	VcenterVMNetworkBroadcastPacketRate: metricInfo{
+		Name:       "vcenter.vm.network.broadcast.packet.rate",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterVMNetworkMulticastPacketRate: metricInfo{
+		Name:       "vcenter.vm.network.multicast.packet.rate",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterVMNetworkPacketDropRate: metricInfo{
+		Name:       "vcenter.vm.network.packet.drop.rate",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterVMNetworkPacketRate: metricInfo{
+		Name:       "vcenter.vm.network.packet.rate",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterVMNetworkThroughput: metricInfo{
+		Name:       "vcenter.vm.network.throughput",
+		Attributes: []string{"throughput_direction", "object_name"},
+	},
+	VcenterVMNetworkUsage: metricInfo{
+		Name:       "vcenter.vm.network.usage",
+		Attributes: []string{"object_name"},
+	},
+	VcenterVMPowerStatus: metricInfo{
+		Name:       "vcenter.vm.power.status",
+		Attributes: []string{"vm_count_power_state"},
+	},
+	VcenterVMVsanLatencyAvg: metricInfo{
+		Name:       "vcenter.vm.vsan.latency.avg",
+		Attributes: []string{"vsan_latency_type"},
+	},
+	VcenterVMVsanOperations: metricInfo{
+		Name:       "vcenter.vm.vsan.operations",
+		Attributes: []string{"vsan_operation_type"},
+	},
+	VcenterVMVsanThroughput: metricInfo{
+		Name:       "vcenter.vm.vsan.throughput",
+		Attributes: []string{"vsan_throughput_direction"},
+	},
+}
+
+type metricsInfo struct {
+	VcenterClusterCPUEffective          metricInfo
+	VcenterClusterCPULimit              metricInfo
+	VcenterClusterHostCount             metricInfo
+	VcenterClusterMemoryEffective       metricInfo
+	VcenterClusterMemoryLimit           metricInfo
+	VcenterClusterVMCount               metricInfo
+	VcenterClusterVMTemplateCount       metricInfo
+	VcenterClusterVsanCongestions       metricInfo
+	VcenterClusterVsanLatencyAvg        metricInfo
+	VcenterClusterVsanOperations        metricInfo
+	VcenterClusterVsanThroughput        metricInfo
+	VcenterDatacenterClusterCount       metricInfo
+	VcenterDatacenterCPULimit           metricInfo
+	VcenterDatacenterDatastoreCount     metricInfo
+	VcenterDatacenterDiskSpace          metricInfo
+	VcenterDatacenterHostCount          metricInfo
+	VcenterDatacenterMemoryLimit        metricInfo
+	VcenterDatacenterVMCount            metricInfo
+	VcenterDatastoreAlarmCount          metricInfo
+	VcenterDatastoreDiskUsage           metricInfo
+	VcenterDatastoreDiskUtilization     metricInfo
+	VcenterDatastoreMaintenanceStatus   metricInfo
+	VcenterHostAlarmCount               metricInfo
+	VcenterHostConnectionStatus         metricInfo
+	VcenterHostCPUCapacity              metricInfo
+	VcenterHostCPUReserved              metricInfo
+	VcenterHostCPUUsage                 metricInfo
+	VcenterHostCPUUtilization           metricInfo
+	VcenterHostDiskLatencyAvg           metricInfo
+	VcenterHostDiskLatencyMax           metricInfo
+	VcenterHostDiskThroughput           metricInfo
+	VcenterHostMemoryActive             metricInfo
+	VcenterHostMemoryBallooned          metricInfo
+	VcenterHostMemoryCapacity           metricInfo
+	VcenterHostMemoryGranted            metricInfo
+	VcenterHostMemoryUsage              metricInfo
+	VcenterHostMemoryUtilization        metricInfo
+	VcenterHostNetworkPacketDropRate    metricInfo
+	VcenterHostNetworkPacketErrorRate   metricInfo
+	VcenterHostNetworkPacketRate        metricInfo
+	VcenterHostNetworkThroughput        metricInfo
+	VcenterHostNetworkUsage             metricInfo
+	VcenterHostPowerStatus              metricInfo
+	VcenterHostUptime                   metricInfo
+	VcenterHostVsanCacheHitRate         metricInfo
+	VcenterHostVsanCongestions          metricInfo
+	VcenterHostVsanLatencyAvg           metricInfo
+	VcenterHostVsanOperations           metricInfo
+	VcenterHostVsanThroughput           metricInfo
+	VcenterResourcePoolCPUShares        metricInfo
+	VcenterResourcePoolCPUUsage         metricInfo
+	VcenterResourcePoolMemoryBallooned  metricInfo
+	VcenterResourcePoolMemoryGranted    metricInfo
+	VcenterResourcePoolMemoryShares     metricInfo
+	VcenterResourcePoolMemorySwapped    metricInfo
+	VcenterResourcePoolMemoryUsage      metricInfo
+	VcenterVMCPUReadiness               metricInfo
+	VcenterVMCPUTime                    metricInfo
+	VcenterVMCPUUsage                   metricInfo
+	VcenterVMCPUUtilization             metricInfo
+	VcenterVMDiskLatencyAvg             metricInfo
+	VcenterVMDiskLatencyMax             metricInfo
+	VcenterVMDiskThroughput             metricInfo
+	VcenterVMDiskUsage                  metricInfo
+	VcenterVMDiskUtilization            metricInfo
+	VcenterVMMemoryBallooned            metricInfo
+	VcenterVMMemoryGranted              metricInfo
+	VcenterVMMemorySwapped              metricInfo
+	VcenterVMMemorySwappedSsd           metricInfo
+	VcenterVMMemoryUsage                metricInfo
+	VcenterVMMemoryUtilization          metricInfo
+	VcenterVMNetworkBroadcastPacketRate metricInfo
+	VcenterVMNetworkMulticastPacketRate metricInfo
+	VcenterVMNetworkPacketDropRate      metricInfo
+	VcenterVMNetworkPacketRate          metricInfo
+	VcenterVMNetworkThroughput          metricInfo
+	VcenterVMNetworkUsage               metricInfo
+	VcenterVMPowerStatus                metricInfo
+	VcenterVMVsanLatencyAvg             metricInfo
+	VcenterVMVsanOperations             metricInfo
+	VcenterVMVsanThroughput             metricInfo
+}
+
+type metricInfo struct {
+	Name       string
+	Attributes []string
+}
+
 type metricVcenterClusterCPUEffective struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                         // data buffer for generated metric.
+	config   VcenterClusterCPUEffectiveMetricConfig // metric config provided by user.
+	capacity int                                    // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.cluster.cpu.effective metric with initial data.
 func (m *metricVcenterClusterCPUEffective) init() {
 	m.data.SetName("vcenter.cluster.cpu.effective")
 	m.data.SetDescription("The effective CPU available to the cluster. This value excludes CPU from hosts in maintenance mode or are unresponsive.")
-	m.data.SetUnit("{MHz}")
+	m.data.SetUnit("MHz")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -424,8 +945,9 @@ func (m *metricVcenterClusterCPUEffective) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterClusterCPUEffective(cfg MetricConfig) metricVcenterClusterCPUEffective {
+func newMetricVcenterClusterCPUEffective(cfg VcenterClusterCPUEffectiveMetricConfig) metricVcenterClusterCPUEffective {
 	m := metricVcenterClusterCPUEffective{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -434,16 +956,16 @@ func newMetricVcenterClusterCPUEffective(cfg MetricConfig) metricVcenterClusterC
 }
 
 type metricVcenterClusterCPULimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   VcenterClusterCPULimitMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.cluster.cpu.limit metric with initial data.
 func (m *metricVcenterClusterCPULimit) init() {
 	m.data.SetName("vcenter.cluster.cpu.limit")
 	m.data.SetDescription("The amount of CPU available to the cluster.")
-	m.data.SetUnit("{MHz}")
+	m.data.SetUnit("MHz")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -475,8 +997,9 @@ func (m *metricVcenterClusterCPULimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterClusterCPULimit(cfg MetricConfig) metricVcenterClusterCPULimit {
+func newMetricVcenterClusterCPULimit(cfg VcenterClusterCPULimitMetricConfig) metricVcenterClusterCPULimit {
 	m := metricVcenterClusterCPULimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -485,9 +1008,11 @@ func newMetricVcenterClusterCPULimit(cfg MetricConfig) metricVcenterClusterCPULi
 }
 
 type metricVcenterClusterHostCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterClusterHostCountMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.cluster.host.count metric with initial data.
@@ -499,17 +1024,49 @@ func (m *metricVcenterClusterHostCount) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterClusterHostCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, hostEffectiveAttributeValue bool) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterClusterHostCountMetricAttributeKeyHostEffective) {
+		dp.Attributes().PutBool("effective", hostEffectiveAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutBool("effective", hostEffectiveAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -522,14 +1079,20 @@ func (m *metricVcenterClusterHostCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterClusterHostCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterClusterHostCount(cfg MetricConfig) metricVcenterClusterHostCount {
+func newMetricVcenterClusterHostCount(cfg VcenterClusterHostCountMetricConfig) metricVcenterClusterHostCount {
 	m := metricVcenterClusterHostCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -538,9 +1101,9 @@ func newMetricVcenterClusterHostCount(cfg MetricConfig) metricVcenterClusterHost
 }
 
 type metricVcenterClusterMemoryEffective struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                            // data buffer for generated metric.
+	config   VcenterClusterMemoryEffectiveMetricConfig // metric config provided by user.
+	capacity int                                       // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.cluster.memory.effective metric with initial data.
@@ -579,8 +1142,9 @@ func (m *metricVcenterClusterMemoryEffective) emit(metrics pmetric.MetricSlice) 
 	}
 }
 
-func newMetricVcenterClusterMemoryEffective(cfg MetricConfig) metricVcenterClusterMemoryEffective {
+func newMetricVcenterClusterMemoryEffective(cfg VcenterClusterMemoryEffectiveMetricConfig) metricVcenterClusterMemoryEffective {
 	m := metricVcenterClusterMemoryEffective{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -589,9 +1153,9 @@ func newMetricVcenterClusterMemoryEffective(cfg MetricConfig) metricVcenterClust
 }
 
 type metricVcenterClusterMemoryLimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   VcenterClusterMemoryLimitMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.cluster.memory.limit metric with initial data.
@@ -630,8 +1194,9 @@ func (m *metricVcenterClusterMemoryLimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterClusterMemoryLimit(cfg MetricConfig) metricVcenterClusterMemoryLimit {
+func newMetricVcenterClusterMemoryLimit(cfg VcenterClusterMemoryLimitMetricConfig) metricVcenterClusterMemoryLimit {
 	m := metricVcenterClusterMemoryLimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -640,9 +1205,11 @@ func newMetricVcenterClusterMemoryLimit(cfg MetricConfig) metricVcenterClusterMe
 }
 
 type metricVcenterClusterVMCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                    // data buffer for generated metric.
+	config        VcenterClusterVMCountMetricConfig // metric config provided by user.
+	capacity      int                               // max observed number of data points added to the metric.
+	aggDataPoints []int64                           // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                    // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.cluster.vm.count metric with initial data.
@@ -654,17 +1221,49 @@ func (m *metricVcenterClusterVMCount) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterClusterVMCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vmCountPowerStateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterClusterVMCountMetricAttributeKeyVMCountPowerState) {
+		dp.Attributes().PutStr("power_state", vmCountPowerStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("power_state", vmCountPowerStateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -677,14 +1276,20 @@ func (m *metricVcenterClusterVMCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterClusterVMCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterClusterVMCount(cfg MetricConfig) metricVcenterClusterVMCount {
+func newMetricVcenterClusterVMCount(cfg VcenterClusterVMCountMetricConfig) metricVcenterClusterVMCount {
 	m := metricVcenterClusterVMCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -693,9 +1298,9 @@ func newMetricVcenterClusterVMCount(cfg MetricConfig) metricVcenterClusterVMCoun
 }
 
 type metricVcenterClusterVMTemplateCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                            // data buffer for generated metric.
+	config   VcenterClusterVMTemplateCountMetricConfig // metric config provided by user.
+	capacity int                                       // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.cluster.vm_template.count metric with initial data.
@@ -734,8 +1339,9 @@ func (m *metricVcenterClusterVMTemplateCount) emit(metrics pmetric.MetricSlice) 
 	}
 }
 
-func newMetricVcenterClusterVMTemplateCount(cfg MetricConfig) metricVcenterClusterVMTemplateCount {
+func newMetricVcenterClusterVMTemplateCount(cfg VcenterClusterVMTemplateCountMetricConfig) metricVcenterClusterVMTemplateCount {
 	m := metricVcenterClusterVMTemplateCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -744,16 +1350,16 @@ func newMetricVcenterClusterVMTemplateCount(cfg MetricConfig) metricVcenterClust
 }
 
 type metricVcenterClusterVsanCongestions struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                            // data buffer for generated metric.
+	config   VcenterClusterVsanCongestionsMetricConfig // metric config provided by user.
+	capacity int                                       // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.cluster.vsan.congestions metric with initial data.
 func (m *metricVcenterClusterVsanCongestions) init() {
 	m.data.SetName("vcenter.cluster.vsan.congestions")
 	m.data.SetDescription("The congestions of IOs generated by all vSAN clients in the cluster.")
-	m.data.SetUnit("{congestions/sec}")
+	m.data.SetUnit("{congestions/s}")
 	m.data.SetEmptyGauge()
 }
 
@@ -783,8 +1389,9 @@ func (m *metricVcenterClusterVsanCongestions) emit(metrics pmetric.MetricSlice) 
 	}
 }
 
-func newMetricVcenterClusterVsanCongestions(cfg MetricConfig) metricVcenterClusterVsanCongestions {
+func newMetricVcenterClusterVsanCongestions(cfg VcenterClusterVsanCongestionsMetricConfig) metricVcenterClusterVsanCongestions {
 	m := metricVcenterClusterVsanCongestions{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -793,9 +1400,11 @@ func newMetricVcenterClusterVsanCongestions(cfg MetricConfig) metricVcenterClust
 }
 
 type metricVcenterClusterVsanLatencyAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        VcenterClusterVsanLatencyAvgMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []int64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.cluster.vsan.latency.avg metric with initial data.
@@ -805,17 +1414,49 @@ func (m *metricVcenterClusterVsanLatencyAvg) init() {
 	m.data.SetUnit("us")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterClusterVsanLatencyAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vsanLatencyTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterClusterVsanLatencyAvgMetricAttributeKeyVsanLatencyType) {
+		dp.Attributes().PutStr("type", vsanLatencyTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", vsanLatencyTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -828,14 +1469,20 @@ func (m *metricVcenterClusterVsanLatencyAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterClusterVsanLatencyAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterClusterVsanLatencyAvg(cfg MetricConfig) metricVcenterClusterVsanLatencyAvg {
+func newMetricVcenterClusterVsanLatencyAvg(cfg VcenterClusterVsanLatencyAvgMetricConfig) metricVcenterClusterVsanLatencyAvg {
 	m := metricVcenterClusterVsanLatencyAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -844,29 +1491,63 @@ func newMetricVcenterClusterVsanLatencyAvg(cfg MetricConfig) metricVcenterCluste
 }
 
 type metricVcenterClusterVsanOperations struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        VcenterClusterVsanOperationsMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []int64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.cluster.vsan.operations metric with initial data.
 func (m *metricVcenterClusterVsanOperations) init() {
 	m.data.SetName("vcenter.cluster.vsan.operations")
 	m.data.SetDescription("The vSAN IOPs of a cluster.")
-	m.data.SetUnit("{operations/sec}")
+	m.data.SetUnit("{operations/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterClusterVsanOperations) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vsanOperationTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterClusterVsanOperationsMetricAttributeKeyVsanOperationType) {
+		dp.Attributes().PutStr("type", vsanOperationTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", vsanOperationTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -879,14 +1560,20 @@ func (m *metricVcenterClusterVsanOperations) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterClusterVsanOperations) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterClusterVsanOperations(cfg MetricConfig) metricVcenterClusterVsanOperations {
+func newMetricVcenterClusterVsanOperations(cfg VcenterClusterVsanOperationsMetricConfig) metricVcenterClusterVsanOperations {
 	m := metricVcenterClusterVsanOperations{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -895,9 +1582,11 @@ func newMetricVcenterClusterVsanOperations(cfg MetricConfig) metricVcenterCluste
 }
 
 type metricVcenterClusterVsanThroughput struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        VcenterClusterVsanThroughputMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []float64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.cluster.vsan.throughput metric with initial data.
@@ -907,17 +1596,49 @@ func (m *metricVcenterClusterVsanThroughput) init() {
 	m.data.SetUnit("By/s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterClusterVsanThroughput) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, vsanThroughputDirectionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterClusterVsanThroughputMetricAttributeKeyVsanThroughputDirection) {
+		dp.Attributes().PutStr("direction", vsanThroughputDirectionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", vsanThroughputDirectionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -930,14 +1651,20 @@ func (m *metricVcenterClusterVsanThroughput) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterClusterVsanThroughput) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterClusterVsanThroughput(cfg MetricConfig) metricVcenterClusterVsanThroughput {
+func newMetricVcenterClusterVsanThroughput(cfg VcenterClusterVsanThroughputMetricConfig) metricVcenterClusterVsanThroughput {
 	m := metricVcenterClusterVsanThroughput{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -946,9 +1673,11 @@ func newMetricVcenterClusterVsanThroughput(cfg MetricConfig) metricVcenterCluste
 }
 
 type metricVcenterDatacenterClusterCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                            // data buffer for generated metric.
+	config        VcenterDatacenterClusterCountMetricConfig // metric config provided by user.
+	capacity      int                                       // max observed number of data points added to the metric.
+	aggDataPoints []int64                                   // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                            // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.datacenter.cluster.count metric with initial data.
@@ -960,17 +1689,49 @@ func (m *metricVcenterDatacenterClusterCount) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterDatacenterClusterCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, entityStatusAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatacenterClusterCountMetricAttributeKeyEntityStatus) {
+		dp.Attributes().PutStr("status", entityStatusAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("status", entityStatusAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -983,14 +1744,20 @@ func (m *metricVcenterDatacenterClusterCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterDatacenterClusterCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterDatacenterClusterCount(cfg MetricConfig) metricVcenterDatacenterClusterCount {
+func newMetricVcenterDatacenterClusterCount(cfg VcenterDatacenterClusterCountMetricConfig) metricVcenterDatacenterClusterCount {
 	m := metricVcenterDatacenterClusterCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -999,16 +1766,16 @@ func newMetricVcenterDatacenterClusterCount(cfg MetricConfig) metricVcenterDatac
 }
 
 type metricVcenterDatacenterCPULimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   VcenterDatacenterCPULimitMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.datacenter.cpu.limit metric with initial data.
 func (m *metricVcenterDatacenterCPULimit) init() {
 	m.data.SetName("vcenter.datacenter.cpu.limit")
 	m.data.SetDescription("The total amount of CPU available to the datacenter.")
-	m.data.SetUnit("{MHz}")
+	m.data.SetUnit("MHz")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -1040,8 +1807,9 @@ func (m *metricVcenterDatacenterCPULimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterDatacenterCPULimit(cfg MetricConfig) metricVcenterDatacenterCPULimit {
+func newMetricVcenterDatacenterCPULimit(cfg VcenterDatacenterCPULimitMetricConfig) metricVcenterDatacenterCPULimit {
 	m := metricVcenterDatacenterCPULimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1050,9 +1818,9 @@ func newMetricVcenterDatacenterCPULimit(cfg MetricConfig) metricVcenterDatacente
 }
 
 type metricVcenterDatacenterDatastoreCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                              // data buffer for generated metric.
+	config   VcenterDatacenterDatastoreCountMetricConfig // metric config provided by user.
+	capacity int                                         // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.datacenter.datastore.count metric with initial data.
@@ -1091,8 +1859,9 @@ func (m *metricVcenterDatacenterDatastoreCount) emit(metrics pmetric.MetricSlice
 	}
 }
 
-func newMetricVcenterDatacenterDatastoreCount(cfg MetricConfig) metricVcenterDatacenterDatastoreCount {
+func newMetricVcenterDatacenterDatastoreCount(cfg VcenterDatacenterDatastoreCountMetricConfig) metricVcenterDatacenterDatastoreCount {
 	m := metricVcenterDatacenterDatastoreCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1101,9 +1870,11 @@ func newMetricVcenterDatacenterDatastoreCount(cfg MetricConfig) metricVcenterDat
 }
 
 type metricVcenterDatacenterDiskSpace struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        VcenterDatacenterDiskSpaceMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []int64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.datacenter.disk.space metric with initial data.
@@ -1115,17 +1886,49 @@ func (m *metricVcenterDatacenterDiskSpace) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterDatacenterDiskSpace) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, diskStateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatacenterDiskSpaceMetricAttributeKeyDiskState) {
+		dp.Attributes().PutStr("disk_state", diskStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("disk_state", diskStateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1138,14 +1941,20 @@ func (m *metricVcenterDatacenterDiskSpace) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterDatacenterDiskSpace) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterDatacenterDiskSpace(cfg MetricConfig) metricVcenterDatacenterDiskSpace {
+func newMetricVcenterDatacenterDiskSpace(cfg VcenterDatacenterDiskSpaceMetricConfig) metricVcenterDatacenterDiskSpace {
 	m := metricVcenterDatacenterDiskSpace{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1154,9 +1963,11 @@ func newMetricVcenterDatacenterDiskSpace(cfg MetricConfig) metricVcenterDatacent
 }
 
 type metricVcenterDatacenterHostCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        VcenterDatacenterHostCountMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []int64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.datacenter.host.count metric with initial data.
@@ -1168,18 +1979,52 @@ func (m *metricVcenterDatacenterHostCount) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterDatacenterHostCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, entityStatusAttributeValue string, hostPowerStateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatacenterHostCountMetricAttributeKeyEntityStatus) {
+		dp.Attributes().PutStr("status", entityStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatacenterHostCountMetricAttributeKeyHostPowerState) {
+		dp.Attributes().PutStr("power_state", hostPowerStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("status", entityStatusAttributeValue)
-	dp.Attributes().PutStr("power_state", hostPowerStateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1192,14 +2037,20 @@ func (m *metricVcenterDatacenterHostCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterDatacenterHostCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterDatacenterHostCount(cfg MetricConfig) metricVcenterDatacenterHostCount {
+func newMetricVcenterDatacenterHostCount(cfg VcenterDatacenterHostCountMetricConfig) metricVcenterDatacenterHostCount {
 	m := metricVcenterDatacenterHostCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1208,9 +2059,9 @@ func newMetricVcenterDatacenterHostCount(cfg MetricConfig) metricVcenterDatacent
 }
 
 type metricVcenterDatacenterMemoryLimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                           // data buffer for generated metric.
+	config   VcenterDatacenterMemoryLimitMetricConfig // metric config provided by user.
+	capacity int                                      // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.datacenter.memory.limit metric with initial data.
@@ -1249,8 +2100,9 @@ func (m *metricVcenterDatacenterMemoryLimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterDatacenterMemoryLimit(cfg MetricConfig) metricVcenterDatacenterMemoryLimit {
+func newMetricVcenterDatacenterMemoryLimit(cfg VcenterDatacenterMemoryLimitMetricConfig) metricVcenterDatacenterMemoryLimit {
 	m := metricVcenterDatacenterMemoryLimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1259,9 +2111,11 @@ func newMetricVcenterDatacenterMemoryLimit(cfg MetricConfig) metricVcenterDatace
 }
 
 type metricVcenterDatacenterVMCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                       // data buffer for generated metric.
+	config        VcenterDatacenterVMCountMetricConfig // metric config provided by user.
+	capacity      int                                  // max observed number of data points added to the metric.
+	aggDataPoints []int64                              // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                       // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.datacenter.vm.count metric with initial data.
@@ -1273,18 +2127,52 @@ func (m *metricVcenterDatacenterVMCount) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterDatacenterVMCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, entityStatusAttributeValue string, vmCountPowerStateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatacenterVMCountMetricAttributeKeyEntityStatus) {
+		dp.Attributes().PutStr("status", entityStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatacenterVMCountMetricAttributeKeyVMCountPowerState) {
+		dp.Attributes().PutStr("power_state", vmCountPowerStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("status", entityStatusAttributeValue)
-	dp.Attributes().PutStr("power_state", vmCountPowerStateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1297,14 +2185,113 @@ func (m *metricVcenterDatacenterVMCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterDatacenterVMCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterDatacenterVMCount(cfg MetricConfig) metricVcenterDatacenterVMCount {
+func newMetricVcenterDatacenterVMCount(cfg VcenterDatacenterVMCountMetricConfig) metricVcenterDatacenterVMCount {
 	m := metricVcenterDatacenterVMCount{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterDatastoreAlarmCount struct {
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        VcenterDatastoreAlarmCountMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []int64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.datastore.alarm.count metric with initial data.
+func (m *metricVcenterDatastoreAlarmCount) init() {
+	m.data.SetName("vcenter.datastore.alarm.count")
+	m.data.SetDescription("The number of triggered alarms on the datastore.")
+	m.data.SetUnit("{alarms}")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterDatastoreAlarmCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vcenterAlarmStateAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatastoreAlarmCountMetricAttributeKeyVcenterAlarmState) {
+		dp.Attributes().PutStr("vcenter.alarm.state", vcenterAlarmStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterDatastoreAlarmCount) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterDatastoreAlarmCount) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterDatastoreAlarmCount(cfg VcenterDatastoreAlarmCountMetricConfig) metricVcenterDatastoreAlarmCount {
+	m := metricVcenterDatastoreAlarmCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1313,9 +2300,11 @@ func newMetricVcenterDatacenterVMCount(cfg MetricConfig) metricVcenterDatacenter
 }
 
 type metricVcenterDatastoreDiskUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        VcenterDatastoreDiskUsageMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []int64                               // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.datastore.disk.usage metric with initial data.
@@ -1327,17 +2316,49 @@ func (m *metricVcenterDatastoreDiskUsage) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterDatastoreDiskUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, diskStateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatastoreDiskUsageMetricAttributeKeyDiskState) {
+		dp.Attributes().PutStr("disk_state", diskStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("disk_state", diskStateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1350,14 +2371,20 @@ func (m *metricVcenterDatastoreDiskUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterDatastoreDiskUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterDatastoreDiskUsage(cfg MetricConfig) metricVcenterDatastoreDiskUsage {
+func newMetricVcenterDatastoreDiskUsage(cfg VcenterDatastoreDiskUsageMetricConfig) metricVcenterDatastoreDiskUsage {
 	m := metricVcenterDatastoreDiskUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1366,9 +2393,9 @@ func newMetricVcenterDatastoreDiskUsage(cfg MetricConfig) metricVcenterDatastore
 }
 
 type metricVcenterDatastoreDiskUtilization struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                              // data buffer for generated metric.
+	config   VcenterDatastoreDiskUtilizationMetricConfig // metric config provided by user.
+	capacity int                                         // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.datastore.disk.utilization metric with initial data.
@@ -1405,8 +2432,288 @@ func (m *metricVcenterDatastoreDiskUtilization) emit(metrics pmetric.MetricSlice
 	}
 }
 
-func newMetricVcenterDatastoreDiskUtilization(cfg MetricConfig) metricVcenterDatastoreDiskUtilization {
+func newMetricVcenterDatastoreDiskUtilization(cfg VcenterDatastoreDiskUtilizationMetricConfig) metricVcenterDatastoreDiskUtilization {
 	m := metricVcenterDatastoreDiskUtilization{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterDatastoreMaintenanceStatus struct {
+	data          pmetric.Metric                                // data buffer for generated metric.
+	config        VcenterDatastoreMaintenanceStatusMetricConfig // metric config provided by user.
+	capacity      int                                           // max observed number of data points added to the metric.
+	aggDataPoints []int64                                       // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.datastore.maintenance.status metric with initial data.
+func (m *metricVcenterDatastoreMaintenanceStatus) init() {
+	m.data.SetName("vcenter.datastore.maintenance.status")
+	m.data.SetDescription("The current maintenance status of the datastore.")
+	m.data.SetUnit("1")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterDatastoreMaintenanceStatus) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vcenterDatastoreMaintenanceStateAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterDatastoreMaintenanceStatusMetricAttributeKeyVcenterDatastoreMaintenanceState) {
+		dp.Attributes().PutStr("vcenter.datastore.maintenance.state", vcenterDatastoreMaintenanceStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterDatastoreMaintenanceStatus) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterDatastoreMaintenanceStatus) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterDatastoreMaintenanceStatus(cfg VcenterDatastoreMaintenanceStatusMetricConfig) metricVcenterDatastoreMaintenanceStatus {
+	m := metricVcenterDatastoreMaintenanceStatus{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostAlarmCount struct {
+	data          pmetric.Metric                    // data buffer for generated metric.
+	config        VcenterHostAlarmCountMetricConfig // metric config provided by user.
+	capacity      int                               // max observed number of data points added to the metric.
+	aggDataPoints []int64                           // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                    // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.host.alarm.count metric with initial data.
+func (m *metricVcenterHostAlarmCount) init() {
+	m.data.SetName("vcenter.host.alarm.count")
+	m.data.SetDescription("The number of triggered alarms on the host.")
+	m.data.SetUnit("{alarms}")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterHostAlarmCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vcenterAlarmStateAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostAlarmCountMetricAttributeKeyVcenterAlarmState) {
+		dp.Attributes().PutStr("vcenter.alarm.state", vcenterAlarmStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostAlarmCount) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostAlarmCount) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostAlarmCount(cfg VcenterHostAlarmCountMetricConfig) metricVcenterHostAlarmCount {
+	m := metricVcenterHostAlarmCount{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostConnectionStatus struct {
+	data          pmetric.Metric                          // data buffer for generated metric.
+	config        VcenterHostConnectionStatusMetricConfig // metric config provided by user.
+	capacity      int                                     // max observed number of data points added to the metric.
+	aggDataPoints []int64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                          // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.host.connection.status metric with initial data.
+func (m *metricVcenterHostConnectionStatus) init() {
+	m.data.SetName("vcenter.host.connection.status")
+	m.data.SetDescription("The current connection status of the host.")
+	m.data.SetUnit("1")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterHostConnectionStatus) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vcenterHostConnectionStateAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostConnectionStatusMetricAttributeKeyVcenterHostConnectionState) {
+		dp.Attributes().PutStr("vcenter.host.connection.state", vcenterHostConnectionStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostConnectionStatus) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostConnectionStatus) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostConnectionStatus(cfg VcenterHostConnectionStatusMetricConfig) metricVcenterHostConnectionStatus {
+	m := metricVcenterHostConnectionStatus{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1415,9 +2722,9 @@ func newMetricVcenterDatastoreDiskUtilization(cfg MetricConfig) metricVcenterDat
 }
 
 type metricVcenterHostCPUCapacity struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   VcenterHostCPUCapacityMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.host.cpu.capacity metric with initial data.
@@ -1456,8 +2763,9 @@ func (m *metricVcenterHostCPUCapacity) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterHostCPUCapacity(cfg MetricConfig) metricVcenterHostCPUCapacity {
+func newMetricVcenterHostCPUCapacity(cfg VcenterHostCPUCapacityMetricConfig) metricVcenterHostCPUCapacity {
 	m := metricVcenterHostCPUCapacity{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1466,9 +2774,11 @@ func newMetricVcenterHostCPUCapacity(cfg MetricConfig) metricVcenterHostCPUCapac
 }
 
 type metricVcenterHostCPUReserved struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                     // data buffer for generated metric.
+	config        VcenterHostCPUReservedMetricConfig // metric config provided by user.
+	capacity      int                                // max observed number of data points added to the metric.
+	aggDataPoints []int64                            // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                     // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.cpu.reserved metric with initial data.
@@ -1480,17 +2790,49 @@ func (m *metricVcenterHostCPUReserved) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostCPUReserved) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, cpuReservationTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostCPUReservedMetricAttributeKeyCPUReservationType) {
+		dp.Attributes().PutStr("cpu_reservation_type", cpuReservationTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("cpu_reservation_type", cpuReservationTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1503,14 +2845,20 @@ func (m *metricVcenterHostCPUReserved) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostCPUReserved) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostCPUReserved(cfg MetricConfig) metricVcenterHostCPUReserved {
+func newMetricVcenterHostCPUReserved(cfg VcenterHostCPUReservedMetricConfig) metricVcenterHostCPUReserved {
 	m := metricVcenterHostCPUReserved{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1519,9 +2867,9 @@ func newMetricVcenterHostCPUReserved(cfg MetricConfig) metricVcenterHostCPUReser
 }
 
 type metricVcenterHostCPUUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                  // data buffer for generated metric.
+	config   VcenterHostCPUUsageMetricConfig // metric config provided by user.
+	capacity int                             // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.host.cpu.usage metric with initial data.
@@ -1560,8 +2908,9 @@ func (m *metricVcenterHostCPUUsage) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterHostCPUUsage(cfg MetricConfig) metricVcenterHostCPUUsage {
+func newMetricVcenterHostCPUUsage(cfg VcenterHostCPUUsageMetricConfig) metricVcenterHostCPUUsage {
 	m := metricVcenterHostCPUUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1570,9 +2919,9 @@ func newMetricVcenterHostCPUUsage(cfg MetricConfig) metricVcenterHostCPUUsage {
 }
 
 type metricVcenterHostCPUUtilization struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   VcenterHostCPUUtilizationMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.host.cpu.utilization metric with initial data.
@@ -1609,8 +2958,9 @@ func (m *metricVcenterHostCPUUtilization) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterHostCPUUtilization(cfg MetricConfig) metricVcenterHostCPUUtilization {
+func newMetricVcenterHostCPUUtilization(cfg VcenterHostCPUUtilizationMetricConfig) metricVcenterHostCPUUtilization {
 	m := metricVcenterHostCPUUtilization{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1619,9 +2969,11 @@ func newMetricVcenterHostCPUUtilization(cfg MetricConfig) metricVcenterHostCPUUt
 }
 
 type metricVcenterHostDiskLatencyAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        VcenterHostDiskLatencyAvgMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []int64                               // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.disk.latency.avg metric with initial data.
@@ -1631,18 +2983,52 @@ func (m *metricVcenterHostDiskLatencyAvg) init() {
 	m.data.SetUnit("ms")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostDiskLatencyAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, diskDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostDiskLatencyAvgMetricAttributeKeyDiskDirection) {
+		dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostDiskLatencyAvgMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1655,14 +3041,20 @@ func (m *metricVcenterHostDiskLatencyAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostDiskLatencyAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostDiskLatencyAvg(cfg MetricConfig) metricVcenterHostDiskLatencyAvg {
+func newMetricVcenterHostDiskLatencyAvg(cfg VcenterHostDiskLatencyAvgMetricConfig) metricVcenterHostDiskLatencyAvg {
 	m := metricVcenterHostDiskLatencyAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1671,9 +3063,11 @@ func newMetricVcenterHostDiskLatencyAvg(cfg MetricConfig) metricVcenterHostDiskL
 }
 
 type metricVcenterHostDiskLatencyMax struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        VcenterHostDiskLatencyMaxMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []int64                               // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.disk.latency.max metric with initial data.
@@ -1683,17 +3077,49 @@ func (m *metricVcenterHostDiskLatencyMax) init() {
 	m.data.SetUnit("ms")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostDiskLatencyMax) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostDiskLatencyMaxMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1706,14 +3132,20 @@ func (m *metricVcenterHostDiskLatencyMax) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostDiskLatencyMax) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostDiskLatencyMax(cfg MetricConfig) metricVcenterHostDiskLatencyMax {
+func newMetricVcenterHostDiskLatencyMax(cfg VcenterHostDiskLatencyMaxMetricConfig) metricVcenterHostDiskLatencyMax {
 	m := metricVcenterHostDiskLatencyMax{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1722,9 +3154,11 @@ func newMetricVcenterHostDiskLatencyMax(cfg MetricConfig) metricVcenterHostDiskL
 }
 
 type metricVcenterHostDiskThroughput struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        VcenterHostDiskThroughputMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []int64                               // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.disk.throughput metric with initial data.
@@ -1736,18 +3170,52 @@ func (m *metricVcenterHostDiskThroughput) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostDiskThroughput) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, diskDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostDiskThroughputMetricAttributeKeyDiskDirection) {
+		dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostDiskThroughputMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1760,14 +3228,228 @@ func (m *metricVcenterHostDiskThroughput) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostDiskThroughput) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostDiskThroughput(cfg MetricConfig) metricVcenterHostDiskThroughput {
+func newMetricVcenterHostDiskThroughput(cfg VcenterHostDiskThroughputMetricConfig) metricVcenterHostDiskThroughput {
 	m := metricVcenterHostDiskThroughput{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostMemoryActive struct {
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   VcenterHostMemoryActiveMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
+}
+
+// init fills vcenter.host.memory.active metric with initial data.
+func (m *metricVcenterHostMemoryActive) init() {
+	m.data.SetName("vcenter.host.memory.active")
+	m.data.SetDescription("The amount of memory the host's powered-on VMs are actively using.")
+	m.data.SetUnit("MiBy")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+}
+
+func (m *metricVcenterHostMemoryActive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Sum().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetIntValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostMemoryActive) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostMemoryActive) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostMemoryActive(cfg VcenterHostMemoryActiveMetricConfig) metricVcenterHostMemoryActive {
+	m := metricVcenterHostMemoryActive{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostMemoryBallooned struct {
+	data     pmetric.Metric                         // data buffer for generated metric.
+	config   VcenterHostMemoryBalloonedMetricConfig // metric config provided by user.
+	capacity int                                    // max observed number of data points added to the metric.
+}
+
+// init fills vcenter.host.memory.ballooned metric with initial data.
+func (m *metricVcenterHostMemoryBallooned) init() {
+	m.data.SetName("vcenter.host.memory.ballooned")
+	m.data.SetDescription("The amount of guest physical memory reclaimed from the host's VMs via the balloon driver.")
+	m.data.SetUnit("MiBy")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+}
+
+func (m *metricVcenterHostMemoryBallooned) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Sum().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetIntValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostMemoryBallooned) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostMemoryBallooned) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostMemoryBallooned(cfg VcenterHostMemoryBalloonedMetricConfig) metricVcenterHostMemoryBallooned {
+	m := metricVcenterHostMemoryBallooned{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostMemoryCapacity struct {
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   VcenterHostMemoryCapacityMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
+}
+
+// init fills vcenter.host.memory.capacity metric with initial data.
+func (m *metricVcenterHostMemoryCapacity) init() {
+	m.data.SetName("vcenter.host.memory.capacity")
+	m.data.SetDescription("Total memory  capacity of the host system.")
+	m.data.SetUnit("MiBy")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+}
+
+func (m *metricVcenterHostMemoryCapacity) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Sum().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetDoubleValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostMemoryCapacity) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostMemoryCapacity) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostMemoryCapacity(cfg VcenterHostMemoryCapacityMetricConfig) metricVcenterHostMemoryCapacity {
+	m := metricVcenterHostMemoryCapacity{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostMemoryGranted struct {
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   VcenterHostMemoryGrantedMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
+}
+
+// init fills vcenter.host.memory.granted metric with initial data.
+func (m *metricVcenterHostMemoryGranted) init() {
+	m.data.SetName("vcenter.host.memory.granted")
+	m.data.SetDescription("The amount of machine memory that is granted to the powered-on VMs on the host.")
+	m.data.SetUnit("MiBy")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+}
+
+func (m *metricVcenterHostMemoryGranted) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Sum().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetIntValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostMemoryGranted) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostMemoryGranted) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostMemoryGranted(cfg VcenterHostMemoryGrantedMetricConfig) metricVcenterHostMemoryGranted {
+	m := metricVcenterHostMemoryGranted{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1776,9 +3458,9 @@ func newMetricVcenterHostDiskThroughput(cfg MetricConfig) metricVcenterHostDiskT
 }
 
 type metricVcenterHostMemoryUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   VcenterHostMemoryUsageMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.host.memory.usage metric with initial data.
@@ -1817,8 +3499,9 @@ func (m *metricVcenterHostMemoryUsage) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterHostMemoryUsage(cfg MetricConfig) metricVcenterHostMemoryUsage {
+func newMetricVcenterHostMemoryUsage(cfg VcenterHostMemoryUsageMetricConfig) metricVcenterHostMemoryUsage {
 	m := metricVcenterHostMemoryUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1827,9 +3510,9 @@ func newMetricVcenterHostMemoryUsage(cfg MetricConfig) metricVcenterHostMemoryUs
 }
 
 type metricVcenterHostMemoryUtilization struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                           // data buffer for generated metric.
+	config   VcenterHostMemoryUtilizationMetricConfig // metric config provided by user.
+	capacity int                                      // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.host.memory.utilization metric with initial data.
@@ -1866,8 +3549,9 @@ func (m *metricVcenterHostMemoryUtilization) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterHostMemoryUtilization(cfg MetricConfig) metricVcenterHostMemoryUtilization {
+func newMetricVcenterHostMemoryUtilization(cfg VcenterHostMemoryUtilizationMetricConfig) metricVcenterHostMemoryUtilization {
 	m := metricVcenterHostMemoryUtilization{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1876,30 +3560,66 @@ func newMetricVcenterHostMemoryUtilization(cfg MetricConfig) metricVcenterHostMe
 }
 
 type metricVcenterHostNetworkPacketDropRate struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        VcenterHostNetworkPacketDropRateMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []float64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.network.packet.drop.rate metric with initial data.
 func (m *metricVcenterHostNetworkPacketDropRate) init() {
 	m.data.SetName("vcenter.host.network.packet.drop.rate")
 	m.data.SetDescription("The rate of packets dropped across each physical NIC (network interface controller) instance on the host.")
-	m.data.SetUnit("{packets/sec}")
+	m.data.SetUnit("{packets/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostNetworkPacketDropRate) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkPacketDropRateMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkPacketDropRateMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1912,14 +3632,20 @@ func (m *metricVcenterHostNetworkPacketDropRate) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostNetworkPacketDropRate) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostNetworkPacketDropRate(cfg MetricConfig) metricVcenterHostNetworkPacketDropRate {
+func newMetricVcenterHostNetworkPacketDropRate(cfg VcenterHostNetworkPacketDropRateMetricConfig) metricVcenterHostNetworkPacketDropRate {
 	m := metricVcenterHostNetworkPacketDropRate{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1928,30 +3654,66 @@ func newMetricVcenterHostNetworkPacketDropRate(cfg MetricConfig) metricVcenterHo
 }
 
 type metricVcenterHostNetworkPacketErrorRate struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                // data buffer for generated metric.
+	config        VcenterHostNetworkPacketErrorRateMetricConfig // metric config provided by user.
+	capacity      int                                           // max observed number of data points added to the metric.
+	aggDataPoints []float64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.network.packet.error.rate metric with initial data.
 func (m *metricVcenterHostNetworkPacketErrorRate) init() {
 	m.data.SetName("vcenter.host.network.packet.error.rate")
 	m.data.SetDescription("The rate of packet errors transmitted or received on the host network.")
-	m.data.SetUnit("{errors/sec}")
+	m.data.SetUnit("{errors/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostNetworkPacketErrorRate) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkPacketErrorRateMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkPacketErrorRateMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1964,14 +3726,20 @@ func (m *metricVcenterHostNetworkPacketErrorRate) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostNetworkPacketErrorRate) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostNetworkPacketErrorRate(cfg MetricConfig) metricVcenterHostNetworkPacketErrorRate {
+func newMetricVcenterHostNetworkPacketErrorRate(cfg VcenterHostNetworkPacketErrorRateMetricConfig) metricVcenterHostNetworkPacketErrorRate {
 	m := metricVcenterHostNetworkPacketErrorRate{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1980,30 +3748,66 @@ func newMetricVcenterHostNetworkPacketErrorRate(cfg MetricConfig) metricVcenterH
 }
 
 type metricVcenterHostNetworkPacketRate struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        VcenterHostNetworkPacketRateMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []float64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.network.packet.rate metric with initial data.
 func (m *metricVcenterHostNetworkPacketRate) init() {
 	m.data.SetName("vcenter.host.network.packet.rate")
 	m.data.SetDescription("The rate of packets transmitted or received across each physical NIC (network interface controller) instance on the host.")
-	m.data.SetUnit("{packets/sec}")
+	m.data.SetUnit("{packets/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostNetworkPacketRate) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkPacketRateMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkPacketRateMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2016,14 +3820,20 @@ func (m *metricVcenterHostNetworkPacketRate) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostNetworkPacketRate) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostNetworkPacketRate(cfg MetricConfig) metricVcenterHostNetworkPacketRate {
+func newMetricVcenterHostNetworkPacketRate(cfg VcenterHostNetworkPacketRateMetricConfig) metricVcenterHostNetworkPacketRate {
 	m := metricVcenterHostNetworkPacketRate{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2032,9 +3842,11 @@ func newMetricVcenterHostNetworkPacketRate(cfg MetricConfig) metricVcenterHostNe
 }
 
 type metricVcenterHostNetworkThroughput struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        VcenterHostNetworkThroughputMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []int64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.network.throughput metric with initial data.
@@ -2046,18 +3858,52 @@ func (m *metricVcenterHostNetworkThroughput) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostNetworkThroughput) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkThroughputMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkThroughputMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2070,14 +3916,20 @@ func (m *metricVcenterHostNetworkThroughput) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostNetworkThroughput) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostNetworkThroughput(cfg MetricConfig) metricVcenterHostNetworkThroughput {
+func newMetricVcenterHostNetworkThroughput(cfg VcenterHostNetworkThroughputMetricConfig) metricVcenterHostNetworkThroughput {
 	m := metricVcenterHostNetworkThroughput{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2086,9 +3938,11 @@ func newMetricVcenterHostNetworkThroughput(cfg MetricConfig) metricVcenterHostNe
 }
 
 type metricVcenterHostNetworkUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterHostNetworkUsageMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.network.usage metric with initial data.
@@ -2100,17 +3954,49 @@ func (m *metricVcenterHostNetworkUsage) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostNetworkUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostNetworkUsageMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2123,14 +4009,163 @@ func (m *metricVcenterHostNetworkUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostNetworkUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostNetworkUsage(cfg MetricConfig) metricVcenterHostNetworkUsage {
+func newMetricVcenterHostNetworkUsage(cfg VcenterHostNetworkUsageMetricConfig) metricVcenterHostNetworkUsage {
 	m := metricVcenterHostNetworkUsage{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostPowerStatus struct {
+	data          pmetric.Metric                     // data buffer for generated metric.
+	config        VcenterHostPowerStatusMetricConfig // metric config provided by user.
+	capacity      int                                // max observed number of data points added to the metric.
+	aggDataPoints []int64                            // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                     // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.host.power.status metric with initial data.
+func (m *metricVcenterHostPowerStatus) init() {
+	m.data.SetName("vcenter.host.power.status")
+	m.data.SetDescription("The current power state of the host.")
+	m.data.SetUnit("1")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterHostPowerStatus) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, hostPowerStateAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostPowerStatusMetricAttributeKeyHostPowerState) {
+		dp.Attributes().PutStr("power_state", hostPowerStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostPowerStatus) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostPowerStatus) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostPowerStatus(cfg VcenterHostPowerStatusMetricConfig) metricVcenterHostPowerStatus {
+	m := metricVcenterHostPowerStatus{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterHostUptime struct {
+	data     pmetric.Metric                // data buffer for generated metric.
+	config   VcenterHostUptimeMetricConfig // metric config provided by user.
+	capacity int                           // max observed number of data points added to the metric.
+}
+
+// init fills vcenter.host.uptime metric with initial data.
+func (m *metricVcenterHostUptime) init() {
+	m.data.SetName("vcenter.host.uptime")
+	m.data.SetDescription("Total time elapsed since last operating system boot-up.")
+	m.data.SetUnit("s")
+	m.data.SetEmptyGauge()
+}
+
+func (m *metricVcenterHostUptime) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Gauge().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetDoubleValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterHostUptime) updateCapacity() {
+	if m.data.Gauge().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Gauge().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterHostUptime) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterHostUptime(cfg VcenterHostUptimeMetricConfig) metricVcenterHostUptime {
+	m := metricVcenterHostUptime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2139,9 +4174,9 @@ func newMetricVcenterHostNetworkUsage(cfg MetricConfig) metricVcenterHostNetwork
 }
 
 type metricVcenterHostVsanCacheHitRate struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   VcenterHostVsanCacheHitRateMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.host.vsan.cache.hit_rate metric with initial data.
@@ -2178,8 +4213,9 @@ func (m *metricVcenterHostVsanCacheHitRate) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterHostVsanCacheHitRate(cfg MetricConfig) metricVcenterHostVsanCacheHitRate {
+func newMetricVcenterHostVsanCacheHitRate(cfg VcenterHostVsanCacheHitRateMetricConfig) metricVcenterHostVsanCacheHitRate {
 	m := metricVcenterHostVsanCacheHitRate{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2188,16 +4224,16 @@ func newMetricVcenterHostVsanCacheHitRate(cfg MetricConfig) metricVcenterHostVsa
 }
 
 type metricVcenterHostVsanCongestions struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                         // data buffer for generated metric.
+	config   VcenterHostVsanCongestionsMetricConfig // metric config provided by user.
+	capacity int                                    // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.host.vsan.congestions metric with initial data.
 func (m *metricVcenterHostVsanCongestions) init() {
 	m.data.SetName("vcenter.host.vsan.congestions")
 	m.data.SetDescription("The congestions of IOs generated by all vSAN clients in the host.")
-	m.data.SetUnit("{congestions/sec}")
+	m.data.SetUnit("{congestions/s}")
 	m.data.SetEmptyGauge()
 }
 
@@ -2227,8 +4263,9 @@ func (m *metricVcenterHostVsanCongestions) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterHostVsanCongestions(cfg MetricConfig) metricVcenterHostVsanCongestions {
+func newMetricVcenterHostVsanCongestions(cfg VcenterHostVsanCongestionsMetricConfig) metricVcenterHostVsanCongestions {
 	m := metricVcenterHostVsanCongestions{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2237,9 +4274,11 @@ func newMetricVcenterHostVsanCongestions(cfg MetricConfig) metricVcenterHostVsan
 }
 
 type metricVcenterHostVsanLatencyAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        VcenterHostVsanLatencyAvgMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []int64                               // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.vsan.latency.avg metric with initial data.
@@ -2249,17 +4288,49 @@ func (m *metricVcenterHostVsanLatencyAvg) init() {
 	m.data.SetUnit("us")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostVsanLatencyAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vsanLatencyTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostVsanLatencyAvgMetricAttributeKeyVsanLatencyType) {
+		dp.Attributes().PutStr("type", vsanLatencyTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", vsanLatencyTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2272,14 +4343,20 @@ func (m *metricVcenterHostVsanLatencyAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostVsanLatencyAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostVsanLatencyAvg(cfg MetricConfig) metricVcenterHostVsanLatencyAvg {
+func newMetricVcenterHostVsanLatencyAvg(cfg VcenterHostVsanLatencyAvgMetricConfig) metricVcenterHostVsanLatencyAvg {
 	m := metricVcenterHostVsanLatencyAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2288,29 +4365,63 @@ func newMetricVcenterHostVsanLatencyAvg(cfg MetricConfig) metricVcenterHostVsanL
 }
 
 type metricVcenterHostVsanOperations struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        VcenterHostVsanOperationsMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []int64                               // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.vsan.operations metric with initial data.
 func (m *metricVcenterHostVsanOperations) init() {
 	m.data.SetName("vcenter.host.vsan.operations")
 	m.data.SetDescription("The vSAN IOPs of a host.")
-	m.data.SetUnit("{operations/sec}")
+	m.data.SetUnit("{operations/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostVsanOperations) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vsanOperationTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostVsanOperationsMetricAttributeKeyVsanOperationType) {
+		dp.Attributes().PutStr("type", vsanOperationTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", vsanOperationTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2323,14 +4434,20 @@ func (m *metricVcenterHostVsanOperations) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostVsanOperations) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostVsanOperations(cfg MetricConfig) metricVcenterHostVsanOperations {
+func newMetricVcenterHostVsanOperations(cfg VcenterHostVsanOperationsMetricConfig) metricVcenterHostVsanOperations {
 	m := metricVcenterHostVsanOperations{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2339,9 +4456,11 @@ func newMetricVcenterHostVsanOperations(cfg MetricConfig) metricVcenterHostVsanO
 }
 
 type metricVcenterHostVsanThroughput struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        VcenterHostVsanThroughputMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []float64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.host.vsan.throughput metric with initial data.
@@ -2351,17 +4470,49 @@ func (m *metricVcenterHostVsanThroughput) init() {
 	m.data.SetUnit("By/s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterHostVsanThroughput) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, vsanThroughputDirectionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterHostVsanThroughputMetricAttributeKeyVsanThroughputDirection) {
+		dp.Attributes().PutStr("direction", vsanThroughputDirectionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", vsanThroughputDirectionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2374,14 +4525,20 @@ func (m *metricVcenterHostVsanThroughput) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterHostVsanThroughput) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterHostVsanThroughput(cfg MetricConfig) metricVcenterHostVsanThroughput {
+func newMetricVcenterHostVsanThroughput(cfg VcenterHostVsanThroughputMetricConfig) metricVcenterHostVsanThroughput {
 	m := metricVcenterHostVsanThroughput{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2390,9 +4547,9 @@ func newMetricVcenterHostVsanThroughput(cfg MetricConfig) metricVcenterHostVsanT
 }
 
 type metricVcenterResourcePoolCPUShares struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                           // data buffer for generated metric.
+	config   VcenterResourcePoolCPUSharesMetricConfig // metric config provided by user.
+	capacity int                                      // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.resource_pool.cpu.shares metric with initial data.
@@ -2431,8 +4588,9 @@ func (m *metricVcenterResourcePoolCPUShares) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterResourcePoolCPUShares(cfg MetricConfig) metricVcenterResourcePoolCPUShares {
+func newMetricVcenterResourcePoolCPUShares(cfg VcenterResourcePoolCPUSharesMetricConfig) metricVcenterResourcePoolCPUShares {
 	m := metricVcenterResourcePoolCPUShares{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2441,16 +4599,16 @@ func newMetricVcenterResourcePoolCPUShares(cfg MetricConfig) metricVcenterResour
 }
 
 type metricVcenterResourcePoolCPUUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   VcenterResourcePoolCPUUsageMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.resource_pool.cpu.usage metric with initial data.
 func (m *metricVcenterResourcePoolCPUUsage) init() {
 	m.data.SetName("vcenter.resource_pool.cpu.usage")
 	m.data.SetDescription("The usage of the CPU used by the resource pool.")
-	m.data.SetUnit("{MHz}")
+	m.data.SetUnit("MHz")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -2482,8 +4640,9 @@ func (m *metricVcenterResourcePoolCPUUsage) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterResourcePoolCPUUsage(cfg MetricConfig) metricVcenterResourcePoolCPUUsage {
+func newMetricVcenterResourcePoolCPUUsage(cfg VcenterResourcePoolCPUUsageMetricConfig) metricVcenterResourcePoolCPUUsage {
 	m := metricVcenterResourcePoolCPUUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2492,9 +4651,9 @@ func newMetricVcenterResourcePoolCPUUsage(cfg MetricConfig) metricVcenterResourc
 }
 
 type metricVcenterResourcePoolMemoryBallooned struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                 // data buffer for generated metric.
+	config   VcenterResourcePoolMemoryBalloonedMetricConfig // metric config provided by user.
+	capacity int                                            // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.resource_pool.memory.ballooned metric with initial data.
@@ -2533,8 +4692,9 @@ func (m *metricVcenterResourcePoolMemoryBallooned) emit(metrics pmetric.MetricSl
 	}
 }
 
-func newMetricVcenterResourcePoolMemoryBallooned(cfg MetricConfig) metricVcenterResourcePoolMemoryBallooned {
+func newMetricVcenterResourcePoolMemoryBallooned(cfg VcenterResourcePoolMemoryBalloonedMetricConfig) metricVcenterResourcePoolMemoryBallooned {
 	m := metricVcenterResourcePoolMemoryBallooned{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2543,9 +4703,11 @@ func newMetricVcenterResourcePoolMemoryBallooned(cfg MetricConfig) metricVcenter
 }
 
 type metricVcenterResourcePoolMemoryGranted struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        VcenterResourcePoolMemoryGrantedMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.resource_pool.memory.granted metric with initial data.
@@ -2557,17 +4719,49 @@ func (m *metricVcenterResourcePoolMemoryGranted) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterResourcePoolMemoryGranted) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, memoryGrantedTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterResourcePoolMemoryGrantedMetricAttributeKeyMemoryGrantedType) {
+		dp.Attributes().PutStr("type", memoryGrantedTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", memoryGrantedTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2580,14 +4774,20 @@ func (m *metricVcenterResourcePoolMemoryGranted) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterResourcePoolMemoryGranted) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterResourcePoolMemoryGranted(cfg MetricConfig) metricVcenterResourcePoolMemoryGranted {
+func newMetricVcenterResourcePoolMemoryGranted(cfg VcenterResourcePoolMemoryGrantedMetricConfig) metricVcenterResourcePoolMemoryGranted {
 	m := metricVcenterResourcePoolMemoryGranted{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2596,9 +4796,9 @@ func newMetricVcenterResourcePoolMemoryGranted(cfg MetricConfig) metricVcenterRe
 }
 
 type metricVcenterResourcePoolMemoryShares struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                              // data buffer for generated metric.
+	config   VcenterResourcePoolMemorySharesMetricConfig // metric config provided by user.
+	capacity int                                         // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.resource_pool.memory.shares metric with initial data.
@@ -2637,8 +4837,9 @@ func (m *metricVcenterResourcePoolMemoryShares) emit(metrics pmetric.MetricSlice
 	}
 }
 
-func newMetricVcenterResourcePoolMemoryShares(cfg MetricConfig) metricVcenterResourcePoolMemoryShares {
+func newMetricVcenterResourcePoolMemoryShares(cfg VcenterResourcePoolMemorySharesMetricConfig) metricVcenterResourcePoolMemoryShares {
 	m := metricVcenterResourcePoolMemoryShares{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2647,9 +4848,9 @@ func newMetricVcenterResourcePoolMemoryShares(cfg MetricConfig) metricVcenterRes
 }
 
 type metricVcenterResourcePoolMemorySwapped struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                               // data buffer for generated metric.
+	config   VcenterResourcePoolMemorySwappedMetricConfig // metric config provided by user.
+	capacity int                                          // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.resource_pool.memory.swapped metric with initial data.
@@ -2688,8 +4889,9 @@ func (m *metricVcenterResourcePoolMemorySwapped) emit(metrics pmetric.MetricSlic
 	}
 }
 
-func newMetricVcenterResourcePoolMemorySwapped(cfg MetricConfig) metricVcenterResourcePoolMemorySwapped {
+func newMetricVcenterResourcePoolMemorySwapped(cfg VcenterResourcePoolMemorySwappedMetricConfig) metricVcenterResourcePoolMemorySwapped {
 	m := metricVcenterResourcePoolMemorySwapped{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2698,9 +4900,11 @@ func newMetricVcenterResourcePoolMemorySwapped(cfg MetricConfig) metricVcenterRe
 }
 
 type metricVcenterResourcePoolMemoryUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                             // data buffer for generated metric.
+	config        VcenterResourcePoolMemoryUsageMetricConfig // metric config provided by user.
+	capacity      int                                        // max observed number of data points added to the metric.
+	aggDataPoints []int64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.resource_pool.memory.usage metric with initial data.
@@ -2712,17 +4916,49 @@ func (m *metricVcenterResourcePoolMemoryUsage) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterResourcePoolMemoryUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, memoryUsageTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterResourcePoolMemoryUsageMetricAttributeKeyMemoryUsageType) {
+		dp.Attributes().PutStr("type", memoryUsageTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", memoryUsageTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2735,14 +4971,20 @@ func (m *metricVcenterResourcePoolMemoryUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterResourcePoolMemoryUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterResourcePoolMemoryUsage(cfg MetricConfig) metricVcenterResourcePoolMemoryUsage {
+func newMetricVcenterResourcePoolMemoryUsage(cfg VcenterResourcePoolMemoryUsageMetricConfig) metricVcenterResourcePoolMemoryUsage {
 	m := metricVcenterResourcePoolMemoryUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2751,9 +4993,9 @@ func newMetricVcenterResourcePoolMemoryUsage(cfg MetricConfig) metricVcenterReso
 }
 
 type metricVcenterVMCPUReadiness struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                    // data buffer for generated metric.
+	config   VcenterVMCPUReadinessMetricConfig // metric config provided by user.
+	capacity int                               // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.cpu.readiness metric with initial data.
@@ -2790,8 +5032,103 @@ func (m *metricVcenterVMCPUReadiness) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMCPUReadiness(cfg MetricConfig) metricVcenterVMCPUReadiness {
+func newMetricVcenterVMCPUReadiness(cfg VcenterVMCPUReadinessMetricConfig) metricVcenterVMCPUReadiness {
 	m := metricVcenterVMCPUReadiness{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterVMCPUTime struct {
+	data          pmetric.Metric               // data buffer for generated metric.
+	config        VcenterVMCPUTimeMetricConfig // metric config provided by user.
+	capacity      int                          // max observed number of data points added to the metric.
+	aggDataPoints []float64                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int               // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.vm.cpu.time metric with initial data.
+func (m *metricVcenterVMCPUTime) init() {
+	m.data.SetName("vcenter.vm.cpu.time")
+	m.data.SetDescription("CPU time spent in idle, ready or wait state.")
+	m.data.SetUnit("%")
+	m.data.SetEmptyGauge()
+	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterVMCPUTime) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, cpuStateAttributeValue string, objectNameAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMCPUTimeMetricAttributeKeyCPUState) {
+		dp.Attributes().PutStr("cpu_state", cpuStateAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMCPUTimeMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetDoubleValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterVMCPUTime) updateCapacity() {
+	if m.data.Gauge().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Gauge().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterVMCPUTime) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterVMCPUTime(cfg VcenterVMCPUTimeMetricConfig) metricVcenterVMCPUTime {
+	m := metricVcenterVMCPUTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2800,9 +5137,9 @@ func newMetricVcenterVMCPUReadiness(cfg MetricConfig) metricVcenterVMCPUReadines
 }
 
 type metricVcenterVMCPUUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                // data buffer for generated metric.
+	config   VcenterVMCPUUsageMetricConfig // metric config provided by user.
+	capacity int                           // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.cpu.usage metric with initial data.
@@ -2841,8 +5178,9 @@ func (m *metricVcenterVMCPUUsage) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMCPUUsage(cfg MetricConfig) metricVcenterVMCPUUsage {
+func newMetricVcenterVMCPUUsage(cfg VcenterVMCPUUsageMetricConfig) metricVcenterVMCPUUsage {
 	m := metricVcenterVMCPUUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2851,9 +5189,9 @@ func newMetricVcenterVMCPUUsage(cfg MetricConfig) metricVcenterVMCPUUsage {
 }
 
 type metricVcenterVMCPUUtilization struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   VcenterVMCPUUtilizationMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.cpu.utilization metric with initial data.
@@ -2890,8 +5228,9 @@ func (m *metricVcenterVMCPUUtilization) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMCPUUtilization(cfg MetricConfig) metricVcenterVMCPUUtilization {
+func newMetricVcenterVMCPUUtilization(cfg VcenterVMCPUUtilizationMetricConfig) metricVcenterVMCPUUtilization {
 	m := metricVcenterVMCPUUtilization{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2900,9 +5239,11 @@ func newMetricVcenterVMCPUUtilization(cfg MetricConfig) metricVcenterVMCPUUtiliz
 }
 
 type metricVcenterVMDiskLatencyAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterVMDiskLatencyAvgMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.disk.latency.avg metric with initial data.
@@ -2912,19 +5253,55 @@ func (m *metricVcenterVMDiskLatencyAvg) init() {
 	m.data.SetUnit("ms")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMDiskLatencyAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, diskDirectionAttributeValue string, diskTypeAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMDiskLatencyAvgMetricAttributeKeyDiskDirection) {
+		dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMDiskLatencyAvgMetricAttributeKeyDiskType) {
+		dp.Attributes().PutStr("disk_type", diskTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMDiskLatencyAvgMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
-	dp.Attributes().PutStr("disk_type", diskTypeAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2937,14 +5314,20 @@ func (m *metricVcenterVMDiskLatencyAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMDiskLatencyAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMDiskLatencyAvg(cfg MetricConfig) metricVcenterVMDiskLatencyAvg {
+func newMetricVcenterVMDiskLatencyAvg(cfg VcenterVMDiskLatencyAvgMetricConfig) metricVcenterVMDiskLatencyAvg {
 	m := metricVcenterVMDiskLatencyAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2953,9 +5336,11 @@ func newMetricVcenterVMDiskLatencyAvg(cfg MetricConfig) metricVcenterVMDiskLaten
 }
 
 type metricVcenterVMDiskLatencyMax struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterVMDiskLatencyMaxMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.disk.latency.max metric with initial data.
@@ -2965,17 +5350,49 @@ func (m *metricVcenterVMDiskLatencyMax) init() {
 	m.data.SetUnit("ms")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMDiskLatencyMax) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMDiskLatencyMaxMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2988,14 +5405,20 @@ func (m *metricVcenterVMDiskLatencyMax) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMDiskLatencyMax) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMDiskLatencyMax(cfg MetricConfig) metricVcenterVMDiskLatencyMax {
+func newMetricVcenterVMDiskLatencyMax(cfg VcenterVMDiskLatencyMaxMetricConfig) metricVcenterVMDiskLatencyMax {
 	m := metricVcenterVMDiskLatencyMax{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3004,9 +5427,11 @@ func newMetricVcenterVMDiskLatencyMax(cfg MetricConfig) metricVcenterVMDiskLaten
 }
 
 type metricVcenterVMDiskThroughput struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterVMDiskThroughputMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.disk.throughput metric with initial data.
@@ -3016,18 +5441,52 @@ func (m *metricVcenterVMDiskThroughput) init() {
 	m.data.SetUnit("{KiBy/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMDiskThroughput) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, diskDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMDiskThroughputMetricAttributeKeyDiskDirection) {
+		dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMDiskThroughputMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", diskDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3040,14 +5499,20 @@ func (m *metricVcenterVMDiskThroughput) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMDiskThroughput) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMDiskThroughput(cfg MetricConfig) metricVcenterVMDiskThroughput {
+func newMetricVcenterVMDiskThroughput(cfg VcenterVMDiskThroughputMetricConfig) metricVcenterVMDiskThroughput {
 	m := metricVcenterVMDiskThroughput{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3056,9 +5521,11 @@ func newMetricVcenterVMDiskThroughput(cfg MetricConfig) metricVcenterVMDiskThrou
 }
 
 type metricVcenterVMDiskUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                 // data buffer for generated metric.
+	config        VcenterVMDiskUsageMetricConfig // metric config provided by user.
+	capacity      int                            // max observed number of data points added to the metric.
+	aggDataPoints []int64                        // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.disk.usage metric with initial data.
@@ -3070,17 +5537,49 @@ func (m *metricVcenterVMDiskUsage) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMDiskUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, diskStateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMDiskUsageMetricAttributeKeyDiskState) {
+		dp.Attributes().PutStr("disk_state", diskStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("disk_state", diskStateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3093,14 +5592,20 @@ func (m *metricVcenterVMDiskUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMDiskUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMDiskUsage(cfg MetricConfig) metricVcenterVMDiskUsage {
+func newMetricVcenterVMDiskUsage(cfg VcenterVMDiskUsageMetricConfig) metricVcenterVMDiskUsage {
 	m := metricVcenterVMDiskUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3109,9 +5614,9 @@ func newMetricVcenterVMDiskUsage(cfg MetricConfig) metricVcenterVMDiskUsage {
 }
 
 type metricVcenterVMDiskUtilization struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   VcenterVMDiskUtilizationMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.disk.utilization metric with initial data.
@@ -3148,8 +5653,9 @@ func (m *metricVcenterVMDiskUtilization) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMDiskUtilization(cfg MetricConfig) metricVcenterVMDiskUtilization {
+func newMetricVcenterVMDiskUtilization(cfg VcenterVMDiskUtilizationMetricConfig) metricVcenterVMDiskUtilization {
 	m := metricVcenterVMDiskUtilization{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3158,9 +5664,9 @@ func newMetricVcenterVMDiskUtilization(cfg MetricConfig) metricVcenterVMDiskUtil
 }
 
 type metricVcenterVMMemoryBallooned struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   VcenterVMMemoryBalloonedMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.memory.ballooned metric with initial data.
@@ -3199,8 +5705,61 @@ func (m *metricVcenterVMMemoryBallooned) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMMemoryBallooned(cfg MetricConfig) metricVcenterVMMemoryBallooned {
+func newMetricVcenterVMMemoryBallooned(cfg VcenterVMMemoryBalloonedMetricConfig) metricVcenterVMMemoryBallooned {
 	m := metricVcenterVMMemoryBallooned{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterVMMemoryGranted struct {
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   VcenterVMMemoryGrantedMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
+}
+
+// init fills vcenter.vm.memory.granted metric with initial data.
+func (m *metricVcenterVMMemoryGranted) init() {
+	m.data.SetName("vcenter.vm.memory.granted")
+	m.data.SetDescription("The amount of memory that is granted to a VM.")
+	m.data.SetUnit("MiBy")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+}
+
+func (m *metricVcenterVMMemoryGranted) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+	if !m.config.Enabled {
+		return
+	}
+	dp := m.data.Sum().DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	dp.SetIntValue(val)
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterVMMemoryGranted) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterVMMemoryGranted) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterVMMemoryGranted(cfg VcenterVMMemoryGrantedMetricConfig) metricVcenterVMMemoryGranted {
+	m := metricVcenterVMMemoryGranted{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3209,9 +5768,9 @@ func newMetricVcenterVMMemoryBallooned(cfg MetricConfig) metricVcenterVMMemoryBa
 }
 
 type metricVcenterVMMemorySwapped struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   VcenterVMMemorySwappedMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.memory.swapped metric with initial data.
@@ -3250,8 +5809,9 @@ func (m *metricVcenterVMMemorySwapped) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMMemorySwapped(cfg MetricConfig) metricVcenterVMMemorySwapped {
+func newMetricVcenterVMMemorySwapped(cfg VcenterVMMemorySwappedMetricConfig) metricVcenterVMMemorySwapped {
 	m := metricVcenterVMMemorySwapped{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3260,9 +5820,9 @@ func newMetricVcenterVMMemorySwapped(cfg MetricConfig) metricVcenterVMMemorySwap
 }
 
 type metricVcenterVMMemorySwappedSsd struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   VcenterVMMemorySwappedSsdMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.memory.swapped_ssd metric with initial data.
@@ -3301,8 +5861,9 @@ func (m *metricVcenterVMMemorySwappedSsd) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMMemorySwappedSsd(cfg MetricConfig) metricVcenterVMMemorySwappedSsd {
+func newMetricVcenterVMMemorySwappedSsd(cfg VcenterVMMemorySwappedSsdMetricConfig) metricVcenterVMMemorySwappedSsd {
 	m := metricVcenterVMMemorySwappedSsd{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3311,9 +5872,9 @@ func newMetricVcenterVMMemorySwappedSsd(cfg MetricConfig) metricVcenterVMMemoryS
 }
 
 type metricVcenterVMMemoryUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                   // data buffer for generated metric.
+	config   VcenterVMMemoryUsageMetricConfig // metric config provided by user.
+	capacity int                              // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.memory.usage metric with initial data.
@@ -3352,8 +5913,9 @@ func (m *metricVcenterVMMemoryUsage) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMMemoryUsage(cfg MetricConfig) metricVcenterVMMemoryUsage {
+func newMetricVcenterVMMemoryUsage(cfg VcenterVMMemoryUsageMetricConfig) metricVcenterVMMemoryUsage {
 	m := metricVcenterVMMemoryUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3362,9 +5924,9 @@ func newMetricVcenterVMMemoryUsage(cfg MetricConfig) metricVcenterVMMemoryUsage 
 }
 
 type metricVcenterVMMemoryUtilization struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                         // data buffer for generated metric.
+	config   VcenterVMMemoryUtilizationMetricConfig // metric config provided by user.
+	capacity int                                    // max observed number of data points added to the metric.
 }
 
 // init fills vcenter.vm.memory.utilization metric with initial data.
@@ -3401,8 +5963,197 @@ func (m *metricVcenterVMMemoryUtilization) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricVcenterVMMemoryUtilization(cfg MetricConfig) metricVcenterVMMemoryUtilization {
+func newMetricVcenterVMMemoryUtilization(cfg VcenterVMMemoryUtilizationMetricConfig) metricVcenterVMMemoryUtilization {
 	m := metricVcenterVMMemoryUtilization{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterVMNetworkBroadcastPacketRate struct {
+	data          pmetric.Metric                                  // data buffer for generated metric.
+	config        VcenterVMNetworkBroadcastPacketRateMetricConfig // metric config provided by user.
+	capacity      int                                             // max observed number of data points added to the metric.
+	aggDataPoints []float64                                       // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                  // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.vm.network.broadcast.packet.rate metric with initial data.
+func (m *metricVcenterVMNetworkBroadcastPacketRate) init() {
+	m.data.SetName("vcenter.vm.network.broadcast.packet.rate")
+	m.data.SetDescription("The rate of broadcast packets transmitted or received by each vNIC (virtual network interface controller) on the virtual machine.")
+	m.data.SetUnit("{packets/s}")
+	m.data.SetEmptyGauge()
+	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterVMNetworkBroadcastPacketRate) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkBroadcastPacketRateMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkBroadcastPacketRateMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetDoubleValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterVMNetworkBroadcastPacketRate) updateCapacity() {
+	if m.data.Gauge().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Gauge().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterVMNetworkBroadcastPacketRate) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterVMNetworkBroadcastPacketRate(cfg VcenterVMNetworkBroadcastPacketRateMetricConfig) metricVcenterVMNetworkBroadcastPacketRate {
+	m := metricVcenterVMNetworkBroadcastPacketRate{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterVMNetworkMulticastPacketRate struct {
+	data          pmetric.Metric                                  // data buffer for generated metric.
+	config        VcenterVMNetworkMulticastPacketRateMetricConfig // metric config provided by user.
+	capacity      int                                             // max observed number of data points added to the metric.
+	aggDataPoints []float64                                       // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                  // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.vm.network.multicast.packet.rate metric with initial data.
+func (m *metricVcenterVMNetworkMulticastPacketRate) init() {
+	m.data.SetName("vcenter.vm.network.multicast.packet.rate")
+	m.data.SetDescription("The rate of multicast packets transmitted or received by each vNIC (virtual network interface controller) on the virtual machine.")
+	m.data.SetUnit("{packets/s}")
+	m.data.SetEmptyGauge()
+	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterVMNetworkMulticastPacketRate) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkMulticastPacketRateMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkMulticastPacketRateMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetDoubleValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterVMNetworkMulticastPacketRate) updateCapacity() {
+	if m.data.Gauge().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Gauge().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterVMNetworkMulticastPacketRate) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterVMNetworkMulticastPacketRate(cfg VcenterVMNetworkMulticastPacketRateMetricConfig) metricVcenterVMNetworkMulticastPacketRate {
+	m := metricVcenterVMNetworkMulticastPacketRate{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3411,30 +6162,66 @@ func newMetricVcenterVMMemoryUtilization(cfg MetricConfig) metricVcenterVMMemory
 }
 
 type metricVcenterVMNetworkPacketDropRate struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                             // data buffer for generated metric.
+	config        VcenterVMNetworkPacketDropRateMetricConfig // metric config provided by user.
+	capacity      int                                        // max observed number of data points added to the metric.
+	aggDataPoints []float64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.network.packet.drop.rate metric with initial data.
 func (m *metricVcenterVMNetworkPacketDropRate) init() {
 	m.data.SetName("vcenter.vm.network.packet.drop.rate")
 	m.data.SetDescription("The rate of transmitted or received packets dropped by each vNIC (virtual network interface controller) on the virtual machine.")
-	m.data.SetUnit("{packets/sec}")
+	m.data.SetUnit("{packets/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMNetworkPacketDropRate) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkPacketDropRateMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkPacketDropRateMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3447,14 +6234,20 @@ func (m *metricVcenterVMNetworkPacketDropRate) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMNetworkPacketDropRate) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMNetworkPacketDropRate(cfg MetricConfig) metricVcenterVMNetworkPacketDropRate {
+func newMetricVcenterVMNetworkPacketDropRate(cfg VcenterVMNetworkPacketDropRateMetricConfig) metricVcenterVMNetworkPacketDropRate {
 	m := metricVcenterVMNetworkPacketDropRate{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3463,30 +6256,66 @@ func newMetricVcenterVMNetworkPacketDropRate(cfg MetricConfig) metricVcenterVMNe
 }
 
 type metricVcenterVMNetworkPacketRate struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        VcenterVMNetworkPacketRateMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []float64                              // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.network.packet.rate metric with initial data.
 func (m *metricVcenterVMNetworkPacketRate) init() {
 	m.data.SetName("vcenter.vm.network.packet.rate")
 	m.data.SetDescription("The rate of packets transmitted or received by each vNIC (virtual network interface controller) on the virtual machine.")
-	m.data.SetUnit("{packets/sec}")
+	m.data.SetUnit("{packets/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMNetworkPacketRate) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkPacketRateMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkPacketRateMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3499,14 +6328,20 @@ func (m *metricVcenterVMNetworkPacketRate) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMNetworkPacketRate) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMNetworkPacketRate(cfg MetricConfig) metricVcenterVMNetworkPacketRate {
+func newMetricVcenterVMNetworkPacketRate(cfg VcenterVMNetworkPacketRateMetricConfig) metricVcenterVMNetworkPacketRate {
 	m := metricVcenterVMNetworkPacketRate{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3515,32 +6350,68 @@ func newMetricVcenterVMNetworkPacketRate(cfg MetricConfig) metricVcenterVMNetwor
 }
 
 type metricVcenterVMNetworkThroughput struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        VcenterVMNetworkThroughputMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []int64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.network.throughput metric with initial data.
 func (m *metricVcenterVMNetworkThroughput) init() {
 	m.data.SetName("vcenter.vm.network.throughput")
 	m.data.SetDescription("The amount of data that was transmitted or received over the network of the virtual machine.")
-	m.data.SetUnit("By/sec")
+	m.data.SetUnit("By/s")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMNetworkThroughput) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, throughputDirectionAttributeValue string, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkThroughputMetricAttributeKeyThroughputDirection) {
+		dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkThroughputMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", throughputDirectionAttributeValue)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3553,14 +6424,20 @@ func (m *metricVcenterVMNetworkThroughput) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMNetworkThroughput) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMNetworkThroughput(cfg MetricConfig) metricVcenterVMNetworkThroughput {
+func newMetricVcenterVMNetworkThroughput(cfg VcenterVMNetworkThroughputMetricConfig) metricVcenterVMNetworkThroughput {
 	m := metricVcenterVMNetworkThroughput{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3569,9 +6446,11 @@ func newMetricVcenterVMNetworkThroughput(cfg MetricConfig) metricVcenterVMNetwor
 }
 
 type metricVcenterVMNetworkUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                    // data buffer for generated metric.
+	config        VcenterVMNetworkUsageMetricConfig // metric config provided by user.
+	capacity      int                               // max observed number of data points added to the metric.
+	aggDataPoints []int64                           // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                    // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.network.usage metric with initial data.
@@ -3583,17 +6462,49 @@ func (m *metricVcenterVMNetworkUsage) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMNetworkUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, objectNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMNetworkUsageMetricAttributeKeyObjectName) {
+		dp.Attributes().PutStr("object", objectNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("object", objectNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3606,14 +6517,113 @@ func (m *metricVcenterVMNetworkUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMNetworkUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMNetworkUsage(cfg MetricConfig) metricVcenterVMNetworkUsage {
+func newMetricVcenterVMNetworkUsage(cfg VcenterVMNetworkUsageMetricConfig) metricVcenterVMNetworkUsage {
 	m := metricVcenterVMNetworkUsage{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricVcenterVMPowerStatus struct {
+	data          pmetric.Metric                   // data buffer for generated metric.
+	config        VcenterVMPowerStatusMetricConfig // metric config provided by user.
+	capacity      int                              // max observed number of data points added to the metric.
+	aggDataPoints []int64                          // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                   // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills vcenter.vm.power.status metric with initial data.
+func (m *metricVcenterVMPowerStatus) init() {
+	m.data.SetName("vcenter.vm.power.status")
+	m.data.SetDescription("The current power state of the virtual machine.")
+	m.data.SetUnit("1")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricVcenterVMPowerStatus) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vmCountPowerStateAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMPowerStatusMetricAttributeKeyVMCountPowerState) {
+		dp.Attributes().PutStr("power_state", vmCountPowerStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricVcenterVMPowerStatus) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricVcenterVMPowerStatus) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricVcenterVMPowerStatus(cfg VcenterVMPowerStatusMetricConfig) metricVcenterVMPowerStatus {
+	m := metricVcenterVMPowerStatus{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3622,9 +6632,11 @@ func newMetricVcenterVMNetworkUsage(cfg MetricConfig) metricVcenterVMNetworkUsag
 }
 
 type metricVcenterVMVsanLatencyAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterVMVsanLatencyAvgMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.vsan.latency.avg metric with initial data.
@@ -3634,17 +6646,49 @@ func (m *metricVcenterVMVsanLatencyAvg) init() {
 	m.data.SetUnit("us")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMVsanLatencyAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vsanLatencyTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMVsanLatencyAvgMetricAttributeKeyVsanLatencyType) {
+		dp.Attributes().PutStr("type", vsanLatencyTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", vsanLatencyTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3657,14 +6701,20 @@ func (m *metricVcenterVMVsanLatencyAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMVsanLatencyAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMVsanLatencyAvg(cfg MetricConfig) metricVcenterVMVsanLatencyAvg {
+func newMetricVcenterVMVsanLatencyAvg(cfg VcenterVMVsanLatencyAvgMetricConfig) metricVcenterVMVsanLatencyAvg {
 	m := metricVcenterVMVsanLatencyAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3673,29 +6723,63 @@ func newMetricVcenterVMVsanLatencyAvg(cfg MetricConfig) metricVcenterVMVsanLaten
 }
 
 type metricVcenterVMVsanOperations struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterVMVsanOperationsMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.vsan.operations metric with initial data.
 func (m *metricVcenterVMVsanOperations) init() {
 	m.data.SetName("vcenter.vm.vsan.operations")
 	m.data.SetDescription("The vSAN IOPs of a virtual machine.")
-	m.data.SetUnit("{operations/sec}")
+	m.data.SetUnit("{operations/s}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMVsanOperations) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, vsanOperationTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMVsanOperationsMetricAttributeKeyVsanOperationType) {
+		dp.Attributes().PutStr("type", vsanOperationTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", vsanOperationTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3708,14 +6792,20 @@ func (m *metricVcenterVMVsanOperations) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMVsanOperations) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMVsanOperations(cfg MetricConfig) metricVcenterVMVsanOperations {
+func newMetricVcenterVMVsanOperations(cfg VcenterVMVsanOperationsMetricConfig) metricVcenterVMVsanOperations {
 	m := metricVcenterVMVsanOperations{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3724,9 +6814,11 @@ func newMetricVcenterVMVsanOperations(cfg MetricConfig) metricVcenterVMVsanOpera
 }
 
 type metricVcenterVMVsanThroughput struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        VcenterVMVsanThroughputMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []float64                           // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills vcenter.vm.vsan.throughput metric with initial data.
@@ -3736,17 +6828,49 @@ func (m *metricVcenterVMVsanThroughput) init() {
 	m.data.SetUnit("By/s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricVcenterVMVsanThroughput) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, vsanThroughputDirectionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, VcenterVMVsanThroughputMetricAttributeKeyVsanThroughputDirection) {
+		dp.Attributes().PutStr("direction", vsanThroughputDirectionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("direction", vsanThroughputDirectionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3759,14 +6883,20 @@ func (m *metricVcenterVMVsanThroughput) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricVcenterVMVsanThroughput) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricVcenterVMVsanThroughput(cfg MetricConfig) metricVcenterVMVsanThroughput {
+func newMetricVcenterVMVsanThroughput(cfg VcenterVMVsanThroughputMetricConfig) metricVcenterVMVsanThroughput {
 	m := metricVcenterVMVsanThroughput{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3777,241 +6907,278 @@ func newMetricVcenterVMVsanThroughput(cfg MetricConfig) metricVcenterVMVsanThrou
 // MetricsBuilder provides an interface for scrapers to report metrics while taking care of all the transformations
 // required to produce metric representation defined in metadata and user config.
 type MetricsBuilder struct {
-	config                                   MetricsBuilderConfig // config of the metrics builder.
-	startTime                                pcommon.Timestamp    // start time that will be applied to all recorded data points.
-	metricsCapacity                          int                  // maximum observed number of metrics per resource.
-	metricsBuffer                            pmetric.Metrics      // accumulates metrics data before emitting.
-	buildInfo                                component.BuildInfo  // contains version information.
-	resourceAttributeIncludeFilter           map[string]filter.Filter
-	resourceAttributeExcludeFilter           map[string]filter.Filter
-	metricVcenterClusterCPUEffective         metricVcenterClusterCPUEffective
-	metricVcenterClusterCPULimit             metricVcenterClusterCPULimit
-	metricVcenterClusterHostCount            metricVcenterClusterHostCount
-	metricVcenterClusterMemoryEffective      metricVcenterClusterMemoryEffective
-	metricVcenterClusterMemoryLimit          metricVcenterClusterMemoryLimit
-	metricVcenterClusterVMCount              metricVcenterClusterVMCount
-	metricVcenterClusterVMTemplateCount      metricVcenterClusterVMTemplateCount
-	metricVcenterClusterVsanCongestions      metricVcenterClusterVsanCongestions
-	metricVcenterClusterVsanLatencyAvg       metricVcenterClusterVsanLatencyAvg
-	metricVcenterClusterVsanOperations       metricVcenterClusterVsanOperations
-	metricVcenterClusterVsanThroughput       metricVcenterClusterVsanThroughput
-	metricVcenterDatacenterClusterCount      metricVcenterDatacenterClusterCount
-	metricVcenterDatacenterCPULimit          metricVcenterDatacenterCPULimit
-	metricVcenterDatacenterDatastoreCount    metricVcenterDatacenterDatastoreCount
-	metricVcenterDatacenterDiskSpace         metricVcenterDatacenterDiskSpace
-	metricVcenterDatacenterHostCount         metricVcenterDatacenterHostCount
-	metricVcenterDatacenterMemoryLimit       metricVcenterDatacenterMemoryLimit
-	metricVcenterDatacenterVMCount           metricVcenterDatacenterVMCount
-	metricVcenterDatastoreDiskUsage          metricVcenterDatastoreDiskUsage
-	metricVcenterDatastoreDiskUtilization    metricVcenterDatastoreDiskUtilization
-	metricVcenterHostCPUCapacity             metricVcenterHostCPUCapacity
-	metricVcenterHostCPUReserved             metricVcenterHostCPUReserved
-	metricVcenterHostCPUUsage                metricVcenterHostCPUUsage
-	metricVcenterHostCPUUtilization          metricVcenterHostCPUUtilization
-	metricVcenterHostDiskLatencyAvg          metricVcenterHostDiskLatencyAvg
-	metricVcenterHostDiskLatencyMax          metricVcenterHostDiskLatencyMax
-	metricVcenterHostDiskThroughput          metricVcenterHostDiskThroughput
-	metricVcenterHostMemoryUsage             metricVcenterHostMemoryUsage
-	metricVcenterHostMemoryUtilization       metricVcenterHostMemoryUtilization
-	metricVcenterHostNetworkPacketDropRate   metricVcenterHostNetworkPacketDropRate
-	metricVcenterHostNetworkPacketErrorRate  metricVcenterHostNetworkPacketErrorRate
-	metricVcenterHostNetworkPacketRate       metricVcenterHostNetworkPacketRate
-	metricVcenterHostNetworkThroughput       metricVcenterHostNetworkThroughput
-	metricVcenterHostNetworkUsage            metricVcenterHostNetworkUsage
-	metricVcenterHostVsanCacheHitRate        metricVcenterHostVsanCacheHitRate
-	metricVcenterHostVsanCongestions         metricVcenterHostVsanCongestions
-	metricVcenterHostVsanLatencyAvg          metricVcenterHostVsanLatencyAvg
-	metricVcenterHostVsanOperations          metricVcenterHostVsanOperations
-	metricVcenterHostVsanThroughput          metricVcenterHostVsanThroughput
-	metricVcenterResourcePoolCPUShares       metricVcenterResourcePoolCPUShares
-	metricVcenterResourcePoolCPUUsage        metricVcenterResourcePoolCPUUsage
-	metricVcenterResourcePoolMemoryBallooned metricVcenterResourcePoolMemoryBallooned
-	metricVcenterResourcePoolMemoryGranted   metricVcenterResourcePoolMemoryGranted
-	metricVcenterResourcePoolMemoryShares    metricVcenterResourcePoolMemoryShares
-	metricVcenterResourcePoolMemorySwapped   metricVcenterResourcePoolMemorySwapped
-	metricVcenterResourcePoolMemoryUsage     metricVcenterResourcePoolMemoryUsage
-	metricVcenterVMCPUReadiness              metricVcenterVMCPUReadiness
-	metricVcenterVMCPUUsage                  metricVcenterVMCPUUsage
-	metricVcenterVMCPUUtilization            metricVcenterVMCPUUtilization
-	metricVcenterVMDiskLatencyAvg            metricVcenterVMDiskLatencyAvg
-	metricVcenterVMDiskLatencyMax            metricVcenterVMDiskLatencyMax
-	metricVcenterVMDiskThroughput            metricVcenterVMDiskThroughput
-	metricVcenterVMDiskUsage                 metricVcenterVMDiskUsage
-	metricVcenterVMDiskUtilization           metricVcenterVMDiskUtilization
-	metricVcenterVMMemoryBallooned           metricVcenterVMMemoryBallooned
-	metricVcenterVMMemorySwapped             metricVcenterVMMemorySwapped
-	metricVcenterVMMemorySwappedSsd          metricVcenterVMMemorySwappedSsd
-	metricVcenterVMMemoryUsage               metricVcenterVMMemoryUsage
-	metricVcenterVMMemoryUtilization         metricVcenterVMMemoryUtilization
-	metricVcenterVMNetworkPacketDropRate     metricVcenterVMNetworkPacketDropRate
-	metricVcenterVMNetworkPacketRate         metricVcenterVMNetworkPacketRate
-	metricVcenterVMNetworkThroughput         metricVcenterVMNetworkThroughput
-	metricVcenterVMNetworkUsage              metricVcenterVMNetworkUsage
-	metricVcenterVMVsanLatencyAvg            metricVcenterVMVsanLatencyAvg
-	metricVcenterVMVsanOperations            metricVcenterVMVsanOperations
-	metricVcenterVMVsanThroughput            metricVcenterVMVsanThroughput
+	config                                    MetricsBuilderConfig // config of the metrics builder.
+	startTime                                 pcommon.Timestamp    // start time that will be applied to all recorded data points.
+	metricsCapacity                           int                  // maximum observed number of metrics per resource.
+	metricsBuffer                             pmetric.Metrics      // accumulates metrics data before emitting.
+	buildInfo                                 component.BuildInfo  // contains version information.
+	resourceAttributeIncludeFilter            map[string]strmatch.Matcher
+	resourceAttributeExcludeFilter            map[string]strmatch.Matcher
+	metricVcenterClusterCPUEffective          metricVcenterClusterCPUEffective
+	metricVcenterClusterCPULimit              metricVcenterClusterCPULimit
+	metricVcenterClusterHostCount             metricVcenterClusterHostCount
+	metricVcenterClusterMemoryEffective       metricVcenterClusterMemoryEffective
+	metricVcenterClusterMemoryLimit           metricVcenterClusterMemoryLimit
+	metricVcenterClusterVMCount               metricVcenterClusterVMCount
+	metricVcenterClusterVMTemplateCount       metricVcenterClusterVMTemplateCount
+	metricVcenterClusterVsanCongestions       metricVcenterClusterVsanCongestions
+	metricVcenterClusterVsanLatencyAvg        metricVcenterClusterVsanLatencyAvg
+	metricVcenterClusterVsanOperations        metricVcenterClusterVsanOperations
+	metricVcenterClusterVsanThroughput        metricVcenterClusterVsanThroughput
+	metricVcenterDatacenterClusterCount       metricVcenterDatacenterClusterCount
+	metricVcenterDatacenterCPULimit           metricVcenterDatacenterCPULimit
+	metricVcenterDatacenterDatastoreCount     metricVcenterDatacenterDatastoreCount
+	metricVcenterDatacenterDiskSpace          metricVcenterDatacenterDiskSpace
+	metricVcenterDatacenterHostCount          metricVcenterDatacenterHostCount
+	metricVcenterDatacenterMemoryLimit        metricVcenterDatacenterMemoryLimit
+	metricVcenterDatacenterVMCount            metricVcenterDatacenterVMCount
+	metricVcenterDatastoreAlarmCount          metricVcenterDatastoreAlarmCount
+	metricVcenterDatastoreDiskUsage           metricVcenterDatastoreDiskUsage
+	metricVcenterDatastoreDiskUtilization     metricVcenterDatastoreDiskUtilization
+	metricVcenterDatastoreMaintenanceStatus   metricVcenterDatastoreMaintenanceStatus
+	metricVcenterHostAlarmCount               metricVcenterHostAlarmCount
+	metricVcenterHostConnectionStatus         metricVcenterHostConnectionStatus
+	metricVcenterHostCPUCapacity              metricVcenterHostCPUCapacity
+	metricVcenterHostCPUReserved              metricVcenterHostCPUReserved
+	metricVcenterHostCPUUsage                 metricVcenterHostCPUUsage
+	metricVcenterHostCPUUtilization           metricVcenterHostCPUUtilization
+	metricVcenterHostDiskLatencyAvg           metricVcenterHostDiskLatencyAvg
+	metricVcenterHostDiskLatencyMax           metricVcenterHostDiskLatencyMax
+	metricVcenterHostDiskThroughput           metricVcenterHostDiskThroughput
+	metricVcenterHostMemoryActive             metricVcenterHostMemoryActive
+	metricVcenterHostMemoryBallooned          metricVcenterHostMemoryBallooned
+	metricVcenterHostMemoryCapacity           metricVcenterHostMemoryCapacity
+	metricVcenterHostMemoryGranted            metricVcenterHostMemoryGranted
+	metricVcenterHostMemoryUsage              metricVcenterHostMemoryUsage
+	metricVcenterHostMemoryUtilization        metricVcenterHostMemoryUtilization
+	metricVcenterHostNetworkPacketDropRate    metricVcenterHostNetworkPacketDropRate
+	metricVcenterHostNetworkPacketErrorRate   metricVcenterHostNetworkPacketErrorRate
+	metricVcenterHostNetworkPacketRate        metricVcenterHostNetworkPacketRate
+	metricVcenterHostNetworkThroughput        metricVcenterHostNetworkThroughput
+	metricVcenterHostNetworkUsage             metricVcenterHostNetworkUsage
+	metricVcenterHostPowerStatus              metricVcenterHostPowerStatus
+	metricVcenterHostUptime                   metricVcenterHostUptime
+	metricVcenterHostVsanCacheHitRate         metricVcenterHostVsanCacheHitRate
+	metricVcenterHostVsanCongestions          metricVcenterHostVsanCongestions
+	metricVcenterHostVsanLatencyAvg           metricVcenterHostVsanLatencyAvg
+	metricVcenterHostVsanOperations           metricVcenterHostVsanOperations
+	metricVcenterHostVsanThroughput           metricVcenterHostVsanThroughput
+	metricVcenterResourcePoolCPUShares        metricVcenterResourcePoolCPUShares
+	metricVcenterResourcePoolCPUUsage         metricVcenterResourcePoolCPUUsage
+	metricVcenterResourcePoolMemoryBallooned  metricVcenterResourcePoolMemoryBallooned
+	metricVcenterResourcePoolMemoryGranted    metricVcenterResourcePoolMemoryGranted
+	metricVcenterResourcePoolMemoryShares     metricVcenterResourcePoolMemoryShares
+	metricVcenterResourcePoolMemorySwapped    metricVcenterResourcePoolMemorySwapped
+	metricVcenterResourcePoolMemoryUsage      metricVcenterResourcePoolMemoryUsage
+	metricVcenterVMCPUReadiness               metricVcenterVMCPUReadiness
+	metricVcenterVMCPUTime                    metricVcenterVMCPUTime
+	metricVcenterVMCPUUsage                   metricVcenterVMCPUUsage
+	metricVcenterVMCPUUtilization             metricVcenterVMCPUUtilization
+	metricVcenterVMDiskLatencyAvg             metricVcenterVMDiskLatencyAvg
+	metricVcenterVMDiskLatencyMax             metricVcenterVMDiskLatencyMax
+	metricVcenterVMDiskThroughput             metricVcenterVMDiskThroughput
+	metricVcenterVMDiskUsage                  metricVcenterVMDiskUsage
+	metricVcenterVMDiskUtilization            metricVcenterVMDiskUtilization
+	metricVcenterVMMemoryBallooned            metricVcenterVMMemoryBallooned
+	metricVcenterVMMemoryGranted              metricVcenterVMMemoryGranted
+	metricVcenterVMMemorySwapped              metricVcenterVMMemorySwapped
+	metricVcenterVMMemorySwappedSsd           metricVcenterVMMemorySwappedSsd
+	metricVcenterVMMemoryUsage                metricVcenterVMMemoryUsage
+	metricVcenterVMMemoryUtilization          metricVcenterVMMemoryUtilization
+	metricVcenterVMNetworkBroadcastPacketRate metricVcenterVMNetworkBroadcastPacketRate
+	metricVcenterVMNetworkMulticastPacketRate metricVcenterVMNetworkMulticastPacketRate
+	metricVcenterVMNetworkPacketDropRate      metricVcenterVMNetworkPacketDropRate
+	metricVcenterVMNetworkPacketRate          metricVcenterVMNetworkPacketRate
+	metricVcenterVMNetworkThroughput          metricVcenterVMNetworkThroughput
+	metricVcenterVMNetworkUsage               metricVcenterVMNetworkUsage
+	metricVcenterVMPowerStatus                metricVcenterVMPowerStatus
+	metricVcenterVMVsanLatencyAvg             metricVcenterVMVsanLatencyAvg
+	metricVcenterVMVsanOperations             metricVcenterVMVsanOperations
+	metricVcenterVMVsanThroughput             metricVcenterVMVsanThroughput
 }
 
-// metricBuilderOption applies changes to default metrics builder.
-type metricBuilderOption func(*MetricsBuilder)
+// MetricBuilderOption applies changes to default metrics builder.
+type MetricBuilderOption interface {
+	apply(*MetricsBuilder)
+}
+
+type metricBuilderOptionFunc func(mb *MetricsBuilder)
+
+func (mbof metricBuilderOptionFunc) apply(mb *MetricsBuilder) {
+	mbof(mb)
+}
 
 // WithStartTime sets startTime on the metrics builder.
-func WithStartTime(startTime pcommon.Timestamp) metricBuilderOption {
-	return func(mb *MetricsBuilder) {
+func WithStartTime(startTime pcommon.Timestamp) MetricBuilderOption {
+	return metricBuilderOptionFunc(func(mb *MetricsBuilder) {
 		mb.startTime = startTime
-	}
+	})
 }
-
-func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...metricBuilderOption) *MetricsBuilder {
+func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...MetricBuilderOption) *MetricsBuilder {
 	mb := &MetricsBuilder{
-		config:                                   mbc,
-		startTime:                                pcommon.NewTimestampFromTime(time.Now()),
-		metricsBuffer:                            pmetric.NewMetrics(),
-		buildInfo:                                settings.BuildInfo,
-		metricVcenterClusterCPUEffective:         newMetricVcenterClusterCPUEffective(mbc.Metrics.VcenterClusterCPUEffective),
-		metricVcenterClusterCPULimit:             newMetricVcenterClusterCPULimit(mbc.Metrics.VcenterClusterCPULimit),
-		metricVcenterClusterHostCount:            newMetricVcenterClusterHostCount(mbc.Metrics.VcenterClusterHostCount),
-		metricVcenterClusterMemoryEffective:      newMetricVcenterClusterMemoryEffective(mbc.Metrics.VcenterClusterMemoryEffective),
-		metricVcenterClusterMemoryLimit:          newMetricVcenterClusterMemoryLimit(mbc.Metrics.VcenterClusterMemoryLimit),
-		metricVcenterClusterVMCount:              newMetricVcenterClusterVMCount(mbc.Metrics.VcenterClusterVMCount),
-		metricVcenterClusterVMTemplateCount:      newMetricVcenterClusterVMTemplateCount(mbc.Metrics.VcenterClusterVMTemplateCount),
-		metricVcenterClusterVsanCongestions:      newMetricVcenterClusterVsanCongestions(mbc.Metrics.VcenterClusterVsanCongestions),
-		metricVcenterClusterVsanLatencyAvg:       newMetricVcenterClusterVsanLatencyAvg(mbc.Metrics.VcenterClusterVsanLatencyAvg),
-		metricVcenterClusterVsanOperations:       newMetricVcenterClusterVsanOperations(mbc.Metrics.VcenterClusterVsanOperations),
-		metricVcenterClusterVsanThroughput:       newMetricVcenterClusterVsanThroughput(mbc.Metrics.VcenterClusterVsanThroughput),
-		metricVcenterDatacenterClusterCount:      newMetricVcenterDatacenterClusterCount(mbc.Metrics.VcenterDatacenterClusterCount),
-		metricVcenterDatacenterCPULimit:          newMetricVcenterDatacenterCPULimit(mbc.Metrics.VcenterDatacenterCPULimit),
-		metricVcenterDatacenterDatastoreCount:    newMetricVcenterDatacenterDatastoreCount(mbc.Metrics.VcenterDatacenterDatastoreCount),
-		metricVcenterDatacenterDiskSpace:         newMetricVcenterDatacenterDiskSpace(mbc.Metrics.VcenterDatacenterDiskSpace),
-		metricVcenterDatacenterHostCount:         newMetricVcenterDatacenterHostCount(mbc.Metrics.VcenterDatacenterHostCount),
-		metricVcenterDatacenterMemoryLimit:       newMetricVcenterDatacenterMemoryLimit(mbc.Metrics.VcenterDatacenterMemoryLimit),
-		metricVcenterDatacenterVMCount:           newMetricVcenterDatacenterVMCount(mbc.Metrics.VcenterDatacenterVMCount),
-		metricVcenterDatastoreDiskUsage:          newMetricVcenterDatastoreDiskUsage(mbc.Metrics.VcenterDatastoreDiskUsage),
-		metricVcenterDatastoreDiskUtilization:    newMetricVcenterDatastoreDiskUtilization(mbc.Metrics.VcenterDatastoreDiskUtilization),
-		metricVcenterHostCPUCapacity:             newMetricVcenterHostCPUCapacity(mbc.Metrics.VcenterHostCPUCapacity),
-		metricVcenterHostCPUReserved:             newMetricVcenterHostCPUReserved(mbc.Metrics.VcenterHostCPUReserved),
-		metricVcenterHostCPUUsage:                newMetricVcenterHostCPUUsage(mbc.Metrics.VcenterHostCPUUsage),
-		metricVcenterHostCPUUtilization:          newMetricVcenterHostCPUUtilization(mbc.Metrics.VcenterHostCPUUtilization),
-		metricVcenterHostDiskLatencyAvg:          newMetricVcenterHostDiskLatencyAvg(mbc.Metrics.VcenterHostDiskLatencyAvg),
-		metricVcenterHostDiskLatencyMax:          newMetricVcenterHostDiskLatencyMax(mbc.Metrics.VcenterHostDiskLatencyMax),
-		metricVcenterHostDiskThroughput:          newMetricVcenterHostDiskThroughput(mbc.Metrics.VcenterHostDiskThroughput),
-		metricVcenterHostMemoryUsage:             newMetricVcenterHostMemoryUsage(mbc.Metrics.VcenterHostMemoryUsage),
-		metricVcenterHostMemoryUtilization:       newMetricVcenterHostMemoryUtilization(mbc.Metrics.VcenterHostMemoryUtilization),
-		metricVcenterHostNetworkPacketDropRate:   newMetricVcenterHostNetworkPacketDropRate(mbc.Metrics.VcenterHostNetworkPacketDropRate),
-		metricVcenterHostNetworkPacketErrorRate:  newMetricVcenterHostNetworkPacketErrorRate(mbc.Metrics.VcenterHostNetworkPacketErrorRate),
-		metricVcenterHostNetworkPacketRate:       newMetricVcenterHostNetworkPacketRate(mbc.Metrics.VcenterHostNetworkPacketRate),
-		metricVcenterHostNetworkThroughput:       newMetricVcenterHostNetworkThroughput(mbc.Metrics.VcenterHostNetworkThroughput),
-		metricVcenterHostNetworkUsage:            newMetricVcenterHostNetworkUsage(mbc.Metrics.VcenterHostNetworkUsage),
-		metricVcenterHostVsanCacheHitRate:        newMetricVcenterHostVsanCacheHitRate(mbc.Metrics.VcenterHostVsanCacheHitRate),
-		metricVcenterHostVsanCongestions:         newMetricVcenterHostVsanCongestions(mbc.Metrics.VcenterHostVsanCongestions),
-		metricVcenterHostVsanLatencyAvg:          newMetricVcenterHostVsanLatencyAvg(mbc.Metrics.VcenterHostVsanLatencyAvg),
-		metricVcenterHostVsanOperations:          newMetricVcenterHostVsanOperations(mbc.Metrics.VcenterHostVsanOperations),
-		metricVcenterHostVsanThroughput:          newMetricVcenterHostVsanThroughput(mbc.Metrics.VcenterHostVsanThroughput),
-		metricVcenterResourcePoolCPUShares:       newMetricVcenterResourcePoolCPUShares(mbc.Metrics.VcenterResourcePoolCPUShares),
-		metricVcenterResourcePoolCPUUsage:        newMetricVcenterResourcePoolCPUUsage(mbc.Metrics.VcenterResourcePoolCPUUsage),
-		metricVcenterResourcePoolMemoryBallooned: newMetricVcenterResourcePoolMemoryBallooned(mbc.Metrics.VcenterResourcePoolMemoryBallooned),
-		metricVcenterResourcePoolMemoryGranted:   newMetricVcenterResourcePoolMemoryGranted(mbc.Metrics.VcenterResourcePoolMemoryGranted),
-		metricVcenterResourcePoolMemoryShares:    newMetricVcenterResourcePoolMemoryShares(mbc.Metrics.VcenterResourcePoolMemoryShares),
-		metricVcenterResourcePoolMemorySwapped:   newMetricVcenterResourcePoolMemorySwapped(mbc.Metrics.VcenterResourcePoolMemorySwapped),
-		metricVcenterResourcePoolMemoryUsage:     newMetricVcenterResourcePoolMemoryUsage(mbc.Metrics.VcenterResourcePoolMemoryUsage),
-		metricVcenterVMCPUReadiness:              newMetricVcenterVMCPUReadiness(mbc.Metrics.VcenterVMCPUReadiness),
-		metricVcenterVMCPUUsage:                  newMetricVcenterVMCPUUsage(mbc.Metrics.VcenterVMCPUUsage),
-		metricVcenterVMCPUUtilization:            newMetricVcenterVMCPUUtilization(mbc.Metrics.VcenterVMCPUUtilization),
-		metricVcenterVMDiskLatencyAvg:            newMetricVcenterVMDiskLatencyAvg(mbc.Metrics.VcenterVMDiskLatencyAvg),
-		metricVcenterVMDiskLatencyMax:            newMetricVcenterVMDiskLatencyMax(mbc.Metrics.VcenterVMDiskLatencyMax),
-		metricVcenterVMDiskThroughput:            newMetricVcenterVMDiskThroughput(mbc.Metrics.VcenterVMDiskThroughput),
-		metricVcenterVMDiskUsage:                 newMetricVcenterVMDiskUsage(mbc.Metrics.VcenterVMDiskUsage),
-		metricVcenterVMDiskUtilization:           newMetricVcenterVMDiskUtilization(mbc.Metrics.VcenterVMDiskUtilization),
-		metricVcenterVMMemoryBallooned:           newMetricVcenterVMMemoryBallooned(mbc.Metrics.VcenterVMMemoryBallooned),
-		metricVcenterVMMemorySwapped:             newMetricVcenterVMMemorySwapped(mbc.Metrics.VcenterVMMemorySwapped),
-		metricVcenterVMMemorySwappedSsd:          newMetricVcenterVMMemorySwappedSsd(mbc.Metrics.VcenterVMMemorySwappedSsd),
-		metricVcenterVMMemoryUsage:               newMetricVcenterVMMemoryUsage(mbc.Metrics.VcenterVMMemoryUsage),
-		metricVcenterVMMemoryUtilization:         newMetricVcenterVMMemoryUtilization(mbc.Metrics.VcenterVMMemoryUtilization),
-		metricVcenterVMNetworkPacketDropRate:     newMetricVcenterVMNetworkPacketDropRate(mbc.Metrics.VcenterVMNetworkPacketDropRate),
-		metricVcenterVMNetworkPacketRate:         newMetricVcenterVMNetworkPacketRate(mbc.Metrics.VcenterVMNetworkPacketRate),
-		metricVcenterVMNetworkThroughput:         newMetricVcenterVMNetworkThroughput(mbc.Metrics.VcenterVMNetworkThroughput),
-		metricVcenterVMNetworkUsage:              newMetricVcenterVMNetworkUsage(mbc.Metrics.VcenterVMNetworkUsage),
-		metricVcenterVMVsanLatencyAvg:            newMetricVcenterVMVsanLatencyAvg(mbc.Metrics.VcenterVMVsanLatencyAvg),
-		metricVcenterVMVsanOperations:            newMetricVcenterVMVsanOperations(mbc.Metrics.VcenterVMVsanOperations),
-		metricVcenterVMVsanThroughput:            newMetricVcenterVMVsanThroughput(mbc.Metrics.VcenterVMVsanThroughput),
-		resourceAttributeIncludeFilter:           make(map[string]filter.Filter),
-		resourceAttributeExcludeFilter:           make(map[string]filter.Filter),
+		config:                                    mbc,
+		startTime:                                 pcommon.NewTimestampFromTime(time.Now()),
+		metricsBuffer:                             pmetric.NewMetrics(),
+		buildInfo:                                 settings.BuildInfo,
+		metricVcenterClusterCPUEffective:          newMetricVcenterClusterCPUEffective(mbc.Metrics.VcenterClusterCPUEffective),
+		metricVcenterClusterCPULimit:              newMetricVcenterClusterCPULimit(mbc.Metrics.VcenterClusterCPULimit),
+		metricVcenterClusterHostCount:             newMetricVcenterClusterHostCount(mbc.Metrics.VcenterClusterHostCount),
+		metricVcenterClusterMemoryEffective:       newMetricVcenterClusterMemoryEffective(mbc.Metrics.VcenterClusterMemoryEffective),
+		metricVcenterClusterMemoryLimit:           newMetricVcenterClusterMemoryLimit(mbc.Metrics.VcenterClusterMemoryLimit),
+		metricVcenterClusterVMCount:               newMetricVcenterClusterVMCount(mbc.Metrics.VcenterClusterVMCount),
+		metricVcenterClusterVMTemplateCount:       newMetricVcenterClusterVMTemplateCount(mbc.Metrics.VcenterClusterVMTemplateCount),
+		metricVcenterClusterVsanCongestions:       newMetricVcenterClusterVsanCongestions(mbc.Metrics.VcenterClusterVsanCongestions),
+		metricVcenterClusterVsanLatencyAvg:        newMetricVcenterClusterVsanLatencyAvg(mbc.Metrics.VcenterClusterVsanLatencyAvg),
+		metricVcenterClusterVsanOperations:        newMetricVcenterClusterVsanOperations(mbc.Metrics.VcenterClusterVsanOperations),
+		metricVcenterClusterVsanThroughput:        newMetricVcenterClusterVsanThroughput(mbc.Metrics.VcenterClusterVsanThroughput),
+		metricVcenterDatacenterClusterCount:       newMetricVcenterDatacenterClusterCount(mbc.Metrics.VcenterDatacenterClusterCount),
+		metricVcenterDatacenterCPULimit:           newMetricVcenterDatacenterCPULimit(mbc.Metrics.VcenterDatacenterCPULimit),
+		metricVcenterDatacenterDatastoreCount:     newMetricVcenterDatacenterDatastoreCount(mbc.Metrics.VcenterDatacenterDatastoreCount),
+		metricVcenterDatacenterDiskSpace:          newMetricVcenterDatacenterDiskSpace(mbc.Metrics.VcenterDatacenterDiskSpace),
+		metricVcenterDatacenterHostCount:          newMetricVcenterDatacenterHostCount(mbc.Metrics.VcenterDatacenterHostCount),
+		metricVcenterDatacenterMemoryLimit:        newMetricVcenterDatacenterMemoryLimit(mbc.Metrics.VcenterDatacenterMemoryLimit),
+		metricVcenterDatacenterVMCount:            newMetricVcenterDatacenterVMCount(mbc.Metrics.VcenterDatacenterVMCount),
+		metricVcenterDatastoreAlarmCount:          newMetricVcenterDatastoreAlarmCount(mbc.Metrics.VcenterDatastoreAlarmCount),
+		metricVcenterDatastoreDiskUsage:           newMetricVcenterDatastoreDiskUsage(mbc.Metrics.VcenterDatastoreDiskUsage),
+		metricVcenterDatastoreDiskUtilization:     newMetricVcenterDatastoreDiskUtilization(mbc.Metrics.VcenterDatastoreDiskUtilization),
+		metricVcenterDatastoreMaintenanceStatus:   newMetricVcenterDatastoreMaintenanceStatus(mbc.Metrics.VcenterDatastoreMaintenanceStatus),
+		metricVcenterHostAlarmCount:               newMetricVcenterHostAlarmCount(mbc.Metrics.VcenterHostAlarmCount),
+		metricVcenterHostConnectionStatus:         newMetricVcenterHostConnectionStatus(mbc.Metrics.VcenterHostConnectionStatus),
+		metricVcenterHostCPUCapacity:              newMetricVcenterHostCPUCapacity(mbc.Metrics.VcenterHostCPUCapacity),
+		metricVcenterHostCPUReserved:              newMetricVcenterHostCPUReserved(mbc.Metrics.VcenterHostCPUReserved),
+		metricVcenterHostCPUUsage:                 newMetricVcenterHostCPUUsage(mbc.Metrics.VcenterHostCPUUsage),
+		metricVcenterHostCPUUtilization:           newMetricVcenterHostCPUUtilization(mbc.Metrics.VcenterHostCPUUtilization),
+		metricVcenterHostDiskLatencyAvg:           newMetricVcenterHostDiskLatencyAvg(mbc.Metrics.VcenterHostDiskLatencyAvg),
+		metricVcenterHostDiskLatencyMax:           newMetricVcenterHostDiskLatencyMax(mbc.Metrics.VcenterHostDiskLatencyMax),
+		metricVcenterHostDiskThroughput:           newMetricVcenterHostDiskThroughput(mbc.Metrics.VcenterHostDiskThroughput),
+		metricVcenterHostMemoryActive:             newMetricVcenterHostMemoryActive(mbc.Metrics.VcenterHostMemoryActive),
+		metricVcenterHostMemoryBallooned:          newMetricVcenterHostMemoryBallooned(mbc.Metrics.VcenterHostMemoryBallooned),
+		metricVcenterHostMemoryCapacity:           newMetricVcenterHostMemoryCapacity(mbc.Metrics.VcenterHostMemoryCapacity),
+		metricVcenterHostMemoryGranted:            newMetricVcenterHostMemoryGranted(mbc.Metrics.VcenterHostMemoryGranted),
+		metricVcenterHostMemoryUsage:              newMetricVcenterHostMemoryUsage(mbc.Metrics.VcenterHostMemoryUsage),
+		metricVcenterHostMemoryUtilization:        newMetricVcenterHostMemoryUtilization(mbc.Metrics.VcenterHostMemoryUtilization),
+		metricVcenterHostNetworkPacketDropRate:    newMetricVcenterHostNetworkPacketDropRate(mbc.Metrics.VcenterHostNetworkPacketDropRate),
+		metricVcenterHostNetworkPacketErrorRate:   newMetricVcenterHostNetworkPacketErrorRate(mbc.Metrics.VcenterHostNetworkPacketErrorRate),
+		metricVcenterHostNetworkPacketRate:        newMetricVcenterHostNetworkPacketRate(mbc.Metrics.VcenterHostNetworkPacketRate),
+		metricVcenterHostNetworkThroughput:        newMetricVcenterHostNetworkThroughput(mbc.Metrics.VcenterHostNetworkThroughput),
+		metricVcenterHostNetworkUsage:             newMetricVcenterHostNetworkUsage(mbc.Metrics.VcenterHostNetworkUsage),
+		metricVcenterHostPowerStatus:              newMetricVcenterHostPowerStatus(mbc.Metrics.VcenterHostPowerStatus),
+		metricVcenterHostUptime:                   newMetricVcenterHostUptime(mbc.Metrics.VcenterHostUptime),
+		metricVcenterHostVsanCacheHitRate:         newMetricVcenterHostVsanCacheHitRate(mbc.Metrics.VcenterHostVsanCacheHitRate),
+		metricVcenterHostVsanCongestions:          newMetricVcenterHostVsanCongestions(mbc.Metrics.VcenterHostVsanCongestions),
+		metricVcenterHostVsanLatencyAvg:           newMetricVcenterHostVsanLatencyAvg(mbc.Metrics.VcenterHostVsanLatencyAvg),
+		metricVcenterHostVsanOperations:           newMetricVcenterHostVsanOperations(mbc.Metrics.VcenterHostVsanOperations),
+		metricVcenterHostVsanThroughput:           newMetricVcenterHostVsanThroughput(mbc.Metrics.VcenterHostVsanThroughput),
+		metricVcenterResourcePoolCPUShares:        newMetricVcenterResourcePoolCPUShares(mbc.Metrics.VcenterResourcePoolCPUShares),
+		metricVcenterResourcePoolCPUUsage:         newMetricVcenterResourcePoolCPUUsage(mbc.Metrics.VcenterResourcePoolCPUUsage),
+		metricVcenterResourcePoolMemoryBallooned:  newMetricVcenterResourcePoolMemoryBallooned(mbc.Metrics.VcenterResourcePoolMemoryBallooned),
+		metricVcenterResourcePoolMemoryGranted:    newMetricVcenterResourcePoolMemoryGranted(mbc.Metrics.VcenterResourcePoolMemoryGranted),
+		metricVcenterResourcePoolMemoryShares:     newMetricVcenterResourcePoolMemoryShares(mbc.Metrics.VcenterResourcePoolMemoryShares),
+		metricVcenterResourcePoolMemorySwapped:    newMetricVcenterResourcePoolMemorySwapped(mbc.Metrics.VcenterResourcePoolMemorySwapped),
+		metricVcenterResourcePoolMemoryUsage:      newMetricVcenterResourcePoolMemoryUsage(mbc.Metrics.VcenterResourcePoolMemoryUsage),
+		metricVcenterVMCPUReadiness:               newMetricVcenterVMCPUReadiness(mbc.Metrics.VcenterVMCPUReadiness),
+		metricVcenterVMCPUTime:                    newMetricVcenterVMCPUTime(mbc.Metrics.VcenterVMCPUTime),
+		metricVcenterVMCPUUsage:                   newMetricVcenterVMCPUUsage(mbc.Metrics.VcenterVMCPUUsage),
+		metricVcenterVMCPUUtilization:             newMetricVcenterVMCPUUtilization(mbc.Metrics.VcenterVMCPUUtilization),
+		metricVcenterVMDiskLatencyAvg:             newMetricVcenterVMDiskLatencyAvg(mbc.Metrics.VcenterVMDiskLatencyAvg),
+		metricVcenterVMDiskLatencyMax:             newMetricVcenterVMDiskLatencyMax(mbc.Metrics.VcenterVMDiskLatencyMax),
+		metricVcenterVMDiskThroughput:             newMetricVcenterVMDiskThroughput(mbc.Metrics.VcenterVMDiskThroughput),
+		metricVcenterVMDiskUsage:                  newMetricVcenterVMDiskUsage(mbc.Metrics.VcenterVMDiskUsage),
+		metricVcenterVMDiskUtilization:            newMetricVcenterVMDiskUtilization(mbc.Metrics.VcenterVMDiskUtilization),
+		metricVcenterVMMemoryBallooned:            newMetricVcenterVMMemoryBallooned(mbc.Metrics.VcenterVMMemoryBallooned),
+		metricVcenterVMMemoryGranted:              newMetricVcenterVMMemoryGranted(mbc.Metrics.VcenterVMMemoryGranted),
+		metricVcenterVMMemorySwapped:              newMetricVcenterVMMemorySwapped(mbc.Metrics.VcenterVMMemorySwapped),
+		metricVcenterVMMemorySwappedSsd:           newMetricVcenterVMMemorySwappedSsd(mbc.Metrics.VcenterVMMemorySwappedSsd),
+		metricVcenterVMMemoryUsage:                newMetricVcenterVMMemoryUsage(mbc.Metrics.VcenterVMMemoryUsage),
+		metricVcenterVMMemoryUtilization:          newMetricVcenterVMMemoryUtilization(mbc.Metrics.VcenterVMMemoryUtilization),
+		metricVcenterVMNetworkBroadcastPacketRate: newMetricVcenterVMNetworkBroadcastPacketRate(mbc.Metrics.VcenterVMNetworkBroadcastPacketRate),
+		metricVcenterVMNetworkMulticastPacketRate: newMetricVcenterVMNetworkMulticastPacketRate(mbc.Metrics.VcenterVMNetworkMulticastPacketRate),
+		metricVcenterVMNetworkPacketDropRate:      newMetricVcenterVMNetworkPacketDropRate(mbc.Metrics.VcenterVMNetworkPacketDropRate),
+		metricVcenterVMNetworkPacketRate:          newMetricVcenterVMNetworkPacketRate(mbc.Metrics.VcenterVMNetworkPacketRate),
+		metricVcenterVMNetworkThroughput:          newMetricVcenterVMNetworkThroughput(mbc.Metrics.VcenterVMNetworkThroughput),
+		metricVcenterVMNetworkUsage:               newMetricVcenterVMNetworkUsage(mbc.Metrics.VcenterVMNetworkUsage),
+		metricVcenterVMPowerStatus:                newMetricVcenterVMPowerStatus(mbc.Metrics.VcenterVMPowerStatus),
+		metricVcenterVMVsanLatencyAvg:             newMetricVcenterVMVsanLatencyAvg(mbc.Metrics.VcenterVMVsanLatencyAvg),
+		metricVcenterVMVsanOperations:             newMetricVcenterVMVsanOperations(mbc.Metrics.VcenterVMVsanOperations),
+		metricVcenterVMVsanThroughput:             newMetricVcenterVMVsanThroughput(mbc.Metrics.VcenterVMVsanThroughput),
+		resourceAttributeIncludeFilter:            make(map[string]strmatch.Matcher),
+		resourceAttributeExcludeFilter:            make(map[string]strmatch.Matcher),
 	}
 	if mbc.ResourceAttributes.VcenterClusterName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.cluster.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterClusterName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.cluster.name"] = strmatch.New(mbc.ResourceAttributes.VcenterClusterName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterClusterName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.cluster.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterClusterName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.cluster.name"] = strmatch.New(mbc.ResourceAttributes.VcenterClusterName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterDatacenterName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.datacenter.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterDatacenterName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.datacenter.name"] = strmatch.New(mbc.ResourceAttributes.VcenterDatacenterName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterDatacenterName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.datacenter.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterDatacenterName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.datacenter.name"] = strmatch.New(mbc.ResourceAttributes.VcenterDatacenterName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterDatastoreName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.datastore.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterDatastoreName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.datastore.name"] = strmatch.New(mbc.ResourceAttributes.VcenterDatastoreName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterDatastoreName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.datastore.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterDatastoreName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.datastore.name"] = strmatch.New(mbc.ResourceAttributes.VcenterDatastoreName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterHostName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.host.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterHostName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.host.name"] = strmatch.New(mbc.ResourceAttributes.VcenterHostName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterHostName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.host.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterHostName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.host.name"] = strmatch.New(mbc.ResourceAttributes.VcenterHostName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterResourcePoolInventoryPath.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.resource_pool.inventory_path"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterResourcePoolInventoryPath.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.resource_pool.inventory_path"] = strmatch.New(mbc.ResourceAttributes.VcenterResourcePoolInventoryPath.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterResourcePoolInventoryPath.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.resource_pool.inventory_path"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterResourcePoolInventoryPath.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.resource_pool.inventory_path"] = strmatch.New(mbc.ResourceAttributes.VcenterResourcePoolInventoryPath.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterResourcePoolName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.resource_pool.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterResourcePoolName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.resource_pool.name"] = strmatch.New(mbc.ResourceAttributes.VcenterResourcePoolName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterResourcePoolName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.resource_pool.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterResourcePoolName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.resource_pool.name"] = strmatch.New(mbc.ResourceAttributes.VcenterResourcePoolName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterVirtualAppInventoryPath.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.virtual_app.inventory_path"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVirtualAppInventoryPath.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.virtual_app.inventory_path"] = strmatch.New(mbc.ResourceAttributes.VcenterVirtualAppInventoryPath.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterVirtualAppInventoryPath.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.virtual_app.inventory_path"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVirtualAppInventoryPath.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.virtual_app.inventory_path"] = strmatch.New(mbc.ResourceAttributes.VcenterVirtualAppInventoryPath.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterVirtualAppName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.virtual_app.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVirtualAppName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.virtual_app.name"] = strmatch.New(mbc.ResourceAttributes.VcenterVirtualAppName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterVirtualAppName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.virtual_app.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVirtualAppName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.virtual_app.name"] = strmatch.New(mbc.ResourceAttributes.VcenterVirtualAppName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.vm.id"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.vm.id"] = strmatch.New(mbc.ResourceAttributes.VcenterVMID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.vm.id"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.vm.id"] = strmatch.New(mbc.ResourceAttributes.VcenterVMID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.vm.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.vm.name"] = strmatch.New(mbc.ResourceAttributes.VcenterVMName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.vm.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.vm.name"] = strmatch.New(mbc.ResourceAttributes.VcenterVMName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMTemplateID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.vm_template.id"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMTemplateID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.vm_template.id"] = strmatch.New(mbc.ResourceAttributes.VcenterVMTemplateID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMTemplateID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.vm_template.id"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMTemplateID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.vm_template.id"] = strmatch.New(mbc.ResourceAttributes.VcenterVMTemplateID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMTemplateName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["vcenter.vm_template.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMTemplateName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["vcenter.vm_template.name"] = strmatch.New(mbc.ResourceAttributes.VcenterVMTemplateName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.VcenterVMTemplateName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["vcenter.vm_template.name"] = filter.CreateFilter(mbc.ResourceAttributes.VcenterVMTemplateName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["vcenter.vm_template.name"] = strmatch.New(mbc.ResourceAttributes.VcenterVMTemplateName.MetricsExclude)
 	}
 
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 	return mb
 }
@@ -4029,20 +7196,28 @@ func (mb *MetricsBuilder) updateCapacity(rm pmetric.ResourceMetrics) {
 }
 
 // ResourceMetricsOption applies changes to provided resource metrics.
-type ResourceMetricsOption func(pmetric.ResourceMetrics)
+type ResourceMetricsOption interface {
+	apply(pmetric.ResourceMetrics)
+}
+
+type resourceMetricsOptionFunc func(pmetric.ResourceMetrics)
+
+func (rmof resourceMetricsOptionFunc) apply(rm pmetric.ResourceMetrics) {
+	rmof(rm)
+}
 
 // WithResource sets the provided resource on the emitted ResourceMetrics.
 // It's recommended to use ResourceBuilder to create the resource.
 func WithResource(res pcommon.Resource) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		res.CopyTo(rm.Resource())
-	}
+	})
 }
 
 // WithStartTimeOverride overrides start time for all the resource metrics data points.
 // This option should be only used if different start time has to be set on metrics coming from different resources.
 func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		var dps pmetric.NumberDataPointSlice
 		metrics := rm.ScopeMetrics().At(0).Metrics()
 		for i := 0; i < metrics.Len(); i++ {
@@ -4056,7 +7231,7 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 				dps.At(j).SetStartTimestamp(start)
 			}
 		}
-	}
+	})
 }
 
 // EmitForResource saves all the generated metrics under a new resource and updates the internal state to be ready for
@@ -4064,10 +7239,10 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 // needs to emit metrics from several resources. Otherwise calling this function is not required,
 // just `Emit` function can be called instead.
 // Resource attributes should be provided as ResourceMetricsOption arguments.
-func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
+func (mb *MetricsBuilder) EmitForResource(options ...ResourceMetricsOption) {
 	rm := pmetric.NewResourceMetrics()
 	ils := rm.ScopeMetrics().AppendEmpty()
-	ils.Scope().SetName("github.com/open-telemetry/opentelemetry-collector-contrib/receiver/vcenterreceiver")
+	ils.Scope().SetName(ScopeName)
 	ils.Scope().SetVersion(mb.buildInfo.Version)
 	ils.Metrics().EnsureCapacity(mb.metricsCapacity)
 	mb.metricVcenterClusterCPUEffective.emit(ils.Metrics())
@@ -4088,8 +7263,12 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricVcenterDatacenterHostCount.emit(ils.Metrics())
 	mb.metricVcenterDatacenterMemoryLimit.emit(ils.Metrics())
 	mb.metricVcenterDatacenterVMCount.emit(ils.Metrics())
+	mb.metricVcenterDatastoreAlarmCount.emit(ils.Metrics())
 	mb.metricVcenterDatastoreDiskUsage.emit(ils.Metrics())
 	mb.metricVcenterDatastoreDiskUtilization.emit(ils.Metrics())
+	mb.metricVcenterDatastoreMaintenanceStatus.emit(ils.Metrics())
+	mb.metricVcenterHostAlarmCount.emit(ils.Metrics())
+	mb.metricVcenterHostConnectionStatus.emit(ils.Metrics())
 	mb.metricVcenterHostCPUCapacity.emit(ils.Metrics())
 	mb.metricVcenterHostCPUReserved.emit(ils.Metrics())
 	mb.metricVcenterHostCPUUsage.emit(ils.Metrics())
@@ -4097,6 +7276,10 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricVcenterHostDiskLatencyAvg.emit(ils.Metrics())
 	mb.metricVcenterHostDiskLatencyMax.emit(ils.Metrics())
 	mb.metricVcenterHostDiskThroughput.emit(ils.Metrics())
+	mb.metricVcenterHostMemoryActive.emit(ils.Metrics())
+	mb.metricVcenterHostMemoryBallooned.emit(ils.Metrics())
+	mb.metricVcenterHostMemoryCapacity.emit(ils.Metrics())
+	mb.metricVcenterHostMemoryGranted.emit(ils.Metrics())
 	mb.metricVcenterHostMemoryUsage.emit(ils.Metrics())
 	mb.metricVcenterHostMemoryUtilization.emit(ils.Metrics())
 	mb.metricVcenterHostNetworkPacketDropRate.emit(ils.Metrics())
@@ -4104,6 +7287,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricVcenterHostNetworkPacketRate.emit(ils.Metrics())
 	mb.metricVcenterHostNetworkThroughput.emit(ils.Metrics())
 	mb.metricVcenterHostNetworkUsage.emit(ils.Metrics())
+	mb.metricVcenterHostPowerStatus.emit(ils.Metrics())
+	mb.metricVcenterHostUptime.emit(ils.Metrics())
 	mb.metricVcenterHostVsanCacheHitRate.emit(ils.Metrics())
 	mb.metricVcenterHostVsanCongestions.emit(ils.Metrics())
 	mb.metricVcenterHostVsanLatencyAvg.emit(ils.Metrics())
@@ -4117,6 +7302,7 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricVcenterResourcePoolMemorySwapped.emit(ils.Metrics())
 	mb.metricVcenterResourcePoolMemoryUsage.emit(ils.Metrics())
 	mb.metricVcenterVMCPUReadiness.emit(ils.Metrics())
+	mb.metricVcenterVMCPUTime.emit(ils.Metrics())
 	mb.metricVcenterVMCPUUsage.emit(ils.Metrics())
 	mb.metricVcenterVMCPUUtilization.emit(ils.Metrics())
 	mb.metricVcenterVMDiskLatencyAvg.emit(ils.Metrics())
@@ -4125,20 +7311,24 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricVcenterVMDiskUsage.emit(ils.Metrics())
 	mb.metricVcenterVMDiskUtilization.emit(ils.Metrics())
 	mb.metricVcenterVMMemoryBallooned.emit(ils.Metrics())
+	mb.metricVcenterVMMemoryGranted.emit(ils.Metrics())
 	mb.metricVcenterVMMemorySwapped.emit(ils.Metrics())
 	mb.metricVcenterVMMemorySwappedSsd.emit(ils.Metrics())
 	mb.metricVcenterVMMemoryUsage.emit(ils.Metrics())
 	mb.metricVcenterVMMemoryUtilization.emit(ils.Metrics())
+	mb.metricVcenterVMNetworkBroadcastPacketRate.emit(ils.Metrics())
+	mb.metricVcenterVMNetworkMulticastPacketRate.emit(ils.Metrics())
 	mb.metricVcenterVMNetworkPacketDropRate.emit(ils.Metrics())
 	mb.metricVcenterVMNetworkPacketRate.emit(ils.Metrics())
 	mb.metricVcenterVMNetworkThroughput.emit(ils.Metrics())
 	mb.metricVcenterVMNetworkUsage.emit(ils.Metrics())
+	mb.metricVcenterVMPowerStatus.emit(ils.Metrics())
 	mb.metricVcenterVMVsanLatencyAvg.emit(ils.Metrics())
 	mb.metricVcenterVMVsanOperations.emit(ils.Metrics())
 	mb.metricVcenterVMVsanThroughput.emit(ils.Metrics())
 
-	for _, op := range rmo {
-		op(rm)
+	for _, op := range options {
+		op.apply(rm)
 	}
 	for attr, filter := range mb.resourceAttributeIncludeFilter {
 		if val, ok := rm.Resource().Attributes().Get(attr); ok && !filter.Matches(val.AsString()) {
@@ -4160,8 +7350,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 // Emit returns all the metrics accumulated by the metrics builder and updates the internal state to be ready for
 // recording another set of metrics. This function will be responsible for applying all the transformations required to
 // produce metric representation defined in metadata and user config, e.g. delta or cumulative.
-func (mb *MetricsBuilder) Emit(rmo ...ResourceMetricsOption) pmetric.Metrics {
-	mb.EmitForResource(rmo...)
+func (mb *MetricsBuilder) Emit(options ...ResourceMetricsOption) pmetric.Metrics {
+	mb.EmitForResource(options...)
 	metrics := mb.metricsBuffer
 	mb.metricsBuffer = pmetric.NewMetrics()
 	return metrics
@@ -4257,6 +7447,11 @@ func (mb *MetricsBuilder) RecordVcenterDatacenterVMCountDataPoint(ts pcommon.Tim
 	mb.metricVcenterDatacenterVMCount.recordDataPoint(mb.startTime, ts, val, entityStatusAttributeValue.String(), vmCountPowerStateAttributeValue.String())
 }
 
+// RecordVcenterDatastoreAlarmCountDataPoint adds a data point to vcenter.datastore.alarm.count metric.
+func (mb *MetricsBuilder) RecordVcenterDatastoreAlarmCountDataPoint(ts pcommon.Timestamp, val int64, vcenterAlarmStateAttributeValue AttributeVcenterAlarmState) {
+	mb.metricVcenterDatastoreAlarmCount.recordDataPoint(mb.startTime, ts, val, vcenterAlarmStateAttributeValue.String())
+}
+
 // RecordVcenterDatastoreDiskUsageDataPoint adds a data point to vcenter.datastore.disk.usage metric.
 func (mb *MetricsBuilder) RecordVcenterDatastoreDiskUsageDataPoint(ts pcommon.Timestamp, val int64, diskStateAttributeValue AttributeDiskState) {
 	mb.metricVcenterDatastoreDiskUsage.recordDataPoint(mb.startTime, ts, val, diskStateAttributeValue.String())
@@ -4265,6 +7460,21 @@ func (mb *MetricsBuilder) RecordVcenterDatastoreDiskUsageDataPoint(ts pcommon.Ti
 // RecordVcenterDatastoreDiskUtilizationDataPoint adds a data point to vcenter.datastore.disk.utilization metric.
 func (mb *MetricsBuilder) RecordVcenterDatastoreDiskUtilizationDataPoint(ts pcommon.Timestamp, val float64) {
 	mb.metricVcenterDatastoreDiskUtilization.recordDataPoint(mb.startTime, ts, val)
+}
+
+// RecordVcenterDatastoreMaintenanceStatusDataPoint adds a data point to vcenter.datastore.maintenance.status metric.
+func (mb *MetricsBuilder) RecordVcenterDatastoreMaintenanceStatusDataPoint(ts pcommon.Timestamp, val int64, vcenterDatastoreMaintenanceStateAttributeValue AttributeVcenterDatastoreMaintenanceState) {
+	mb.metricVcenterDatastoreMaintenanceStatus.recordDataPoint(mb.startTime, ts, val, vcenterDatastoreMaintenanceStateAttributeValue.String())
+}
+
+// RecordVcenterHostAlarmCountDataPoint adds a data point to vcenter.host.alarm.count metric.
+func (mb *MetricsBuilder) RecordVcenterHostAlarmCountDataPoint(ts pcommon.Timestamp, val int64, vcenterAlarmStateAttributeValue AttributeVcenterAlarmState) {
+	mb.metricVcenterHostAlarmCount.recordDataPoint(mb.startTime, ts, val, vcenterAlarmStateAttributeValue.String())
+}
+
+// RecordVcenterHostConnectionStatusDataPoint adds a data point to vcenter.host.connection.status metric.
+func (mb *MetricsBuilder) RecordVcenterHostConnectionStatusDataPoint(ts pcommon.Timestamp, val int64, vcenterHostConnectionStateAttributeValue AttributeVcenterHostConnectionState) {
+	mb.metricVcenterHostConnectionStatus.recordDataPoint(mb.startTime, ts, val, vcenterHostConnectionStateAttributeValue.String())
 }
 
 // RecordVcenterHostCPUCapacityDataPoint adds a data point to vcenter.host.cpu.capacity metric.
@@ -4302,6 +7512,26 @@ func (mb *MetricsBuilder) RecordVcenterHostDiskThroughputDataPoint(ts pcommon.Ti
 	mb.metricVcenterHostDiskThroughput.recordDataPoint(mb.startTime, ts, val, diskDirectionAttributeValue.String(), objectNameAttributeValue)
 }
 
+// RecordVcenterHostMemoryActiveDataPoint adds a data point to vcenter.host.memory.active metric.
+func (mb *MetricsBuilder) RecordVcenterHostMemoryActiveDataPoint(ts pcommon.Timestamp, val int64) {
+	mb.metricVcenterHostMemoryActive.recordDataPoint(mb.startTime, ts, val)
+}
+
+// RecordVcenterHostMemoryBalloonedDataPoint adds a data point to vcenter.host.memory.ballooned metric.
+func (mb *MetricsBuilder) RecordVcenterHostMemoryBalloonedDataPoint(ts pcommon.Timestamp, val int64) {
+	mb.metricVcenterHostMemoryBallooned.recordDataPoint(mb.startTime, ts, val)
+}
+
+// RecordVcenterHostMemoryCapacityDataPoint adds a data point to vcenter.host.memory.capacity metric.
+func (mb *MetricsBuilder) RecordVcenterHostMemoryCapacityDataPoint(ts pcommon.Timestamp, val float64) {
+	mb.metricVcenterHostMemoryCapacity.recordDataPoint(mb.startTime, ts, val)
+}
+
+// RecordVcenterHostMemoryGrantedDataPoint adds a data point to vcenter.host.memory.granted metric.
+func (mb *MetricsBuilder) RecordVcenterHostMemoryGrantedDataPoint(ts pcommon.Timestamp, val int64) {
+	mb.metricVcenterHostMemoryGranted.recordDataPoint(mb.startTime, ts, val)
+}
+
 // RecordVcenterHostMemoryUsageDataPoint adds a data point to vcenter.host.memory.usage metric.
 func (mb *MetricsBuilder) RecordVcenterHostMemoryUsageDataPoint(ts pcommon.Timestamp, val int64) {
 	mb.metricVcenterHostMemoryUsage.recordDataPoint(mb.startTime, ts, val)
@@ -4335,6 +7565,16 @@ func (mb *MetricsBuilder) RecordVcenterHostNetworkThroughputDataPoint(ts pcommon
 // RecordVcenterHostNetworkUsageDataPoint adds a data point to vcenter.host.network.usage metric.
 func (mb *MetricsBuilder) RecordVcenterHostNetworkUsageDataPoint(ts pcommon.Timestamp, val int64, objectNameAttributeValue string) {
 	mb.metricVcenterHostNetworkUsage.recordDataPoint(mb.startTime, ts, val, objectNameAttributeValue)
+}
+
+// RecordVcenterHostPowerStatusDataPoint adds a data point to vcenter.host.power.status metric.
+func (mb *MetricsBuilder) RecordVcenterHostPowerStatusDataPoint(ts pcommon.Timestamp, val int64, hostPowerStateAttributeValue AttributeHostPowerState) {
+	mb.metricVcenterHostPowerStatus.recordDataPoint(mb.startTime, ts, val, hostPowerStateAttributeValue.String())
+}
+
+// RecordVcenterHostUptimeDataPoint adds a data point to vcenter.host.uptime metric.
+func (mb *MetricsBuilder) RecordVcenterHostUptimeDataPoint(ts pcommon.Timestamp, val float64) {
+	mb.metricVcenterHostUptime.recordDataPoint(mb.startTime, ts, val)
 }
 
 // RecordVcenterHostVsanCacheHitRateDataPoint adds a data point to vcenter.host.vsan.cache.hit_rate metric.
@@ -4402,6 +7642,11 @@ func (mb *MetricsBuilder) RecordVcenterVMCPUReadinessDataPoint(ts pcommon.Timest
 	mb.metricVcenterVMCPUReadiness.recordDataPoint(mb.startTime, ts, val)
 }
 
+// RecordVcenterVMCPUTimeDataPoint adds a data point to vcenter.vm.cpu.time metric.
+func (mb *MetricsBuilder) RecordVcenterVMCPUTimeDataPoint(ts pcommon.Timestamp, val float64, cpuStateAttributeValue AttributeCPUState, objectNameAttributeValue string) {
+	mb.metricVcenterVMCPUTime.recordDataPoint(mb.startTime, ts, val, cpuStateAttributeValue.String(), objectNameAttributeValue)
+}
+
 // RecordVcenterVMCPUUsageDataPoint adds a data point to vcenter.vm.cpu.usage metric.
 func (mb *MetricsBuilder) RecordVcenterVMCPUUsageDataPoint(ts pcommon.Timestamp, val int64) {
 	mb.metricVcenterVMCPUUsage.recordDataPoint(mb.startTime, ts, val)
@@ -4442,6 +7687,11 @@ func (mb *MetricsBuilder) RecordVcenterVMMemoryBalloonedDataPoint(ts pcommon.Tim
 	mb.metricVcenterVMMemoryBallooned.recordDataPoint(mb.startTime, ts, val)
 }
 
+// RecordVcenterVMMemoryGrantedDataPoint adds a data point to vcenter.vm.memory.granted metric.
+func (mb *MetricsBuilder) RecordVcenterVMMemoryGrantedDataPoint(ts pcommon.Timestamp, val int64) {
+	mb.metricVcenterVMMemoryGranted.recordDataPoint(mb.startTime, ts, val)
+}
+
 // RecordVcenterVMMemorySwappedDataPoint adds a data point to vcenter.vm.memory.swapped metric.
 func (mb *MetricsBuilder) RecordVcenterVMMemorySwappedDataPoint(ts pcommon.Timestamp, val int64) {
 	mb.metricVcenterVMMemorySwapped.recordDataPoint(mb.startTime, ts, val)
@@ -4460,6 +7710,16 @@ func (mb *MetricsBuilder) RecordVcenterVMMemoryUsageDataPoint(ts pcommon.Timesta
 // RecordVcenterVMMemoryUtilizationDataPoint adds a data point to vcenter.vm.memory.utilization metric.
 func (mb *MetricsBuilder) RecordVcenterVMMemoryUtilizationDataPoint(ts pcommon.Timestamp, val float64) {
 	mb.metricVcenterVMMemoryUtilization.recordDataPoint(mb.startTime, ts, val)
+}
+
+// RecordVcenterVMNetworkBroadcastPacketRateDataPoint adds a data point to vcenter.vm.network.broadcast.packet.rate metric.
+func (mb *MetricsBuilder) RecordVcenterVMNetworkBroadcastPacketRateDataPoint(ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue AttributeThroughputDirection, objectNameAttributeValue string) {
+	mb.metricVcenterVMNetworkBroadcastPacketRate.recordDataPoint(mb.startTime, ts, val, throughputDirectionAttributeValue.String(), objectNameAttributeValue)
+}
+
+// RecordVcenterVMNetworkMulticastPacketRateDataPoint adds a data point to vcenter.vm.network.multicast.packet.rate metric.
+func (mb *MetricsBuilder) RecordVcenterVMNetworkMulticastPacketRateDataPoint(ts pcommon.Timestamp, val float64, throughputDirectionAttributeValue AttributeThroughputDirection, objectNameAttributeValue string) {
+	mb.metricVcenterVMNetworkMulticastPacketRate.recordDataPoint(mb.startTime, ts, val, throughputDirectionAttributeValue.String(), objectNameAttributeValue)
 }
 
 // RecordVcenterVMNetworkPacketDropRateDataPoint adds a data point to vcenter.vm.network.packet.drop.rate metric.
@@ -4482,6 +7742,11 @@ func (mb *MetricsBuilder) RecordVcenterVMNetworkUsageDataPoint(ts pcommon.Timest
 	mb.metricVcenterVMNetworkUsage.recordDataPoint(mb.startTime, ts, val, objectNameAttributeValue)
 }
 
+// RecordVcenterVMPowerStatusDataPoint adds a data point to vcenter.vm.power.status metric.
+func (mb *MetricsBuilder) RecordVcenterVMPowerStatusDataPoint(ts pcommon.Timestamp, val int64, vmCountPowerStateAttributeValue AttributeVMCountPowerState) {
+	mb.metricVcenterVMPowerStatus.recordDataPoint(mb.startTime, ts, val, vmCountPowerStateAttributeValue.String())
+}
+
 // RecordVcenterVMVsanLatencyAvgDataPoint adds a data point to vcenter.vm.vsan.latency.avg metric.
 func (mb *MetricsBuilder) RecordVcenterVMVsanLatencyAvgDataPoint(ts pcommon.Timestamp, val int64, vsanLatencyTypeAttributeValue AttributeVsanLatencyType) {
 	mb.metricVcenterVMVsanLatencyAvg.recordDataPoint(mb.startTime, ts, val, vsanLatencyTypeAttributeValue.String())
@@ -4499,9 +7764,9 @@ func (mb *MetricsBuilder) RecordVcenterVMVsanThroughputDataPoint(ts pcommon.Time
 
 // Reset resets metrics builder to its initial state. It should be used when external metrics source is restarted,
 // and metrics builder should update its startTime and reset it's internal state accordingly.
-func (mb *MetricsBuilder) Reset(options ...metricBuilderOption) {
+func (mb *MetricsBuilder) Reset(options ...MetricBuilderOption) {
 	mb.startTime = pcommon.NewTimestampFromTime(time.Now())
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 }

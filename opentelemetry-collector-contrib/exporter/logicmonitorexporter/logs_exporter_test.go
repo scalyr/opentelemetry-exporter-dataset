@@ -20,10 +20,14 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/logicmonitorexporter/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/logicmonitorexporter/internal/testutil"
 )
 
 func Test_NewLogsExporter(t *testing.T) {
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = "http://example.logicmonitor.com/rest"
+
 	tests := []struct {
 		name string
 		args struct {
@@ -38,10 +42,8 @@ func Test_NewLogsExporter(t *testing.T) {
 				logger *zap.Logger
 			}{
 				config: &Config{
-					ClientConfig: confighttp.ClientConfig{
-						Endpoint: "http://example.logicmonitor.com/rest",
-					},
-					APIToken: APIToken{AccessID: "testid", AccessKey: "testkey"},
+					ClientConfig: clientConfig,
+					APIToken:     APIToken{AccessID: "testid", AccessKey: "test-key-at-least-14-bytes"},
 				},
 				logger: zaptest.NewLogger(t),
 			},
@@ -49,8 +51,8 @@ func Test_NewLogsExporter(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			set := exportertest.NewNopSettings()
-			exp := newLogsExporter(context.Background(), tt.args.config, set)
+			set := exportertest.NewNopSettings(metadata.Type)
+			exp := newLogsExporter(t.Context(), tt.args.config, set)
 			assert.NotNil(t, exp)
 		})
 	}
@@ -67,11 +69,11 @@ func TestPushLogData(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = ts.URL
 	cfg := &Config{
-		ClientConfig: confighttp.ClientConfig{
-			Endpoint: ts.URL,
-		},
-		APIToken: APIToken{AccessID: "testid", AccessKey: "testkey"},
+		ClientConfig: clientConfig,
+		APIToken:     APIToken{AccessID: "testid", AccessKey: "test-key-at-least-14-bytes"},
 	}
 
 	tests := []struct {
@@ -98,7 +100,7 @@ func TestPushLogData(t *testing.T) {
 				ctx context.Context
 				lg  plog.Logs
 			}{
-				ctx: context.Background(),
+				ctx: t.Context(),
 				lg:  testutil.CreateLogData(1),
 			},
 		},
@@ -106,7 +108,7 @@ func TestPushLogData(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			set := exportertest.NewNopSettings()
+			set := exportertest.NewNopSettings(metadata.Type)
 			exp := newLogsExporter(test.args.ctx, test.fields.config, set)
 
 			require.NoError(t, exp.start(test.args.ctx, componenttest.NewNopHost()))

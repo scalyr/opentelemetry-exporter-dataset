@@ -4,44 +4,58 @@
 package kubeletstatsreceiver
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/k8sconfig"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/golden"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/pmetrictest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver/internal/kubelet"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver/internal/metadata"
 )
 
-const (
-	dataLen = numContainers*containerMetrics + numPods*podMetrics + numNodes*nodeMetrics + numVolumes*volumeMetrics
+func init() {
+	// Disable WatchListClient feature gate for tests as fake clientset doesn't support bookmark events
+	// See: https://github.com/kubernetes/kubernetes/issues/129408
+	os.Setenv("KUBE_FEATURE_WatchListClient", "false")
+}
 
+const (
 	// Number of resources by type in testdata/stats-summary.json
-	numContainers = 9
-	numPods       = 9
-	numNodes      = 1
-	numVolumes    = 8
+	numContainers       = 9
+	numPods             = 9
+	numNodes            = 1
+	numVolumes          = 8
+	numSystemContainers = 3
 
 	// Number of metrics by resource
-	nodeMetrics      = 15
-	podMetrics       = 15
-	containerMetrics = 11
-	volumeMetrics    = 5
+	nodeMetrics            = 15
+	podMetrics             = 15
+	containerMetrics       = 11
+	volumeMetrics          = 5
+	systemContainerMetrics = 4
+
+	dataLen = numContainers*containerMetrics + numPods*podMetrics + numNodes*nodeMetrics + numVolumes*volumeMetrics
 )
 
 var allMetricGroups = map[kubelet.MetricGroup]bool{
@@ -52,19 +66,20 @@ var allMetricGroups = map[kubelet.MetricGroup]bool{
 }
 
 func TestScraper(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: allMetricGroups,
 	}
-	r, err := newKubletScraper(
+	r, err := newKubeletScraper(
 		&fakeRestClient{},
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		options,
-		metadata.DefaultMetricsBuilderConfig(),
+		metadata.NewDefaultMetricsBuilderConfig(),
 		"worker-42",
 	)
 	require.NoError(t, err)
 
-	md, err := r.Scrape(context.Background())
+	md, err := r.ScrapeMetrics(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, dataLen, md.DataPointCount())
 	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_expected.yaml")
@@ -82,10 +97,368 @@ func TestScraper(t *testing.T) {
 		pmetrictest.IgnoreMetricsOrder()))
 }
 
+func TestScraperWithV1K8sConventions(t *testing.T) {
+	v1Metrics := []string{
+		"container.memory.available",
+		"container.memory.rss",
+		"container.memory.usage",
+		"container.memory.working_set",
+	}
+	tests := []struct {
+		name     string
+		dontEmit bool
+	}{
+		{name: "emit_v1"},
+		{name: "emit_v1_dont_emit_v0", dontEmit: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
+			defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletStatsEmitV1K8sConventionsFeatureGate, true)()
+			defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletStatsDontEmitV0K8sConventionsFeatureGate, tt.dontEmit)()
+
+			r, err := newKubeletScraper(
+				&fakeRestClient{},
+				receivertest.NewNopSettings(metadata.Type),
+				&scraperOptions{
+					metricGroupsToCollect: map[kubelet.MetricGroup]bool{
+						kubelet.ContainerMetricGroup: true,
+					},
+				},
+				metadata.NewDefaultMetricsBuilderConfig(),
+				"worker-42",
+			)
+			require.NoError(t, err)
+
+			md, err := r.ScrapeMetrics(t.Context())
+			require.NoError(t, err)
+			// Legacy and v1 metrics share the same name, so only the v1 version is
+			// emitted and the number of data points stays the same.
+			require.Equal(t, numContainers*containerMetrics, md.DataPointCount())
+
+			found := map[string]int{}
+			rms := md.ResourceMetrics()
+			for i := 0; i < rms.Len(); i++ {
+				sms := rms.At(i).ScopeMetrics()
+				for j := 0; j < sms.Len(); j++ {
+					ms := sms.At(j).Metrics()
+					for k := 0; k < ms.Len(); k++ {
+						m := ms.At(k)
+						if !slices.Contains(v1Metrics, m.Name()) {
+							continue
+						}
+						found[m.Name()]++
+						require.Equal(t, pmetric.MetricTypeSum, m.Type(), m.Name())
+						require.False(t, m.Sum().IsMonotonic(), m.Name())
+						require.Equal(t, pmetric.AggregationTemporalityCumulative, m.Sum().AggregationTemporality(), m.Name())
+					}
+				}
+			}
+			for _, name := range v1Metrics {
+				require.Equal(t, numContainers, found[name], name)
+			}
+
+			expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_v1_k8s_conventions_expected.yaml")
+
+			// Uncomment to regenerate '*_expected.yaml' files
+			// golden.WriteMetrics(t, expectedFile, md)
+
+			expectedMetrics, err := golden.ReadMetrics(expectedFile)
+			require.NoError(t, err)
+			require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+				pmetrictest.IgnoreStartTimestamp(),
+				pmetrictest.IgnoreResourceMetricsOrder(),
+				pmetrictest.IgnoreMetricDataPointsOrder(),
+				pmetrictest.IgnoreTimestamp(),
+				pmetrictest.IgnoreMetricsOrder()))
+		})
+	}
+}
+
+func TestScraperWithCPUUsageScrapeBased(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, true)()
+
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+	}
+	r, err := newKubeletScraper(
+		&fakeRestClient{},
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metadata.NewDefaultMetricsBuilderConfig(),
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	// First scrape: there is no previous CPU-time sample yet, so no *.cpu.usage metrics
+	// are emitted. container.cpu.time/k8s.pod.cpu.time/k8s.node.cpu.time (the cumulative
+	// counters the usage is calculated from) are unaffected and still emitted.
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, dataLen-numNodes-numPods-numContainers, md.DataPointCount())
+
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_cpu_usage_scrape_based_expected.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+
+	// Second scrape: the fixture's kubelet CPU sample time is static, so the elapsed
+	// time between the two scrapes is 0 and usage still isn't recorded. This exercises
+	// the "stale/duplicate sample" guard against a real (non-synthetic) fixture.
+	md2, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, dataLen-numNodes-numPods-numContainers, md2.DataPointCount())
+}
+
+func TestScraperWithCPUUsageScrapeBasedSecondScrape(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, true)()
+
+	// testdata/stats-summary-second-scrape.json is a copy of testdata/stats-summary.json
+	// with every resource's cpu.time advanced by 2 seconds and its cumulative
+	// usageCoreNanoSeconds advanced by 2 CPU-seconds, so every *.cpu.usage metric should
+	// come out to (2 CPU-seconds)/(2 seconds) = 1 core on the second scrape.
+	rc := &fakeRestClient{
+		statsSummaryFiles: []string{
+			"testdata/stats-summary.json",
+			"testdata/stats-summary-second-scrape.json",
+		},
+	}
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+	}
+	r, err := newKubeletScraper(
+		rc,
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metadata.NewDefaultMetricsBuilderConfig(),
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	// First scrape: no previous CPU-time sample yet, so no *.cpu.usage metrics.
+	_, err = r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	// Second scrape: a real rate can now be calculated for every resource.
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, dataLen, md.DataPointCount())
+
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_cpu_usage_scrape_based_second_scrape_expected.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+}
+
+func TestScraperWithSystemContainerMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+	}
+	metricsConfig := metadata.NewDefaultMetricsBuilderConfig()
+	metricsConfig.Metrics.K8sNodeSystemContainerCPUTime.Enabled = true
+	metricsConfig.Metrics.K8sNodeSystemContainerCPUUsage.Enabled = true
+	metricsConfig.Metrics.K8sNodeSystemContainerMemoryUsage.Enabled = true
+	metricsConfig.Metrics.K8sNodeSystemContainerMemoryWorkingSet.Enabled = true
+
+	r, err := newKubeletScraper(
+		&fakeRestClient{},
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metricsConfig,
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	require.Equal(t, dataLen+numSystemContainers*systemContainerMetrics, md.DataPointCount())
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_system_container_expected.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+}
+
+func TestScraperWithEphemeralStorageMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+	}
+	metricsConfig := metadata.NewDefaultMetricsBuilderConfig()
+	metricsConfig.Metrics.K8sContainerEphemeralStorageUsage.Enabled = true
+
+	r, err := newKubeletScraper(
+		&fakeRestClient{},
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metricsConfig,
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	require.Equal(t, dataLen+numContainers*2, md.DataPointCount())
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_ephemeral_storage_expected.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+}
+
+func TestScraperWithNodeFilesystemInodeMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+	}
+	metricsConfig := metadata.NewDefaultMetricsBuilderConfig()
+	metricsConfig.Metrics.K8sNodeFilesystemInodeCount.Enabled = true
+	metricsConfig.Metrics.K8sNodeFilesystemInodeFree.Enabled = true
+
+	r, err := newKubeletScraper(
+		&fakeRestClient{},
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metricsConfig,
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	require.Equal(t, dataLen+2, md.DataPointCount())
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_node_filesystem_inode_expected.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+}
+
+func TestScraperWithRlimitMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+	}
+	metricsConfig := metadata.NewDefaultMetricsBuilderConfig()
+	metricsConfig.Metrics.K8sNodePidUsage.Enabled = true
+	metricsConfig.Metrics.K8sNodePidLimit.Enabled = true
+
+	r, err := newKubeletScraper(
+		&fakeRestClient{},
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metricsConfig,
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	require.Equal(t, dataLen+2, md.DataPointCount())
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_rlimit_expected.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+}
+
+func TestScraperWithInterfacesMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
+	options := &scraperOptions{
+		metricGroupsToCollect: allMetricGroups,
+		allNetworkInterfaces: map[kubelet.MetricGroup]bool{
+			kubelet.NodeMetricGroup: true,
+			kubelet.PodMetricGroup:  true,
+		},
+	}
+	r, err := newKubeletScraper(
+		&fakeRestClient{},
+		receivertest.NewNopSettings(metadata.Type),
+		options,
+		metadata.NewDefaultMetricsBuilderConfig(),
+		"worker-42",
+	)
+	require.NoError(t, err)
+
+	md, err := r.ScrapeMetrics(t.Context())
+	require.NoError(t, err)
+
+	require.Equal(t, dataLen+numPods*4+numNodes*4, md.DataPointCount())
+	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_interfaces_metrics.yaml")
+
+	// Uncomment to regenerate '*_expected.yaml' files
+	// golden.WriteMetrics(t, expectedFile, md)
+
+	expectedMetrics, err := golden.ReadMetrics(expectedFile)
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, md,
+		pmetrictest.IgnoreStartTimestamp(),
+		pmetrictest.IgnoreResourceMetricsOrder(),
+		pmetrictest.IgnoreMetricDataPointsOrder(),
+		pmetrictest.IgnoreTimestamp(),
+		pmetrictest.IgnoreMetricsOrder()))
+}
+
 func TestScraperWithCPUNodeUtilization(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	watcherStarted := make(chan struct{})
 	// Create the fake client.
-	client := fake.NewSimpleClientset()
+	client := fake.NewClientset()
 	// A catch-all watch reactor that allows us to inject the watcherStarted channel.
 	client.PrependWatchReactor("*", func(action clienttesting.Action) (handled bool, ret watch.Interface, err error) {
 		gvr := action.GetResource()
@@ -105,16 +478,16 @@ func TestScraperWithCPUNodeUtilization(t *testing.T) {
 		},
 		k8sAPIClient: client,
 	}
-	r, err := newKubletScraper(
+	r, err := newKubeletScraper(
 		&fakeRestClient{},
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		options,
 		metadata.MetricsBuilderConfig{
 			Metrics: metadata.MetricsConfig{
-				K8sContainerCPUNodeUtilization: metadata.MetricConfig{
+				K8sContainerCPUNodeUtilization: metadata.K8sContainerCPUNodeUtilizationMetricConfig{
 					Enabled: true,
 				},
-				K8sPodCPUNodeUtilization: metadata.MetricConfig{
+				K8sPodCPUNodeUtilization: metadata.K8sPodCPUNodeUtilizationMetricConfig{
 					Enabled: true,
 				},
 			},
@@ -124,21 +497,21 @@ func TestScraperWithCPUNodeUtilization(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	err = r.Start(context.Background(), nil)
+	err = r.Start(t.Context(), componenttest.NewNopHost())
 	require.NoError(t, err)
 
 	// we wait until the watcher starts
 	<-watcherStarted
 	// Inject an event node into the fake client.
 	node := getNodeWithCPUCapacity("worker-42", 8)
-	_, err = client.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{})
+	_, err = client.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
 	if err != nil {
 		require.NoError(t, err)
 	}
 
 	var md pmetric.Metrics
 	require.Eventually(t, func() bool {
-		md, err = r.Scrape(context.Background())
+		md, err = r.ScrapeMetrics(t.Context())
 		require.NoError(t, err)
 		return numContainers+numPods == md.DataPointCount()
 	}, 10*time.Second, 100*time.Millisecond,
@@ -158,14 +531,14 @@ func TestScraperWithCPUNodeUtilization(t *testing.T) {
 		pmetrictest.IgnoreTimestamp(),
 		pmetrictest.IgnoreMetricsOrder()))
 
-	err = r.Shutdown(context.Background())
+	err = r.Shutdown(t.Context())
 	require.NoError(t, err)
 }
 
 func TestScraperWithMemoryNodeUtilization(t *testing.T) {
 	watcherStarted := make(chan struct{})
 	// Create the fake client.
-	client := fake.NewSimpleClientset()
+	client := fake.NewClientset()
 	// A catch-all watch reactor that allows us to inject the watcherStarted channel.
 	client.PrependWatchReactor("*", func(action clienttesting.Action) (handled bool, ret watch.Interface, err error) {
 		gvr := action.GetResource()
@@ -185,15 +558,15 @@ func TestScraperWithMemoryNodeUtilization(t *testing.T) {
 		},
 		k8sAPIClient: client,
 	}
-	r, err := newKubletScraper(
+	r, err := newKubeletScraper(
 		&fakeRestClient{},
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		options,
 		metadata.MetricsBuilderConfig{
 			Metrics: metadata.MetricsConfig{
-				K8sContainerMemoryNodeUtilization: metadata.MetricConfig{
+				K8sContainerMemoryNodeUtilization: metadata.K8sContainerMemoryNodeUtilizationMetricConfig{
 					Enabled: true,
-				}, K8sPodMemoryNodeUtilization: metadata.MetricConfig{
+				}, K8sPodMemoryNodeUtilization: metadata.K8sPodMemoryNodeUtilizationMetricConfig{
 					Enabled: true,
 				},
 			},
@@ -203,21 +576,21 @@ func TestScraperWithMemoryNodeUtilization(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	err = r.Start(context.Background(), nil)
+	err = r.Start(t.Context(), componenttest.NewNopHost())
 	require.NoError(t, err)
 
 	// we wait until the watcher starts
 	<-watcherStarted
 	// Inject an event node into the fake client.
 	node := getNodeWithMemoryCapacity("worker-42", "32564740Ki")
-	_, err = client.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{})
+	_, err = client.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
 	if err != nil {
 		require.NoError(t, err)
 	}
 
 	var md pmetric.Metrics
 	require.Eventually(t, func() bool {
-		md, err = r.Scrape(context.Background())
+		md, err = r.ScrapeMetrics(t.Context())
 		require.NoError(t, err)
 		return numContainers+numPods == md.DataPointCount()
 	}, 10*time.Second, 100*time.Millisecond,
@@ -236,11 +609,12 @@ func TestScraperWithMemoryNodeUtilization(t *testing.T) {
 		pmetrictest.IgnoreTimestamp(),
 		pmetrictest.IgnoreMetricsOrder()))
 
-	err = r.Shutdown(context.Background())
+	err = r.Shutdown(t.Context())
 	require.NoError(t, err)
 }
 
 func TestScraperWithMetadata(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	tests := []struct {
 		name           string
 		metadataLabels []kubelet.MetadataLabel
@@ -277,16 +651,16 @@ func TestScraperWithMetadata(t *testing.T) {
 				extraMetadataLabels:   tt.metadataLabels,
 				metricGroupsToCollect: tt.metricGroups,
 			}
-			r, err := newKubletScraper(
+			r, err := newKubeletScraper(
 				&fakeRestClient{},
-				receivertest.NewNopSettings(),
+				receivertest.NewNopSettings(metadata.Type),
 				options,
-				metadata.DefaultMetricsBuilderConfig(),
+				metadata.NewDefaultMetricsBuilderConfig(),
 				"worker-42",
 			)
 			require.NoError(t, err)
 
-			md, err := r.Scrape(context.Background())
+			md, err := r.ScrapeMetrics(t.Context())
 			require.NoError(t, err)
 
 			filename := "test_scraper_with_metadata_" + tt.name + "_expected.yaml"
@@ -303,12 +677,12 @@ func TestScraperWithMetadata(t *testing.T) {
 				pmetrictest.IgnoreMetricDataPointsOrder(),
 				pmetrictest.IgnoreTimestamp(),
 				pmetrictest.IgnoreMetricsOrder()))
-
 		})
 	}
 }
 
 func TestScraperWithPercentMetrics(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	options := &scraperOptions{
 		metricGroupsToCollect: map[kubelet.MetricGroup]bool{
 			kubelet.ContainerMetricGroup: true,
@@ -317,169 +691,163 @@ func TestScraperWithPercentMetrics(t *testing.T) {
 	}
 	metricsConfig := metadata.MetricsBuilderConfig{
 		Metrics: metadata.MetricsConfig{
-			ContainerCPUTime: metadata.MetricConfig{
+			ContainerCPUTime: metadata.ContainerCPUTimeMetricConfig{
 				Enabled: false,
 			},
-			ContainerCPUUtilization: metadata.MetricConfig{
+			ContainerFilesystemAvailable: metadata.ContainerFilesystemAvailableMetricConfig{
 				Enabled: false,
 			},
-			ContainerFilesystemAvailable: metadata.MetricConfig{
+			ContainerFilesystemCapacity: metadata.ContainerFilesystemCapacityMetricConfig{
 				Enabled: false,
 			},
-			ContainerFilesystemCapacity: metadata.MetricConfig{
+			ContainerFilesystemUsage: metadata.ContainerFilesystemUsageMetricConfig{
 				Enabled: false,
 			},
-			ContainerFilesystemUsage: metadata.MetricConfig{
+			ContainerMemoryAvailable: metadata.ContainerMemoryAvailableMetricConfig{
 				Enabled: false,
 			},
-			ContainerMemoryAvailable: metadata.MetricConfig{
+			ContainerMemoryMajorPageFaults: metadata.ContainerMemoryMajorPageFaultsMetricConfig{
 				Enabled: false,
 			},
-			ContainerMemoryMajorPageFaults: metadata.MetricConfig{
+			ContainerMemoryPageFaults: metadata.ContainerMemoryPageFaultsMetricConfig{
 				Enabled: false,
 			},
-			ContainerMemoryPageFaults: metadata.MetricConfig{
+			ContainerMemoryRss: metadata.ContainerMemoryRssMetricConfig{
 				Enabled: false,
 			},
-			ContainerMemoryRss: metadata.MetricConfig{
+			ContainerMemoryUsage: metadata.ContainerMemoryUsageMetricConfig{
 				Enabled: false,
 			},
-			ContainerMemoryUsage: metadata.MetricConfig{
-				Enabled: false,
-			},
-			K8sContainerCPULimitUtilization: metadata.MetricConfig{
+			K8sContainerCPULimitUtilization: metadata.K8sContainerCPULimitUtilizationMetricConfig{
 				Enabled: true,
 			},
-			K8sContainerCPURequestUtilization: metadata.MetricConfig{
+			K8sContainerCPURequestUtilization: metadata.K8sContainerCPURequestUtilizationMetricConfig{
 				Enabled: true,
 			},
-			K8sContainerMemoryLimitUtilization: metadata.MetricConfig{
+			K8sContainerMemoryLimitUtilization: metadata.K8sContainerMemoryLimitUtilizationMetricConfig{
 				Enabled: true,
 			},
-			K8sContainerMemoryRequestUtilization: metadata.MetricConfig{
+			K8sContainerMemoryRequestUtilization: metadata.K8sContainerMemoryRequestUtilizationMetricConfig{
 				Enabled: true,
 			},
-			ContainerMemoryWorkingSet: metadata.MetricConfig{
+			ContainerMemoryWorkingSet: metadata.ContainerMemoryWorkingSetMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeCPUTime: metadata.MetricConfig{
+			K8sNodeCPUTime: metadata.K8sNodeCPUTimeMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeCPUUtilization: metadata.MetricConfig{
+			K8sNodeFilesystemAvailable: metadata.K8sNodeFilesystemAvailableMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeFilesystemAvailable: metadata.MetricConfig{
+			K8sNodeFilesystemCapacity: metadata.K8sNodeFilesystemCapacityMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeFilesystemCapacity: metadata.MetricConfig{
+			K8sNodeFilesystemUsage: metadata.K8sNodeFilesystemUsageMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeFilesystemUsage: metadata.MetricConfig{
+			K8sNodeMemoryAvailable: metadata.K8sNodeMemoryAvailableMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeMemoryAvailable: metadata.MetricConfig{
+			K8sNodeMemoryMajorPageFaults: metadata.K8sNodeMemoryMajorPageFaultsMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeMemoryMajorPageFaults: metadata.MetricConfig{
+			K8sNodeMemoryPageFaults: metadata.K8sNodeMemoryPageFaultsMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeMemoryPageFaults: metadata.MetricConfig{
+			K8sNodeMemoryRss: metadata.K8sNodeMemoryRssMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeMemoryRss: metadata.MetricConfig{
+			K8sNodeMemoryUsage: metadata.K8sNodeMemoryUsageMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeMemoryUsage: metadata.MetricConfig{
+			K8sNodeMemoryWorkingSet: metadata.K8sNodeMemoryWorkingSetMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeMemoryWorkingSet: metadata.MetricConfig{
+			K8sNodeNetworkErrors: metadata.K8sNodeNetworkErrorsMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeNetworkErrors: metadata.MetricConfig{
+			K8sNodeNetworkIo: metadata.K8sNodeNetworkIoMetricConfig{
 				Enabled: false,
 			},
-			K8sNodeNetworkIo: metadata.MetricConfig{
+			K8sPodCPUTime: metadata.K8sPodCPUTimeMetricConfig{
 				Enabled: false,
 			},
-			K8sPodCPUTime: metadata.MetricConfig{
+			K8sPodFilesystemAvailable: metadata.K8sPodFilesystemAvailableMetricConfig{
 				Enabled: false,
 			},
-			K8sPodCPUUtilization: metadata.MetricConfig{
+			K8sPodFilesystemCapacity: metadata.K8sPodFilesystemCapacityMetricConfig{
 				Enabled: false,
 			},
-			K8sPodFilesystemAvailable: metadata.MetricConfig{
+			K8sPodFilesystemUsage: metadata.K8sPodFilesystemUsageMetricConfig{
 				Enabled: false,
 			},
-			K8sPodFilesystemCapacity: metadata.MetricConfig{
+			K8sPodMemoryAvailable: metadata.K8sPodMemoryAvailableMetricConfig{
 				Enabled: false,
 			},
-			K8sPodFilesystemUsage: metadata.MetricConfig{
+			K8sPodMemoryMajorPageFaults: metadata.K8sPodMemoryMajorPageFaultsMetricConfig{
 				Enabled: false,
 			},
-			K8sPodMemoryAvailable: metadata.MetricConfig{
+			K8sPodMemoryPageFaults: metadata.K8sPodMemoryPageFaultsMetricConfig{
 				Enabled: false,
 			},
-			K8sPodMemoryMajorPageFaults: metadata.MetricConfig{
+			K8sPodMemoryRss: metadata.K8sPodMemoryRssMetricConfig{
 				Enabled: false,
 			},
-			K8sPodMemoryPageFaults: metadata.MetricConfig{
+			K8sPodMemoryUsage: metadata.K8sPodMemoryUsageMetricConfig{
 				Enabled: false,
 			},
-			K8sPodMemoryRss: metadata.MetricConfig{
-				Enabled: false,
-			},
-			K8sPodMemoryUsage: metadata.MetricConfig{
-				Enabled: false,
-			},
-			K8sPodCPULimitUtilization: metadata.MetricConfig{
+			K8sPodCPULimitUtilization: metadata.K8sPodCPULimitUtilizationMetricConfig{
 				Enabled: true,
 			},
-			K8sPodCPURequestUtilization: metadata.MetricConfig{
+			K8sPodCPURequestUtilization: metadata.K8sPodCPURequestUtilizationMetricConfig{
 				Enabled: true,
 			},
-			K8sPodMemoryLimitUtilization: metadata.MetricConfig{
+			K8sPodMemoryLimitUtilization: metadata.K8sPodMemoryLimitUtilizationMetricConfig{
 				Enabled: true,
 			},
-			K8sPodMemoryRequestUtilization: metadata.MetricConfig{
+			K8sPodMemoryRequestUtilization: metadata.K8sPodMemoryRequestUtilizationMetricConfig{
 				Enabled: true,
 			},
-			K8sPodMemoryWorkingSet: metadata.MetricConfig{
+			K8sPodMemoryWorkingSet: metadata.K8sPodMemoryWorkingSetMetricConfig{
 				Enabled: false,
 			},
-			K8sPodNetworkErrors: metadata.MetricConfig{
+			K8sPodNetworkErrors: metadata.K8sPodNetworkErrorsMetricConfig{
 				Enabled: false,
 			},
-			K8sPodNetworkIo: metadata.MetricConfig{
+			K8sPodNetworkIo: metadata.K8sPodNetworkIoMetricConfig{
 				Enabled: false,
 			},
-			K8sVolumeAvailable: metadata.MetricConfig{
+			K8sVolumeAvailable: metadata.K8sVolumeAvailableMetricConfig{
 				Enabled: false,
 			},
-			K8sVolumeCapacity: metadata.MetricConfig{
+			K8sVolumeCapacity: metadata.K8sVolumeCapacityMetricConfig{
 				Enabled: false,
 			},
-			K8sVolumeInodes: metadata.MetricConfig{
+			K8sPodVolumeUsage: metadata.K8sPodVolumeUsageMetricConfig{
 				Enabled: false,
 			},
-			K8sVolumeInodesFree: metadata.MetricConfig{
+			K8sVolumeInodes: metadata.K8sVolumeInodesMetricConfig{
 				Enabled: false,
 			},
-			K8sVolumeInodesUsed: metadata.MetricConfig{
+			K8sVolumeInodesFree: metadata.K8sVolumeInodesFreeMetricConfig{
+				Enabled: false,
+			},
+			K8sVolumeInodesUsed: metadata.K8sVolumeInodesUsedMetricConfig{
 				Enabled: false,
 			},
 		},
 		ResourceAttributes: metadata.DefaultResourceAttributesConfig(),
 	}
-	r, err := newKubletScraper(
+	r, err := newKubeletScraper(
 		&fakeRestClient{},
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		options,
 		metricsConfig,
 		"worker-42",
 	)
 	require.NoError(t, err)
 
-	md, err := r.Scrape(context.Background())
+	md, err := r.ScrapeMetrics(t.Context())
 	require.NoError(t, err)
 
 	expectedFile := filepath.Join("testdata", "scraper", "test_scraper_with_percent_expected.yaml")
@@ -497,6 +865,7 @@ func TestScraperWithPercentMetrics(t *testing.T) {
 }
 
 func TestScraperWithMetricGroups(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ReceiverKubeletstatsCPUUsageScrapeBasedFeatureGate, false)()
 	tests := []struct {
 		name         string
 		metricGroups map[kubelet.MetricGroup]bool
@@ -546,19 +915,19 @@ func TestScraperWithMetricGroups(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			r, err := newKubletScraper(
+			r, err := newKubeletScraper(
 				&fakeRestClient{},
-				receivertest.NewNopSettings(),
+				receivertest.NewNopSettings(metadata.Type),
 				&scraperOptions{
 					extraMetadataLabels:   []kubelet.MetadataLabel{kubelet.MetadataLabelContainerID},
 					metricGroupsToCollect: test.metricGroups,
 				},
-				metadata.DefaultMetricsBuilderConfig(),
+				metadata.NewDefaultMetricsBuilderConfig(),
 				"worker-42",
 			)
 			require.NoError(t, err)
 
-			md, err := r.Scrape(context.Background())
+			md, err := r.ScrapeMetrics(t.Context())
 			require.NoError(t, err)
 
 			filename := "test_scraper_with_metric_groups_" + test.name + "_expected.yaml"
@@ -596,40 +965,29 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 	}{
 		{
 			name:         "successful",
-			k8sAPIClient: fake.NewSimpleClientset(getValidMockedObjects()...),
+			k8sAPIClient: fake.NewClientset(getValidMockedObjects()...),
 			expectedVolumes: map[string]expectedVolume{
 				"volume_claim_1": {
-					name: "storage-provisioner-token-qzlx6",
-					typ:  "awsElasticBlockStore",
-					labels: map[string]string{
-						"aws.volume.id": "volume_id",
-						"fs.type":       "fs_type",
-						"partition":     "10",
-					},
+					name:   "storage-provisioner-token-qzlx6",
+					typ:    "awsElasticBlockStore",
+					labels: map[string]string{},
 				},
 				"volume_claim_2": {
-					name: "kube-proxy",
-					typ:  "gcePersistentDisk",
-					labels: map[string]string{
-						"gce.pd.name": "pd_name",
-						"fs.type":     "fs_type",
-						"partition":   "10",
-					},
+					name:   "kube-proxy",
+					typ:    "gcePersistentDisk",
+					labels: map[string]string{},
 				},
 				"volume_claim_3": {
-					name: "coredns-token-dzc5t",
-					typ:  "glusterfs",
-					labels: map[string]string{
-						"glusterfs.endpoints.name": "endpoints_name",
-						"glusterfs.path":           "path",
-					},
+					name:   "coredns-token-dzc5t",
+					typ:    "glusterfs",
+					labels: map[string]string{},
 				},
 			},
 			dataLen: numVolumes,
 		},
 		{
-			name:         "pvc_doesnot_exist",
-			k8sAPIClient: fake.NewSimpleClientset(),
+			name:         "nonexistent_pvc",
+			k8sAPIClient: fake.NewClientset(),
 			dataLen:      numVolumes - 3,
 			volumeClaimsToMiss: map[string]bool{
 				"volume_claim_1": true,
@@ -640,25 +998,17 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 		},
 		{
 			name:         "empty_volume_name_in_pvc",
-			k8sAPIClient: fake.NewSimpleClientset(getMockedObjectsWithEmptyVolumeName()...),
+			k8sAPIClient: fake.NewClientset(getMockedObjectsWithEmptyVolumeName()...),
 			expectedVolumes: map[string]expectedVolume{
 				"volume_claim_1": {
-					name: "storage-provisioner-token-qzlx6",
-					typ:  "awsElasticBlockStore",
-					labels: map[string]string{
-						"aws.volume.id": "volume_id",
-						"fs.type":       "fs_type",
-						"partition":     "10",
-					},
+					name:   "storage-provisioner-token-qzlx6",
+					typ:    "awsElasticBlockStore",
+					labels: map[string]string{},
 				},
 				"volume_claim_2": {
-					name: "kube-proxy",
-					typ:  "gcePersistentDisk",
-					labels: map[string]string{
-						"gce.pd.name": "pd_name",
-						"fs.type":     "fs_type",
-						"partition":   "10",
-					},
+					name:   "kube-proxy",
+					typ:    "gcePersistentDisk",
+					labels: map[string]string{},
 				},
 			},
 			// Two of mocked volumes are invalid and do not match any of volumes in
@@ -671,25 +1021,17 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 		},
 		{
 			name:         "non_existent_volume_in_pvc",
-			k8sAPIClient: fake.NewSimpleClientset(getMockedObjectsWithNonExistentVolumeName()...),
+			k8sAPIClient: fake.NewClientset(getMockedObjectsWithNonExistentVolumeName()...),
 			expectedVolumes: map[string]expectedVolume{
 				"volume_claim_1": {
-					name: "storage-provisioner-token-qzlx6",
-					typ:  "awsElasticBlockStore",
-					labels: map[string]string{
-						"aws.volume.id": "volume_id",
-						"fs.type":       "fs_type",
-						"partition":     "10",
-					},
+					name:   "storage-provisioner-token-qzlx6",
+					typ:    "awsElasticBlockStore",
+					labels: map[string]string{},
 				},
 				"volume_claim_2": {
-					name: "kube-proxy",
-					typ:  "gcePersistentDisk",
-					labels: map[string]string{
-						"gce.pd.name": "pd_name",
-						"fs.type":     "fs_type",
-						"partition":   "10",
-					},
+					name:   "kube-proxy",
+					typ:    "gcePersistentDisk",
+					labels: map[string]string{},
 				},
 			},
 			// Two of mocked volumes are invalid and do not match any of volumes in
@@ -708,9 +1050,11 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			r, err := newKubletScraper(
+			mbc := metadata.NewDefaultMetricsBuilderConfig()
+
+			r, err := newKubeletScraper(
 				&fakeRestClient{},
-				receivertest.NewNopSettings(),
+				receivertest.NewNopSettings(metadata.Type),
 				&scraperOptions{
 					extraMetadataLabels: []kubelet.MetadataLabel{kubelet.MetadataLabelVolumeType},
 					metricGroupsToCollect: map[kubelet.MetricGroup]bool{
@@ -718,12 +1062,12 @@ func TestScraperWithPVCDetailedLabels(t *testing.T) {
 					},
 					k8sAPIClient: test.k8sAPIClient,
 				},
-				metadata.DefaultMetricsBuilderConfig(),
+				mbc,
 				"worker-42",
 			)
 			require.NoError(t, err)
 
-			md, err := r.Scrape(context.Background())
+			md, err := r.ScrapeMetrics(t.Context())
 			require.NoError(t, err)
 
 			filename := "test_scraper_with_pvc_labels_" + test.name + "_expected.yaml"
@@ -751,7 +1095,7 @@ func TestClientErrors(t *testing.T) {
 		podsFail              bool
 		extraMetadataLabels   []kubelet.MetadataLabel
 		metricGroupsToCollect map[kubelet.MetricGroup]bool
-		numLogs               int
+		expectedErr           string
 	}{
 		{
 			name:                  "no_errors_without_metadata",
@@ -759,7 +1103,6 @@ func TestClientErrors(t *testing.T) {
 			podsFail:              false,
 			extraMetadataLabels:   nil,
 			metricGroupsToCollect: allMetricGroups,
-			numLogs:               0,
 		},
 		{
 			name:                  "no_errors_with_metadata",
@@ -767,7 +1110,6 @@ func TestClientErrors(t *testing.T) {
 			podsFail:              false,
 			extraMetadataLabels:   []kubelet.MetadataLabel{kubelet.MetadataLabelContainerID},
 			metricGroupsToCollect: allMetricGroups,
-			numLogs:               0,
 		},
 		{
 			name:                  "stats_summary_endpoint_error",
@@ -775,7 +1117,7 @@ func TestClientErrors(t *testing.T) {
 			podsFail:              false,
 			extraMetadataLabels:   nil,
 			metricGroupsToCollect: allMetricGroups,
-			numLogs:               1,
+			expectedErr:           "call to /stats/summary endpoint failed",
 		},
 		{
 			name:                  "pods_endpoint_error",
@@ -783,38 +1125,39 @@ func TestClientErrors(t *testing.T) {
 			podsFail:              true,
 			extraMetadataLabels:   []kubelet.MetadataLabel{kubelet.MetadataLabelContainerID},
 			metricGroupsToCollect: allMetricGroups,
-			numLogs:               1,
+			expectedErr:           "call to /pods endpoint failed",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			core, observedLogs := observer.New(zap.ErrorLevel)
 			logger := zap.New(core)
-			settings := receivertest.NewNopSettings()
+			settings := receivertest.NewNopSettings(metadata.Type)
 			settings.Logger = logger
 			options := &scraperOptions{
 				extraMetadataLabels:   test.extraMetadataLabels,
 				metricGroupsToCollect: test.metricGroupsToCollect,
 			}
-			r, err := newKubletScraper(
+			r, err := newKubeletScraper(
 				&fakeRestClient{
 					statsSummaryFail: test.statsSummaryFail,
 					podsFail:         test.podsFail,
 				},
 				settings,
 				options,
-				metadata.DefaultMetricsBuilderConfig(),
+				metadata.NewDefaultMetricsBuilderConfig(),
 				"",
 			)
 			require.NoError(t, err)
 
-			_, err = r.Scrape(context.Background())
-			if test.numLogs == 0 {
+			_, err = r.ScrapeMetrics(t.Context())
+			if test.expectedErr == "" {
 				require.NoError(t, err)
 			} else {
-				require.Error(t, err)
+				require.ErrorContains(t, err, test.expectedErr)
 			}
-			require.Equal(t, test.numLogs, observedLogs.Len())
+			// The scraper must not log endpoint errors itself; scraperhelper logs the returned error.
+			require.Equal(t, 0, observedLogs.Len())
 		})
 	}
 }
@@ -824,13 +1167,29 @@ var _ kubelet.RestClient = (*fakeRestClient)(nil)
 type fakeRestClient struct {
 	statsSummaryFail bool
 	podsFail         bool
+
+	// statsSummaryFiles, if non-empty, is consulted instead of the default
+	// testdata/stats-summary.json: each call to StatsSummary returns the next file in
+	// the list, and the last file is repeated for any calls beyond the list's length.
+	// This allows tests to simulate consecutive scrapes returning different data.
+	statsSummaryFiles     []string
+	statsSummaryCallCount int
 }
 
 func (f *fakeRestClient) StatsSummary() ([]byte, error) {
 	if f.statsSummaryFail {
 		return nil, errors.New("")
 	}
-	return os.ReadFile("testdata/stats-summary.json")
+	file := "testdata/stats-summary.json"
+	if len(f.statsSummaryFiles) > 0 {
+		idx := f.statsSummaryCallCount
+		if idx >= len(f.statsSummaryFiles) {
+			idx = len(f.statsSummaryFiles) - 1
+		}
+		file = f.statsSummaryFiles[idx]
+	}
+	f.statsSummaryCallCount++
+	return os.ReadFile(file)
 }
 
 func (f *fakeRestClient) Pods() ([]byte, error) {
@@ -838,4 +1197,53 @@ func (f *fakeRestClient) Pods() ([]byte, error) {
 		return nil, errors.New("")
 	}
 	return os.ReadFile("testdata/pods.json")
+}
+
+func TestScraperNodeInfoFollowsNodeUpdates(t *testing.T) {
+	watcherStarted := make(chan struct{})
+	var watcherStartedOnce sync.Once
+	client := fake.NewClientset()
+	client.PrependWatchReactor("*", func(action clienttesting.Action) (handled bool, ret watch.Interface, err error) {
+		w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace())
+		if err != nil {
+			return false, nil, err
+		}
+		// The informer may re-watch; only signal the first start.
+		watcherStartedOnce.Do(func() { close(watcherStarted) })
+		return true, w, nil
+	})
+
+	const nodeName = "worker-42"
+	ks := &kubeletScraper{
+		logger:       zap.NewNop(),
+		nodeInformer: k8sconfig.NewNodeSharedInformer(client, nodeName, 5*time.Minute),
+		stopCh:       make(chan struct{}),
+		nodeInfo:     &kubelet.NodeInfo{},
+	}
+	require.NoError(t, ks.start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ks.shutdown(t.Context())) }()
+
+	select {
+	case <-watcherStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("node watcher did not start")
+	}
+	node := getNodeWithCPUCapacity(nodeName, 8)
+	_, err := client.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.InDelta(c, 8.0, ks.node().CPUCapacity, 0)
+	}, 10*time.Second, 100*time.Millisecond, "node add not reflected in node info")
+
+	// Simulate a node resize: capacity changes must be picked up by the update handler.
+	updated := node.DeepCopy()
+	updated.Status.Capacity["cpu"] = resource.MustParse("16")
+	updated.Status.Capacity["memory"] = resource.MustParse("32Gi")
+	_, err = client.CoreV1().Nodes().Update(t.Context(), updated, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		n := ks.node()
+		assert.InDelta(c, 16.0, n.CPUCapacity, 0)
+		assert.InDelta(c, float64(32*1024*1024*1024), n.MemoryCapacity, 0)
+	}, 10*time.Second, 100*time.Millisecond, "node update not reflected in node info")
 }

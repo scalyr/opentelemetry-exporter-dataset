@@ -55,9 +55,7 @@ func TestWidenZero(t *testing.T) {
 				zt = want.ZeroThreshold()
 			}
 			expo.WidenZero(hist, zt)
-
-			is := expotest.Is(t)
-			is.Equal(want, hist)
+			assert.Equal(t, want, hist)
 		})
 	}
 
@@ -87,7 +85,7 @@ func TestSlice(t *testing.T) {
 
 	for _, cs := range cases {
 		from, to := 0, len(cs.want)
-		for i := 0; i < len(cs.want); i++ {
+		for i := range len(cs.want) {
 			if cs.want[i] != ø {
 				from += i
 				break
@@ -107,9 +105,7 @@ func TestSlice(t *testing.T) {
 			want := cs.want.Into()
 
 			expo.Abs(bins).Slice(from, to)
-
-			is := expotest.Is(t)
-			is.Equal(want, bins)
+			assert.Equal(t, want, bins)
 		})
 	}
 

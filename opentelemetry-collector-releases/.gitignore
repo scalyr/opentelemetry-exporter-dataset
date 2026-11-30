@@ -4,3 +4,12 @@ dist/
 .idea
 .generated-yaml/
 .vscode
+.core
+.contrib
+.tools
+.DS_Store
+.zed
+distributions/*/windows-installer.wxs
+internal/obi/
+internal/obi-src/
+.local/

@@ -5,12 +5,12 @@ package common // import "github.com/open-telemetry/opentelemetry-collector-cont
 
 import (
 	"context"
-	"fmt"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/expr"
@@ -20,205 +20,290 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlscope"
 )
 
-var _ consumer.Traces = &resourceStatements{}
-var _ consumer.Metrics = &resourceStatements{}
-var _ consumer.Logs = &resourceStatements{}
 var _ baseContext = &resourceStatements{}
 
 type resourceStatements struct {
-	ottl.StatementSequence[ottlresource.TransformContext]
-	expr.BoolExpr[ottlresource.TransformContext]
+	ottl.StatementSequence[*ottlresource.TransformContext]
+	expr.BoolExpr[*ottlresource.TransformContext]
 }
 
-func (r resourceStatements) Capabilities() consumer.Capabilities {
-	return consumer.Capabilities{
-		MutatesData: true,
-	}
+func (resourceStatements) Context() ContextID {
+	return Resource
 }
 
-func (r resourceStatements) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
-	for i := 0; i < td.ResourceSpans().Len(); i++ {
-		rspans := td.ResourceSpans().At(i)
-		tCtx := ottlresource.NewTransformContext(rspans.Resource(), rspans)
-		condition, err := r.BoolExpr.Eval(ctx, tCtx)
+func (r resourceStatements) ConsumeTraces(ctx context.Context, td ptrace.Traces, cache *pcommon.Map) error {
+	for _, rspans := range td.ResourceSpans().All() {
+		tCtx := ottlresource.NewTransformContext(rspans.Resource(), rspans, ottlresource.WithCache(cache))
+		condition, err := r.Eval(ctx, tCtx)
 		if err != nil {
+			tCtx.Close()
 			return err
 		}
 		if condition {
-			err := r.Execute(ctx, tCtx)
+			err = r.Execute(ctx, tCtx)
 			if err != nil {
+				tCtx.Close()
 				return err
 			}
 		}
+		tCtx.Close()
 	}
 	return nil
 }
 
-func (r resourceStatements) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) error {
-	for i := 0; i < md.ResourceMetrics().Len(); i++ {
-		rmetrics := md.ResourceMetrics().At(i)
-		tCtx := ottlresource.NewTransformContext(rmetrics.Resource(), rmetrics)
-		condition, err := r.BoolExpr.Eval(ctx, tCtx)
+func (r resourceStatements) ConsumeMetrics(ctx context.Context, md pmetric.Metrics, cache *pcommon.Map) error {
+	for _, rmetrics := range md.ResourceMetrics().All() {
+		tCtx := ottlresource.NewTransformContext(rmetrics.Resource(), rmetrics, ottlresource.WithCache(cache))
+		condition, err := r.Eval(ctx, tCtx)
 		if err != nil {
+			tCtx.Close()
 			return err
 		}
 		if condition {
-			err := r.Execute(ctx, tCtx)
+			err = r.Execute(ctx, tCtx)
 			if err != nil {
+				tCtx.Close()
 				return err
 			}
 		}
+		tCtx.Close()
 	}
 	return nil
 }
 
-func (r resourceStatements) ConsumeLogs(ctx context.Context, ld plog.Logs) error {
-	for i := 0; i < ld.ResourceLogs().Len(); i++ {
-		rlogs := ld.ResourceLogs().At(i)
-		tCtx := ottlresource.NewTransformContext(rlogs.Resource(), rlogs)
-		condition, err := r.BoolExpr.Eval(ctx, tCtx)
+func (r resourceStatements) ConsumeLogs(ctx context.Context, ld plog.Logs, cache *pcommon.Map) error {
+	for _, rlogs := range ld.ResourceLogs().All() {
+		tCtx := ottlresource.NewTransformContext(rlogs.Resource(), rlogs, ottlresource.WithCache(cache))
+		condition, err := r.Eval(ctx, tCtx)
 		if err != nil {
+			tCtx.Close()
 			return err
 		}
 		if condition {
-			err := r.Execute(ctx, tCtx)
+			err = r.Execute(ctx, tCtx)
 			if err != nil {
+				tCtx.Close()
 				return err
 			}
 		}
+		tCtx.Close()
 	}
 	return nil
 }
 
-var _ consumer.Traces = &scopeStatements{}
-var _ consumer.Metrics = &scopeStatements{}
-var _ consumer.Logs = &scopeStatements{}
+func (r resourceStatements) ConsumeProfiles(ctx context.Context, ld pprofile.Profiles, cache *pcommon.Map) error {
+	for _, rprofiles := range ld.ResourceProfiles().All() {
+		tCtx := ottlresource.NewTransformContext(rprofiles.Resource(), rprofiles, ottlresource.WithCache(cache))
+		condition, err := r.Eval(ctx, tCtx)
+		if err != nil {
+			tCtx.Close()
+			return err
+		}
+		if condition {
+			err = r.Execute(ctx, tCtx)
+			if err != nil {
+				tCtx.Close()
+				return err
+			}
+		}
+		tCtx.Close()
+	}
+	return nil
+}
+
 var _ baseContext = &scopeStatements{}
 
 type scopeStatements struct {
-	ottl.StatementSequence[ottlscope.TransformContext]
-	expr.BoolExpr[ottlscope.TransformContext]
+	ottl.StatementSequence[*ottlscope.TransformContext]
+	expr.BoolExpr[*ottlscope.TransformContext]
 }
 
-func (s scopeStatements) Capabilities() consumer.Capabilities {
-	return consumer.Capabilities{
-		MutatesData: true,
-	}
+func (scopeStatements) Context() ContextID {
+	return Scope
 }
 
-func (s scopeStatements) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
-	for i := 0; i < td.ResourceSpans().Len(); i++ {
-		rspans := td.ResourceSpans().At(i)
-		for j := 0; j < rspans.ScopeSpans().Len(); j++ {
-			sspans := rspans.ScopeSpans().At(j)
-			tCtx := ottlscope.NewTransformContext(sspans.Scope(), rspans.Resource(), sspans)
-			condition, err := s.BoolExpr.Eval(ctx, tCtx)
+func (s scopeStatements) ConsumeTraces(ctx context.Context, td ptrace.Traces, cache *pcommon.Map) error {
+	for _, rspans := range td.ResourceSpans().All() {
+		for _, sspans := range rspans.ScopeSpans().All() {
+			tCtx := ottlscope.NewTransformContext(sspans.Scope(), rspans.Resource(), sspans, rspans, ottlscope.WithCache(cache))
+			condition, err := s.Eval(ctx, tCtx)
 			if err != nil {
+				tCtx.Close()
 				return err
 			}
 			if condition {
-				err := s.Execute(ctx, tCtx)
+				err = s.Execute(ctx, tCtx)
 				if err != nil {
+					tCtx.Close()
 					return err
 				}
 			}
+			tCtx.Close()
 		}
 	}
 	return nil
 }
 
-func (s scopeStatements) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) error {
-	for i := 0; i < md.ResourceMetrics().Len(); i++ {
-		rmetrics := md.ResourceMetrics().At(i)
-		for j := 0; j < rmetrics.ScopeMetrics().Len(); j++ {
-			smetrics := rmetrics.ScopeMetrics().At(j)
-			tCtx := ottlscope.NewTransformContext(smetrics.Scope(), rmetrics.Resource(), smetrics)
-			condition, err := s.BoolExpr.Eval(ctx, tCtx)
+func (s scopeStatements) ConsumeMetrics(ctx context.Context, md pmetric.Metrics, cache *pcommon.Map) error {
+	for _, rmetrics := range md.ResourceMetrics().All() {
+		for _, smetrics := range rmetrics.ScopeMetrics().All() {
+			tCtx := ottlscope.NewTransformContext(smetrics.Scope(), rmetrics.Resource(), smetrics, rmetrics, ottlscope.WithCache(cache))
+			condition, err := s.Eval(ctx, tCtx)
 			if err != nil {
+				tCtx.Close()
 				return err
 			}
 			if condition {
-				err := s.Execute(ctx, tCtx)
+				err = s.Execute(ctx, tCtx)
 				if err != nil {
+					tCtx.Close()
 					return err
 				}
 			}
+			tCtx.Close()
 		}
 	}
 	return nil
 }
 
-func (s scopeStatements) ConsumeLogs(ctx context.Context, ld plog.Logs) error {
-	for i := 0; i < ld.ResourceLogs().Len(); i++ {
-		rlogs := ld.ResourceLogs().At(i)
-		for j := 0; j < rlogs.ScopeLogs().Len(); j++ {
-			slogs := rlogs.ScopeLogs().At(j)
-			tCtx := ottlscope.NewTransformContext(slogs.Scope(), rlogs.Resource(), slogs)
-			condition, err := s.BoolExpr.Eval(ctx, tCtx)
+func (s scopeStatements) ConsumeLogs(ctx context.Context, ld plog.Logs, cache *pcommon.Map) error {
+	for _, rlogs := range ld.ResourceLogs().All() {
+		for _, slogs := range rlogs.ScopeLogs().All() {
+			tCtx := ottlscope.NewTransformContext(slogs.Scope(), rlogs.Resource(), slogs, rlogs, ottlscope.WithCache(cache))
+			condition, err := s.Eval(ctx, tCtx)
 			if err != nil {
+				tCtx.Close()
 				return err
 			}
 			if condition {
 				err := s.Execute(ctx, tCtx)
 				if err != nil {
+					tCtx.Close()
 					return err
 				}
 			}
+			tCtx.Close()
 		}
 	}
 	return nil
 }
 
-type parserCollection struct {
-	settings       component.TelemetrySettings
-	resourceParser ottl.Parser[ottlresource.TransformContext]
-	scopeParser    ottl.Parser[ottlscope.TransformContext]
-	errorMode      ottl.ErrorMode
+func (s scopeStatements) ConsumeProfiles(ctx context.Context, ld pprofile.Profiles, cache *pcommon.Map) error {
+	for _, rprofiles := range ld.ResourceProfiles().All() {
+		for _, sprofiles := range rprofiles.ScopeProfiles().All() {
+			tCtx := ottlscope.NewTransformContext(sprofiles.Scope(), rprofiles.Resource(), sprofiles, rprofiles, ottlscope.WithCache(cache))
+			condition, err := s.Eval(ctx, tCtx)
+			if err != nil {
+				tCtx.Close()
+				return err
+			}
+			if condition {
+				err = s.Execute(ctx, tCtx)
+				if err != nil {
+					tCtx.Close()
+					return err
+				}
+			}
+			tCtx.Close()
+		}
+	}
+	return nil
 }
 
 type baseContext interface {
-	consumer.Traces
-	consumer.Metrics
-	consumer.Logs
+	TracesConsumer
+	MetricsConsumer
+	LogsConsumer
+	ProfilesConsumer
 }
 
-func (pc parserCollection) parseCommonContextStatements(contextStatement ContextStatements) (baseContext, error) {
-	switch contextStatement.Context {
-	case Resource:
-		parsedStatements, err := pc.resourceParser.ParseStatements(contextStatement.Statements)
+func withCommonContextParsers[R any]() ottl.ParserCollectionOption[R] {
+	return func(pc *ottl.ParserCollection[R]) error {
+		rp, err := ottlresource.NewParser(ResourceFunctions(), pc.Settings(), ottlresource.EnablePathContextNames())
 		if err != nil {
-			return nil, err
+			return err
 		}
-		globalExpr, errGlobalBoolExpr := parseGlobalExpr(filterottl.NewBoolExprForResource, contextStatement.Conditions, pc, filterottl.StandardResourceFuncs())
-		if errGlobalBoolExpr != nil {
-			return nil, errGlobalBoolExpr
-		}
-		rStatements := ottlresource.NewStatementSequence(parsedStatements, pc.settings, ottlresource.WithStatementSequenceErrorMode(pc.errorMode))
-		return resourceStatements{rStatements, globalExpr}, nil
-	case Scope:
-		parsedStatements, err := pc.scopeParser.ParseStatements(contextStatement.Statements)
+		sp, err := ottlscope.NewParser(ScopeFunctions(), pc.Settings(), ottlscope.EnablePathContextNames())
 		if err != nil {
-			return nil, err
+			return err
 		}
-		globalExpr, errGlobalBoolExpr := parseGlobalExpr(filterottl.NewBoolExprForScope, contextStatement.Conditions, pc, filterottl.StandardScopeFuncs())
-		if errGlobalBoolExpr != nil {
-			return nil, errGlobalBoolExpr
+
+		err = ottl.WithParserCollectionContext(ottlresource.ContextName, &rp, ottl.WithStatementConverter[*ottlresource.TransformContext, R](parseResourceContextStatements))(pc)
+		if err != nil {
+			return err
 		}
-		sStatements := ottlscope.NewStatementSequence(parsedStatements, pc.settings, ottlscope.WithStatementSequenceErrorMode(pc.errorMode))
-		return scopeStatements{sStatements, globalExpr}, nil
-	default:
-		return nil, fmt.Errorf("unknown context %v", contextStatement.Context)
+
+		err = ottl.WithParserCollectionContext(ottlscope.ContextName, &sp, ottl.WithStatementConverter[*ottlscope.TransformContext, R](parseScopeContextStatements))(pc)
+		if err != nil {
+			return err
+		}
+
+		return nil
 	}
 }
 
-func parseGlobalExpr[K any](
-	boolExprFunc func([]string, map[string]ottl.Factory[K], ottl.ErrorMode, component.TelemetrySettings) (expr.BoolExpr[K], error),
-	conditions []string,
-	pc parserCollection,
-	standardFuncs map[string]ottl.Factory[K]) (expr.BoolExpr[K], error) {
+func parseResourceContextStatements[R any](
+	pc *ottl.ParserCollection[R],
+	statements ottl.StatementsGetter,
+	parsedStatements []*ottl.Statement[*ottlresource.TransformContext],
+) (R, error) {
+	contextStatements, err := toContextStatements(statements)
+	if err != nil {
+		return *new(R), err
+	}
+	errorMode := pc.ErrorMode()
+	if contextStatements.ErrorMode != "" {
+		errorMode = contextStatements.ErrorMode
+	}
+	var parserOptions []ottl.Option[*ottlresource.TransformContext]
+	if contextStatements.Context == "" {
+		parserOptions = append(parserOptions, ottlresource.EnablePathContextNames())
+	}
+	globalExpr, errGlobalBoolExpr := parseGlobalExpr(filterottl.NewBoolExprForResourceWithOptions, contextStatements.Conditions, errorMode, pc.Settings(), filterottl.StandardResourceFuncs(), parserOptions)
+	if errGlobalBoolExpr != nil {
+		return *new(R), errGlobalBoolExpr
+	}
+	rStatements := ottlresource.NewStatementSequence(parsedStatements, pc.Settings(), ottlresource.WithStatementSequenceErrorMode(errorMode))
+	result := baseContext(resourceStatements{rStatements, globalExpr})
+	return result.(R), nil
+}
 
+func parseScopeContextStatements[R any](
+	pc *ottl.ParserCollection[R],
+	statements ottl.StatementsGetter,
+	parsedStatements []*ottl.Statement[*ottlscope.TransformContext],
+) (R, error) {
+	contextStatements, err := toContextStatements(statements)
+	if err != nil {
+		return *new(R), err
+	}
+	errorMode := pc.ErrorMode()
+	if contextStatements.ErrorMode != "" {
+		errorMode = contextStatements.ErrorMode
+	}
+	var parserOptions []ottl.Option[*ottlscope.TransformContext]
+	if contextStatements.Context == "" {
+		parserOptions = append(parserOptions, ottlscope.EnablePathContextNames())
+	}
+	globalExpr, errGlobalBoolExpr := parseGlobalExpr(filterottl.NewBoolExprForScopeWithOptions, contextStatements.Conditions, errorMode, pc.Settings(), filterottl.StandardScopeFuncs(), parserOptions)
+	if errGlobalBoolExpr != nil {
+		return *new(R), errGlobalBoolExpr
+	}
+	sStatements := ottlscope.NewStatementSequence(parsedStatements, pc.Settings(), ottlscope.WithStatementSequenceErrorMode(errorMode))
+	result := baseContext(scopeStatements{sStatements, globalExpr})
+	return result.(R), nil
+}
+
+func parseGlobalExpr[K, O any](
+	boolExprFunc func([]string, map[string]ottl.Factory[K], ottl.ErrorMode, component.TelemetrySettings, []O) (*ottl.ConditionSequence[K], error),
+	conditions []string,
+	errorMode ottl.ErrorMode,
+	settings component.TelemetrySettings,
+	standardFuncs map[string]ottl.Factory[K],
+	parserOptions []O,
+) (expr.BoolExpr[K], error) {
 	if len(conditions) > 0 {
-		return boolExprFunc(conditions, standardFuncs, pc.errorMode, pc.settings)
+		return boolExprFunc(conditions, standardFuncs, errorMode, settings, parserOptions)
 	}
 	// By default, set the global expression to always true unless conditions are specified.
 	return expr.AlwaysTrue[K](), nil

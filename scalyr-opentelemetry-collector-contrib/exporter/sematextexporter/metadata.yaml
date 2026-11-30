@@ -1,0 +1,20 @@
+type: sematext
+display_name: Sematext Exporter
+
+status:
+  class: exporter
+  stability:
+    development: [metrics,logs]
+  distributions: []
+  codeowners:
+    active: [AkhigbeEromo]
+
+sending_queue:
+  support: has_overrides
+  overrides:
+    enabled: true
+    batch:
+      enabled: true
+
+tests:
+  expect_consumer_error: true

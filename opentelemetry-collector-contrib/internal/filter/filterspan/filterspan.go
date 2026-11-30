@@ -7,9 +7,8 @@ import (
 	"context"
 	"fmt"
 
-	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/traceutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/expr"
@@ -17,24 +16,18 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filtermatcher"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterottl"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterset"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlspan"
-)
-
-var useOTTLBridge = featuregate.GlobalRegistry().MustRegister(
-	"filter.filterspan.useOTTLBridge",
-	featuregate.StageAlpha,
-	featuregate.WithRegisterDescription("When enabled, filterspan will convert filterspan configuration to OTTL and use filterottl evaluation"),
-	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/18642"),
 )
 
 // NewSkipExpr creates a BoolExpr that on evaluation returns true if a span should NOT be processed or kept.
 // The logic determining if a span should be processed is based on include and exclude settings.
 // Include properties are checked before exclude settings are checked.
-func NewSkipExpr(mp *filterconfig.MatchConfig) (expr.BoolExpr[ottlspan.TransformContext], error) {
-	if useOTTLBridge.IsEnabled() {
+func NewSkipExpr(mp *filterconfig.MatchConfig) (expr.BoolExpr[*ottlspan.TransformContext], error) {
+	if metadata.FilterFilterspanUseOTTLBridgeFeatureGate.IsEnabled() {
 		return filterottl.NewSpanSkipExprBridge(mp)
 	}
-	var matchers []expr.BoolExpr[ottlspan.TransformContext]
+	var matchers []expr.BoolExpr[*ottlspan.TransformContext]
 	inclExpr, err := newExpr(mp.Include)
 	if err != nil {
 		return nil, err
@@ -67,7 +60,7 @@ type propertiesMatcher struct {
 }
 
 // newExpr creates a BoolExpr that matches based on the given MatchProperties.
-func newExpr(mp *filterconfig.MatchProperties) (expr.BoolExpr[ottlspan.TransformContext], error) {
+func newExpr(mp *filterconfig.MatchProperties) (expr.BoolExpr[*ottlspan.TransformContext], error) {
 	if mp == nil {
 		return nil, nil
 	}
@@ -115,7 +108,7 @@ func newExpr(mp *filterconfig.MatchProperties) (expr.BoolExpr[ottlspan.Transform
 
 // Eval matches a span and service to a set of properties.
 // see filterconfig.MatchProperties for more details
-func (mp *propertiesMatcher) Eval(_ context.Context, tCtx ottlspan.TransformContext) (bool, error) {
+func (mp *propertiesMatcher) Eval(_ context.Context, tCtx *ottlspan.TransformContext) (bool, error) {
 	// If a set of properties was not in the mp, all spans are considered to match on that property
 	if mp.serviceFilters != nil {
 		// Check resource and spans for service.name
@@ -134,12 +127,12 @@ func (mp *propertiesMatcher) Eval(_ context.Context, tCtx ottlspan.TransformCont
 		return false, nil
 	}
 
-	return mp.PropertiesMatcher.Match(tCtx.GetSpan().Attributes(), tCtx.GetResource(), tCtx.GetInstrumentationScope()), nil
+	return mp.Match(tCtx.GetSpan().Attributes(), tCtx.GetResource(), tCtx.GetInstrumentationScope()), nil
 }
 
 // serviceNameForResource gets the service name for a specified Resource.
 func serviceNameForResource(resource pcommon.Resource) string {
-	service, found := resource.Attributes().Get(conventions.AttributeServiceName)
+	service, found := resource.Attributes().Get(string(conventions.ServiceNameKey))
 	if !found {
 		return "<nil-service-name>"
 	}

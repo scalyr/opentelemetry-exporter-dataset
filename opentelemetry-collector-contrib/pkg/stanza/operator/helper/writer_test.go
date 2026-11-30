@@ -4,7 +4,6 @@
 package helper
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
 
@@ -13,9 +12,9 @@ import (
 	"go.opentelemetry.io/collector/component/componenttest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/entry"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/errors"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator/operatortest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/stanzaerrors"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/testutil"
 )
 
@@ -51,7 +50,7 @@ func TestWriterOperatorWrite(t *testing.T) {
 		OutputOperators: []operator.Operator{output1, output2},
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	testEntry := entry.New()
 
 	err := writer.Write(ctx, testEntry)
@@ -62,7 +61,7 @@ func TestWriterOperatorWrite(t *testing.T) {
 
 func TestWriterOperatorWriteAfterError(t *testing.T) {
 	output1 := testutil.NewMockOperator("output1")
-	output1.On("Process", mock.Anything, mock.Anything).Return(errors.NewError("Operator can not process logs.", ""))
+	output1.On("Process", mock.Anything, mock.Anything).Return(stanzaerrors.NewError("Operator can not process logs.", ""))
 	output2 := testutil.NewMockOperator("output2")
 	output2.On("Process", mock.Anything, mock.Anything).Return(nil)
 
@@ -79,7 +78,7 @@ func TestWriterOperatorWriteAfterError(t *testing.T) {
 	err = writer.SetOutputs([]operator.Operator{output1, output2})
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	testEntry := entry.New()
 
 	err = writer.Write(ctx, testEntry)
@@ -102,7 +101,7 @@ func TestWriterOperatorOutputs(t *testing.T) {
 		OutputOperators: []operator.Operator{output1, output2},
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	testEntry := entry.New()
 
 	err := writer.Write(ctx, testEntry)
@@ -119,8 +118,7 @@ func TestWriterSetOutputsMissing(t *testing.T) {
 	}
 
 	err := writer.SetOutputs([]operator.Operator{output1})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "does not exist")
+	require.ErrorContains(t, err, "does not exist")
 }
 
 func TestWriterSetOutputsInvalid(t *testing.T) {
@@ -132,8 +130,7 @@ func TestWriterSetOutputsInvalid(t *testing.T) {
 	}
 
 	err := writer.SetOutputs([]operator.Operator{output1})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "can not process entries")
+	require.ErrorContains(t, err, "can not process entries")
 }
 
 func TestWriterSetOutputsValid(t *testing.T) {
@@ -176,8 +173,8 @@ func TestUnmarshalWriterConfig(t *testing.T) {
 				}(),
 			},
 			{
-				Name:      "invalid",
-				ExpectErr: true,
+				Name:               "invalid",
+				ExpectUnmarshalErr: true,
 			},
 		},
 	}.Run(t)

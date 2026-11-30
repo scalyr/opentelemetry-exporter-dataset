@@ -4,7 +4,6 @@
 package transformprocessor
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
 
@@ -15,22 +14,22 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/golden"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/plogtest"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor/internal/common"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor/internal/metadata"
 )
 
-func TestFlattenDataDisabledByDefault(t *testing.T) {
+func TestFlattenLogDisabledByDefault(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	oCfg := cfg.(*Config)
-	assert.False(t, oCfg.FlattenData)
-	assert.NoError(t, oCfg.Validate())
+	assert.False(t, oCfg.Flatten.Log)
+	require.NoError(t, oCfg.Validate())
 }
 
-func TestFlattenDataRequiresGate(t *testing.T) {
+func TestFlattenLogRequiresGate(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	oCfg := cfg.(*Config)
-	oCfg.FlattenData = true
+	oCfg.Flatten.Log = true
 	assert.Equal(t, errFlatLogsGateDisabled, oCfg.Validate())
 }
 
@@ -38,7 +37,7 @@ func TestProcessLogsWithoutFlatten(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	oCfg := cfg.(*Config)
-	oCfg.LogStatements = []common.ContextStatements{
+	oCfg.LogStatements = []ContextStatements{
 		{
 			Context: "log",
 			Statements: []string{
@@ -48,7 +47,7 @@ func TestProcessLogsWithoutFlatten(t *testing.T) {
 		},
 	}
 	sink := new(consumertest.LogsSink)
-	p, err := factory.CreateLogsProcessor(context.Background(), processortest.NewNopSettings(), oCfg, sink)
+	p, err := factory.CreateLogs(t.Context(), processortest.NewNopSettings(metadata.Type), oCfg, sink)
 	require.NoError(t, err)
 
 	input, err := golden.ReadLogs(filepath.Join("testdata", "logs", "input.yaml"))
@@ -56,20 +55,20 @@ func TestProcessLogsWithoutFlatten(t *testing.T) {
 	expected, err := golden.ReadLogs(filepath.Join("testdata", "logs", "expected-without-flatten.yaml"))
 	require.NoError(t, err)
 
-	assert.NoError(t, p.ConsumeLogs(context.Background(), input))
+	require.NoError(t, p.ConsumeLogs(t.Context(), input))
 
 	actual := sink.AllLogs()
 	require.Len(t, actual, 1)
 
-	assert.NoError(t, plogtest.CompareLogs(expected, actual[0]))
+	require.NoError(t, plogtest.CompareLogs(expected, actual[0]))
 }
 
 func TestProcessLogsWithFlatten(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	oCfg := cfg.(*Config)
-	oCfg.FlattenData = true
-	oCfg.LogStatements = []common.ContextStatements{
+	oCfg.Flatten.Log = true
+	oCfg.LogStatements = []ContextStatements{
 		{
 			Context: "log",
 			Statements: []string{
@@ -79,7 +78,7 @@ func TestProcessLogsWithFlatten(t *testing.T) {
 		},
 	}
 	sink := new(consumertest.LogsSink)
-	p, err := factory.CreateLogsProcessor(context.Background(), processortest.NewNopSettings(), oCfg, sink)
+	p, err := factory.CreateLogs(t.Context(), processortest.NewNopSettings(metadata.Type), oCfg, sink)
 	require.NoError(t, err)
 
 	input, err := golden.ReadLogs(filepath.Join("testdata", "logs", "input.yaml"))
@@ -87,19 +86,19 @@ func TestProcessLogsWithFlatten(t *testing.T) {
 	expected, err := golden.ReadLogs(filepath.Join("testdata", "logs", "expected-with-flatten.yaml"))
 	require.NoError(t, err)
 
-	assert.NoError(t, p.ConsumeLogs(context.Background(), input))
+	require.NoError(t, p.ConsumeLogs(t.Context(), input))
 
 	actual := sink.AllLogs()
 	require.Len(t, actual, 1)
 
-	assert.NoError(t, plogtest.CompareLogs(expected, actual[0]))
+	require.NoError(t, plogtest.CompareLogs(expected, actual[0]))
 }
 
 func BenchmarkLogsWithoutFlatten(b *testing.B) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	oCfg := cfg.(*Config)
-	oCfg.LogStatements = []common.ContextStatements{
+	oCfg.LogStatements = []ContextStatements{
 		{
 			Context: "log",
 			Statements: []string{
@@ -109,14 +108,14 @@ func BenchmarkLogsWithoutFlatten(b *testing.B) {
 		},
 	}
 	sink := new(consumertest.LogsSink)
-	p, err := factory.CreateLogsProcessor(context.Background(), processortest.NewNopSettings(), oCfg, sink)
+	p, err := factory.CreateLogs(b.Context(), processortest.NewNopSettings(metadata.Type), oCfg, sink)
 	require.NoError(b, err)
 
 	input, err := golden.ReadLogs(filepath.Join("testdata", "logs", "input.yaml"))
 	require.NoError(b, err)
 
-	for n := 0; n < b.N; n++ {
-		assert.NoError(b, p.ConsumeLogs(context.Background(), input))
+	for b.Loop() {
+		require.NoError(b, p.ConsumeLogs(b.Context(), input))
 	}
 }
 
@@ -124,8 +123,8 @@ func BenchmarkLogsWithFlatten(b *testing.B) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	oCfg := cfg.(*Config)
-	oCfg.FlattenData = true
-	oCfg.LogStatements = []common.ContextStatements{
+	oCfg.Flatten.Log = true
+	oCfg.LogStatements = []ContextStatements{
 		{
 			Context: "log",
 			Statements: []string{
@@ -135,13 +134,13 @@ func BenchmarkLogsWithFlatten(b *testing.B) {
 		},
 	}
 	sink := new(consumertest.LogsSink)
-	p, err := factory.CreateLogsProcessor(context.Background(), processortest.NewNopSettings(), oCfg, sink)
+	p, err := factory.CreateLogs(b.Context(), processortest.NewNopSettings(metadata.Type), oCfg, sink)
 	require.NoError(b, err)
 
 	input, err := golden.ReadLogs(filepath.Join("testdata", "logs", "input.yaml"))
 	require.NoError(b, err)
 
-	for n := 0; n < b.N; n++ {
-		assert.NoError(b, p.ConsumeLogs(context.Background(), input))
+	for b.Loop() {
+		require.NoError(b, p.ConsumeLogs(b.Context(), input))
 	}
 }

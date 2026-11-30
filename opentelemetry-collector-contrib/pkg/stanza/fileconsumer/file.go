@@ -5,7 +5,9 @@ package fileconsumer // import "github.com/open-telemetry/opentelemetry-collecto
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sync"
 	"time"
@@ -22,34 +24,52 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator"
 )
 
+const (
+	// maxUnreadableEntries limits the number of paths tracked in the unreadable map
+	// to prevent memory issues when many files have permission errors.
+	maxUnreadableEntries = 10000
+)
+
 type Manager struct {
 	set    component.TelemetrySettings
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
 
-	readerFactory reader.Factory
+	readerFactory *reader.Factory
 	fileMatcher   *matcher.Matcher
 	tracker       tracker.Tracker
+	noTracking    bool
 
-	pollInterval  time.Duration
-	persister     operator.Persister
-	maxBatches    int
-	maxBatchFiles int
+	pollInterval   time.Duration
+	persister      operator.Persister
+	maxBatches     int
+	maxBatchFiles  int
+	pollsToArchive int
+	onTruncate     string
+
+	// skipUnmodifiedFiles, when set via the skip_unmodified_files config
+	// option, skips files whose path+mtime are unchanged since the previous
+	// poll: no open, no fingerprint, no read.
+	skipUnmodifiedFiles bool
 
 	telemetryBuilder *metadata.TelemetryBuilder
+
+	unreadable map[string]struct{}
 }
 
 func (m *Manager) Start(persister operator.Persister) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 
-	if _, err := m.fileMatcher.MatchFiles(); err != nil {
-		m.set.Logger.Warn("finding files", zap.Error(err))
-	}
+	// initialize runtime-only tracking of unreadable paths
+	m.unreadable = make(map[string]struct{})
+
+	// instantiate the tracker
+	m.instantiateTracker(ctx, persister)
 
 	if persister != nil {
 		m.persister = persister
-		offsets, err := checkpoint.Load(ctx, m.persister)
+		offsets, err := checkpoint.Load(ctx, m.persister, m.set.Logger)
 		if err != nil {
 			return fmt.Errorf("read known files from database: %w", err)
 		}
@@ -58,12 +78,24 @@ func (m *Manager) Start(persister operator.Persister) error {
 			m.readerFactory.FromBeginning = true
 			m.tracker.LoadMetadata(offsets)
 		}
+	} else if m.pollsToArchive > 0 {
+		m.set.Logger.Error("archiving is not supported in memory, please use a storage extension")
 	}
 
 	// Start polling goroutine
 	m.startPoller(ctx)
 
 	return nil
+}
+
+func (m *Manager) instantiateTracker(ctx context.Context, persister operator.Persister) {
+	var t tracker.Tracker
+	if m.noTracking {
+		t = tracker.NewNoStateTracker(m.set, m.maxBatchFiles)
+	} else {
+		t = tracker.NewFileTracker(ctx, m.set, m.maxBatchFiles, m.pollsToArchive, persister)
+	}
+	m.tracker = t
 }
 
 // Stop will stop the file monitoring process
@@ -73,7 +105,9 @@ func (m *Manager) Stop() error {
 		m.cancel = nil
 	}
 	m.wg.Wait()
-	m.telemetryBuilder.FileconsumerOpenFiles.Add(context.TODO(), int64(0-m.tracker.ClosePreviousFiles()))
+	if m.tracker != nil {
+		m.telemetryBuilder.FileconsumerOpenFiles.Add(context.TODO(), int64(0-m.tracker.ClosePreviousFiles()))
+	}
 	if m.persister != nil {
 		if err := checkpoint.Save(context.Background(), m.persister, m.tracker.GetMetadata()); err != nil {
 			m.set.Logger.Error("save offsets", zap.Error(err))
@@ -85,9 +119,7 @@ func (m *Manager) Stop() error {
 // startPoller kicks off a goroutine that will poll the filesystem periodically,
 // checking if there are new files or new logs in the watched files
 func (m *Manager) startPoller(ctx context.Context) {
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
+	m.wg.Go(func() {
 		globTicker := time.NewTicker(m.pollInterval)
 		defer globTicker.Stop()
 
@@ -100,7 +132,7 @@ func (m *Manager) startPoller(ctx context.Context) {
 
 			m.poll(ctx)
 		}
-	}()
+	})
 }
 
 // poll checks all the watched paths for new entries
@@ -135,13 +167,13 @@ func (m *Manager) poll(ctx context.Context) {
 	if m.persister != nil {
 		metadata := m.tracker.GetMetadata()
 		if metadata != nil {
-			if err := checkpoint.Save(context.Background(), m.persister, metadata); err != nil {
+			if err := checkpoint.Save(ctx, m.persister, metadata); err != nil {
 				m.set.Logger.Error("save offsets", zap.Error(err))
 			}
 		}
 	}
 	// rotate at end of every poll()
-	m.tracker.EndPoll()
+	m.tracker.EndPoll(ctx)
 }
 
 func (m *Manager) consume(ctx context.Context, paths []string) {
@@ -166,36 +198,28 @@ func (m *Manager) consume(ctx context.Context, paths []string) {
 	m.telemetryBuilder.FileconsumerOpenFiles.Add(ctx, int64(0-m.tracker.EndConsume()))
 }
 
-func (m *Manager) makeFingerprint(path string) (*fingerprint.Fingerprint, *os.File) {
-	file, err := os.Open(path) // #nosec - operator must read in files defined by user
-	if err != nil {
-		m.set.Logger.Error("Failed to open file", zap.Error(err))
-		return nil, nil
-	}
-
-	fp, err := m.readerFactory.NewFingerprint(file)
-	if err != nil {
-		if err = file.Close(); err != nil {
-			m.set.Logger.Debug("problem closing file", zap.Error(err))
-		}
-		return nil, nil
-	}
-
-	if fp.Len() == 0 {
-		// Empty file, don't read it until we can compare its fingerprint
-		if err = file.Close(); err != nil {
-			m.set.Logger.Debug("problem closing file", zap.Error(err))
-		}
-		return nil, nil
-	}
-	return fp, file
-}
-
 // makeReader take a file path, then creates reader,
 // discarding any that have a duplicate fingerprint to other files that have already
 // been read this polling interval
 func (m *Manager) makeReaders(ctx context.Context, paths []string) {
+	skipByMtime := m.skipUnmodifiedFiles
 	for _, path := range paths {
+		var statMtime time.Time
+		haveMtime := false
+		if skipByMtime {
+			// os.Stat (not Lstat) so symlinks resolve to the same file that
+			// the subsequent os.Open would target; otherwise a modification to
+			// the symlink target wouldn't invalidate the skip.
+			if info, err := os.Stat(path); err == nil {
+				statMtime = info.ModTime()
+				haveMtime = true
+				if m.tracker.TryReuseByPathMtime(path, statMtime) {
+					// Reader metadata promoted to knownFiles[0]; no open/fingerprint/read this poll.
+					continue
+				}
+			}
+			// Stat failure falls through to the regular open path, which will surface the real error.
+		}
 		fp, file := m.makeFingerprint(path)
 		if fp == nil {
 			continue
@@ -219,7 +243,86 @@ func (m *Manager) makeReaders(ctx context.Context, paths []string) {
 			continue
 		}
 
-		m.tracker.Add(r)
+		if r != nil {
+			if skipByMtime {
+				stampLastObserved(r.Metadata, path, statMtime, haveMtime, file)
+			}
+			m.tracker.Add(r)
+			continue
+		}
+		m.tracker.AddUnmatched(file, fp)
+	}
+	m.handleUnmatchedFiles(ctx)
+}
+
+// makeFingerprint opens `path` and computes a fingerprint for the file
+// and contains logic to only log file permission errors once per file per startup
+func (m *Manager) makeFingerprint(path string) (*fingerprint.Fingerprint, *os.File) {
+	// Normalize the path to handle Windows UNC paths correctly
+	normalizedPath, wasCorrupted := normalizePath(path)
+	if wasCorrupted {
+		m.set.Logger.Debug("Detected and repaired corrupted UNC path", zap.String("original_path", path), zap.String("normalized_path", normalizedPath))
+	}
+	file, err := openFile(normalizedPath) // #nosec - operator must read in files defined by user
+	if err != nil {
+		// If a file is unreadable due to permissions error, store path in map and log error once (unless in debug mode)
+		if errors.Is(err, fs.ErrPermission) {
+			_, seen := m.unreadable[path]
+			if !seen {
+				// Limit map size to prevent unbounded growth
+				if len(m.unreadable) < maxUnreadableEntries {
+					m.unreadable[path] = struct{}{}
+				}
+				m.set.Logger.Error("Failed to open file - unreadable", zap.Error(err), zap.String("original_path", path), zap.String("normalized_path", normalizedPath))
+			}
+		} else {
+			// For non-permission errors, always log
+			m.set.Logger.Error("Failed to open file", zap.Error(err), zap.String("original_path", path), zap.String("normalized_path", normalizedPath))
+		}
+		return nil, nil
+	}
+
+	// Notify if previously unreadable file is now able to be read
+	if _, seen := m.unreadable[path]; seen {
+		m.set.Logger.Info("Previously unreadable file is now readable", zap.String("path", path))
+		delete(m.unreadable, path)
+	}
+
+	fp, err := m.readerFactory.NewFingerprint(file)
+	if err != nil {
+		if err = file.Close(); err != nil {
+			m.set.Logger.Debug("problem closing file", zap.Error(err))
+		}
+		return nil, nil
+	}
+
+	if fp.Len() == 0 {
+		// Empty file, don't read it until we can compare its fingerprint
+		if err = file.Close(); err != nil {
+			m.set.Logger.Debug("problem closing file", zap.Error(err))
+		}
+		return nil, nil
+	}
+	return fp, file
+}
+
+// stampLastObserved populates LastObservedPath and LastObservedMtime on the
+// reader metadata so a future poll can skip this file via
+// skip_unmodified_files if mtime is unchanged. When haveMtime is
+// false the file is stat'd as a fallback; stat errors here are intentionally
+// swallowed (missing stamps just fall through to the regular open path on the
+// next poll).
+func stampLastObserved(md *reader.Metadata, path string, mtime time.Time, haveMtime bool, file *os.File) {
+	if md == nil {
+		return
+	}
+	md.LastObservedPath = path
+	if haveMtime {
+		md.LastObservedMtime = mtime
+		return
+	}
+	if info, err := file.Stat(); err == nil {
+		md.LastObservedMtime = info.ModTime()
 	}
 }
 
@@ -231,19 +334,78 @@ func (m *Manager) newReader(ctx context.Context, file *os.File, fp *fingerprint.
 				m.set.Logger.Debug(
 					"File has been rotated(truncated)",
 					zap.String("original_path", oldReader.GetFileName()),
-					zap.String("rotated_path", file.Name()))
+					zap.String("rotated_path", file.Name()),
+				)
 			} else {
 				m.set.Logger.Debug(
 					"File has been rotated(moved)",
 					zap.String("original_path", oldReader.GetFileName()),
-					zap.String("rotated_path", file.Name()))
+					zap.String("rotated_path", file.Name()),
+				)
 			}
 		}
-		return m.readerFactory.NewReaderFromMetadata(file, oldReader.Close())
+		// Close old reader and adjust offset if needed.
+		md := oldReader.Close()
+		if info, err := file.Stat(); err == nil && md.Offset > info.Size() {
+			// Stored offset exceeds current file size
+			switch m.onTruncate {
+			case OnTruncateReadWholeFile:
+				m.set.Logger.Debug("Stored offset exceeds current file size. Resetting offset to 0",
+					zap.String("path", file.Name()),
+					zap.Int64("stored_offset", md.Offset),
+					zap.Int64("current_file_size", info.Size()),
+				)
+				md.Offset = 0
+			case OnTruncateReadNew:
+				m.set.Logger.Debug("Stored offset exceeds current file size. Storing new offset",
+					zap.String("path", file.Name()),
+					zap.Int64("stored_offset", md.Offset),
+					zap.Int64("current_file_size", info.Size()),
+					zap.Int64("new_offset", info.Size()),
+				)
+				md.Offset = info.Size()
+			case OnTruncateIgnore:
+				// Keep the old offset - no data will be read until file grows past the original offset
+				m.set.Logger.Debug("Stored offset exceeds current file size. Keeping original offset",
+					zap.String("path", file.Name()),
+					zap.Int64("stored_offset", md.Offset),
+					zap.Int64("current_file_size", info.Size()),
+				)
+			}
+		}
+		return m.readerFactory.NewReaderFromMetadata(file, md)
 	}
 
 	// Check for closed files for match
 	if oldMetadata := m.tracker.GetClosedFile(fp); oldMetadata != nil {
+		// Check if stored offset exceeds current file size
+		if info, statErr := file.Stat(); statErr == nil && oldMetadata.Offset > info.Size() {
+			// Stored offset exceeds current file size
+			switch m.onTruncate {
+			case OnTruncateReadWholeFile:
+				m.set.Logger.Debug("Stored offset exceeds current file size. Resetting offset to 0",
+					zap.String("path", file.Name()),
+					zap.Int64("stored_offset", oldMetadata.Offset),
+					zap.Int64("current_file_size", info.Size()),
+				)
+				oldMetadata.Offset = 0
+			case OnTruncateReadNew:
+				m.set.Logger.Debug("Stored offset exceeds current file size. Storing new offset",
+					zap.String("path", file.Name()),
+					zap.Int64("stored_offset", oldMetadata.Offset),
+					zap.Int64("current_file_size", info.Size()),
+					zap.Int64("new_offset", info.Size()),
+				)
+				oldMetadata.Offset = info.Size()
+			case OnTruncateIgnore:
+				// Keep the old offset - no data will be read until file grows past the original offset
+				m.set.Logger.Debug("Stored offset exceeds current file size. Keeping original offset",
+					zap.String("path", file.Name()),
+					zap.Int64("stored_offset", oldMetadata.Offset),
+					zap.Int64("current_file_size", info.Size()),
+				)
+			}
+		}
 		r, err := m.readerFactory.NewReaderFromMetadata(file, oldMetadata)
 		if err != nil {
 			return nil, err
@@ -252,12 +414,73 @@ func (m *Manager) newReader(ctx context.Context, file *os.File, fp *fingerprint.
 		return r, nil
 	}
 
-	// If we don't match any previously known files, create a new reader from scratch
-	m.set.Logger.Info("Started watching file", zap.String("path", file.Name()))
-	r, err := m.readerFactory.NewReader(file, fp)
-	if err != nil {
-		return nil, err
+	// If no previously known files are matched, readers will be created after matching against the archive.
+	return nil, nil
+}
+
+func (m *Manager) handleUnmatchedFiles(ctx context.Context) {
+	// Notes:
+	// 1. fp[i] is the fingerprint of file[i], and matchedMetadata[i] (if present) is the corresponding metadata retrieved from the archive.
+	// 2. If matchedMetadata[i] is not nil, a match for file[i] was found in the archive — use this metadata to create the reader.
+	//    If matchedMetadata[i] is nil, no match was found — create a new reader from scratch.
+	files, fps, matchedMetadata := m.tracker.LookupArchive(ctx)
+
+	for i, md := range matchedMetadata {
+		file := files[i]
+		fp := fps[i]
+
+		var reader *reader.Reader
+		var err error
+
+		if md != nil {
+			// Check if stored offset exceeds current file size
+			if info, statErr := file.Stat(); statErr == nil && md.Offset > info.Size() {
+				// Stored offset exceeds current file size
+				switch m.onTruncate {
+				case OnTruncateReadWholeFile:
+					m.set.Logger.Debug("Stored offset exceeds current file size. Resetting offset to 0",
+						zap.String("path", file.Name()),
+						zap.Int64("stored_offset", md.Offset),
+						zap.Int64("current_file_size", info.Size()),
+					)
+					md.Offset = 0
+				case OnTruncateReadNew:
+					m.set.Logger.Debug("Stored offset exceeds current file size. Storing new offset",
+						zap.String("path", file.Name()),
+						zap.Int64("stored_offset", md.Offset),
+						zap.Int64("current_file_size", info.Size()),
+						zap.Int64("new_offset", info.Size()),
+					)
+					md.Offset = info.Size()
+				case OnTruncateIgnore:
+					// Keep the old offset - no data will be read until file grows past the original offset
+					m.set.Logger.Debug("Stored offset exceeds current file size. Keeping original offset",
+						zap.String("path", file.Name()),
+						zap.Int64("stored_offset", md.Offset),
+						zap.Int64("current_file_size", info.Size()),
+					)
+				}
+			}
+			reader, err = m.readerFactory.NewReaderFromMetadata(file, md)
+			if m.tracker.Name() != tracker.NoStateTracker {
+				m.set.Logger.Info("File found in archive. Started watching file again", zap.String("path", file.Name()))
+			}
+		} else {
+			if m.tracker.Name() != tracker.NoStateTracker {
+				m.set.Logger.Info("Started watching file", zap.String("path", file.Name()))
+			}
+			reader, err = m.readerFactory.NewReader(file, fp)
+		}
+
+		if err != nil {
+			m.set.Logger.Error("Failed to create reader", zap.Error(err))
+			continue
+		}
+
+		if m.skipUnmodifiedFiles {
+			stampLastObserved(reader.Metadata, file.Name(), time.Time{}, false, file)
+		}
+		m.telemetryBuilder.FileconsumerOpenFiles.Add(ctx, 1)
+		m.tracker.Add(reader)
 	}
-	m.telemetryBuilder.FileconsumerOpenFiles.Add(ctx, 1)
-	return r, nil
 }

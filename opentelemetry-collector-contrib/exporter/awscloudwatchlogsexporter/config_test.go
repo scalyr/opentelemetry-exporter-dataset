@@ -9,11 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"go.uber.org/multierr"
@@ -43,11 +45,12 @@ func TestLoadConfig(t *testing.T) {
 				LogStreamName:      "testing",
 				Endpoint:           "",
 				AWSSessionSettings: awsutil.CreateDefaultSessionConfig(),
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:      true,
-					NumConsumers: 1,
-					QueueSize:    exporterhelper.NewDefaultQueueSettings().QueueSize,
-				},
+				QueueSettings: configoptional.Some(func() exporterhelper.QueueBatchConfig {
+					queue := exporterhelper.NewDefaultQueueConfig()
+					queue.NumConsumers = 1
+					queue.Batch = configoptional.Some(*queue.Batch.GetOrInsertDefault())
+					return queue
+				}()),
 			},
 		},
 		{
@@ -64,20 +67,22 @@ func TestLoadConfig(t *testing.T) {
 				AWSSessionSettings: awsutil.CreateDefaultSessionConfig(),
 				LogGroupName:       "test-2",
 				LogStreamName:      "testing",
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:      true,
-					NumConsumers: 1,
-					QueueSize:    2,
-				},
+				QueueSettings: configoptional.Some(func() exporterhelper.QueueBatchConfig {
+					queue := exporterhelper.NewDefaultQueueConfig()
+					queue.NumConsumers = 1
+					queue.Batch = configoptional.Some(*queue.Batch.GetOrInsertDefault())
+					queue.QueueSize = 2
+					return queue
+				}()),
 			},
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "invalid_queue_size"),
-			errorMessage: "queue size must be positive",
+			errorMessage: "queue_size",
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "invalid_num_consumers"),
-			errorMessage: "number of queue consumers must be positive",
+			errorMessage: "num_consumers",
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "invalid_required_field_stream"),
@@ -99,11 +104,11 @@ func TestLoadConfig(t *testing.T) {
 			err = sub.Unmarshal(cfg)
 
 			if tt.expected == nil {
-				err = multierr.Append(err, component.ValidateConfig(cfg))
+				err = multierr.Append(err, confmap.Validate(cfg))
 				assert.ErrorContains(t, err, tt.errorMessage)
 				return
 			}
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}
@@ -118,14 +123,12 @@ func TestRetentionValidateCorrect(t *testing.T) {
 		Endpoint:           "",
 		LogRetention:       365,
 		AWSSessionSettings: awsutil.CreateDefaultSessionConfig(),
-		QueueSettings: exporterhelper.QueueSettings{
-			Enabled:      true,
+		QueueSettings: configoptional.Some(exporterhelper.QueueBatchConfig{
 			NumConsumers: 1,
-			QueueSize:    exporterhelper.NewDefaultQueueSettings().QueueSize,
-		},
+			QueueSize:    1000,
+		}),
 	}
-	assert.NoError(t, component.ValidateConfig(cfg))
-
+	assert.NoError(t, confmap.Validate(cfg))
 }
 
 func TestRetentionValidateWrong(t *testing.T) {
@@ -137,13 +140,44 @@ func TestRetentionValidateWrong(t *testing.T) {
 		Endpoint:           "",
 		LogRetention:       366,
 		AWSSessionSettings: awsutil.CreateDefaultSessionConfig(),
-		QueueSettings: exporterhelper.QueueSettings{
-			Enabled:   true,
-			QueueSize: exporterhelper.NewDefaultQueueSettings().QueueSize,
-		},
+		QueueSettings: configoptional.Some(exporterhelper.QueueBatchConfig{
+			QueueSize: 1000,
+		}),
 	}
-	assert.Error(t, component.ValidateConfig(wrongcfg))
+	assert.Error(t, confmap.Validate(wrongcfg))
+}
 
+func TestMaxEventPayloadBytesValidate(t *testing.T) {
+	defaultBackOffConfig := configretry.NewDefaultBackOffConfig()
+	base := func(maxBytes int) *Config {
+		return &Config{
+			BackOffConfig:        defaultBackOffConfig,
+			LogGroupName:         "test-1",
+			LogStreamName:        "testing",
+			AWSSessionSettings:   awsutil.CreateDefaultSessionConfig(),
+			MaxEventPayloadBytes: maxBytes,
+			QueueSettings: configoptional.Some(exporterhelper.QueueBatchConfig{
+				NumConsumers: 1,
+				QueueSize:    1000,
+			}),
+		}
+	}
+
+	t.Run("zero is allowed (means use default)", func(t *testing.T) {
+		assert.NoError(t, confmap.Validate(base(0)))
+	})
+	t.Run("256 KiB is allowed", func(t *testing.T) {
+		assert.NoError(t, confmap.Validate(base(1024*256)))
+	})
+	t.Run("1 MiB is allowed (post 2025-04-02 service limit)", func(t *testing.T) {
+		assert.NoError(t, confmap.Validate(base(1024*1024)))
+	})
+	t.Run("below minimum is rejected", func(t *testing.T) {
+		assert.Error(t, confmap.Validate(base(10)))
+	})
+	t.Run("above 1 MiB is rejected", func(t *testing.T) {
+		assert.Error(t, confmap.Validate(base(1024*1024+1)))
+	})
 }
 
 func TestValidateTags(t *testing.T) {
@@ -156,20 +190,20 @@ func TestValidateTags(t *testing.T) {
 	tooLongValue := strings.Repeat("a", 257)
 
 	// Create a map with no items and then one with too many items for testing
-	emptyMap := make(map[string]*string)
-	bigMap := make(map[string]*string)
-	for i := 0; i < 51; i++ {
-		bigMap[strconv.Itoa(i)] = &basicValue
+	emptyMap := make(map[string]string)
+	bigMap := make(map[string]string)
+	for i := range 51 {
+		bigMap[strconv.Itoa(i)] = basicValue
 	}
 
 	tests := []struct {
 		id           component.ID
-		tags         map[string]*string
+		tags         map[string]string
 		errorMessage string
 	}{
 		{
 			id:   component.NewIDWithName(metadata.Type, "validate-correct"),
-			tags: map[string]*string{"basicKey": &basicValue},
+			tags: map[string]string{"basicKey": basicValue},
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "too-little-tags"),
@@ -183,32 +217,32 @@ func TestValidateTags(t *testing.T) {
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "wrong-key-regex"),
-			tags:         map[string]*string{"***": &basicValue},
+			tags:         map[string]string{"***": basicValue},
 			errorMessage: "key - *** does not follow the regex pattern" + `^([\p{L}\p{Z}\p{N}_.:/=+\-@]+)$`,
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "wrong-value-regex"),
-			tags:         map[string]*string{"basicKey": &wrongRegexValue},
+			tags:         map[string]string{"basicKey": wrongRegexValue},
 			errorMessage: "value - " + wrongRegexValue + " does not follow the regex pattern" + `^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$`,
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "key-too-short"),
-			tags:         map[string]*string{"": &basicValue},
+			tags:         map[string]string{"": basicValue},
 			errorMessage: "key -  has an invalid length. Please use keys with a length of 1 to 128 characters",
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "key-too-long"),
-			tags:         map[string]*string{strings.Repeat("a", 129): &basicValue},
+			tags:         map[string]string{strings.Repeat("a", 129): basicValue},
 			errorMessage: "key - " + strings.Repeat("a", 129) + " has an invalid length. Please use keys with a length of 1 to 128 characters",
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "value-too-short"),
-			tags:         map[string]*string{"basicKey": &emptyValue},
+			tags:         map[string]string{"basicKey": emptyValue},
 			errorMessage: "value - " + emptyValue + " has an invalid length. Please use values with a length of 1 to 256 characters",
 		},
 		{
 			id:           component.NewIDWithName(metadata.Type, "value-too-long"),
-			tags:         map[string]*string{"basicKey": &tooLongValue},
+			tags:         map[string]string{"basicKey": tooLongValue},
 			errorMessage: "value - " + tooLongValue + " has an invalid length. Please use values with a length of 1 to 256 characters",
 		},
 	}
@@ -221,17 +255,16 @@ func TestValidateTags(t *testing.T) {
 				Endpoint:           "",
 				Tags:               tt.tags,
 				AWSSessionSettings: awsutil.CreateDefaultSessionConfig(),
-				QueueSettings: exporterhelper.QueueSettings{
-					Enabled:      true,
+				QueueSettings: configoptional.Some(exporterhelper.QueueBatchConfig{
 					NumConsumers: 1,
-					QueueSize:    exporterhelper.NewDefaultQueueSettings().QueueSize,
-				},
+					QueueSize:    1000,
+				}),
 			}
 			if tt.errorMessage != "" {
-				assert.EqualError(t, component.ValidateConfig(cfg), tt.errorMessage)
+				assert.ErrorContains(t, confmap.Validate(cfg), tt.errorMessage)
 				return
 			}
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 		})
 	}
 }

@@ -1,12 +1,20 @@
-type: filelog
+display_name: File Log Receiver
+type: file_log
+deprecated_type: filelog
+
+description: |
+  This receiver tails and parses logs from files.
 
 status:
   class: receiver
   stability:
     beta: [logs]
-  distributions: [contrib]
+  distributions: [core, contrib, k8s]
+  warnings: [Statefulness]
   codeowners:
-    active: [djaglowski]
+    active: [andrzej-stencel, paulojmdias, VihasMakwana, braydonk]
+    emeritus: [djaglowski]
+    seeking_new: true
 
 tests:
   config:

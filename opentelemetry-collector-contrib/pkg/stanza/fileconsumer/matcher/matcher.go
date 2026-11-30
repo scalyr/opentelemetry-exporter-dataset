@@ -9,8 +9,9 @@ import (
 	"regexp"
 	"time"
 
-	"go.opentelemetry.io/collector/featuregate"
+	"go.uber.org/multierr"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/matcher/internal/filter"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/matcher/internal/finder"
 )
@@ -22,16 +23,10 @@ const (
 	sortTypeMtime        = "mtime"
 )
 
-const (
-	defaultOrderingCriteriaTopN = 1
-)
-
-var mtimeSortTypeFeatureGate = featuregate.GlobalRegistry().MustRegister(
-	"filelog.mtimeSortType",
-	featuregate.StageAlpha,
-	featuregate.WithRegisterDescription("When enabled, allows usage of `ordering_criteria.mode` = `mtime`."),
-	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/27812"),
-)
+// legacyDefaultTopN is the historical default applied to top_n when sort_by is
+// configured but top_n is unset (or zero) and the filelog.requireExplicitTopN
+// feature gate is disabled.
+const legacyDefaultTopN = 1
 
 type Criteria struct {
 	Include []string `mapstructure:"include,omitempty"`
@@ -44,9 +39,14 @@ type Criteria struct {
 }
 
 type OrderingCriteria struct {
-	Regex  string `mapstructure:"regex,omitempty"`
-	TopN   int    `mapstructure:"top_n,omitempty"`
-	SortBy []Sort `mapstructure:"sort_by,omitempty"`
+	Regex string `mapstructure:"regex,omitempty"`
+	// TopN uses a pointer so the matcher can distinguish between "unset" and
+	// "explicitly zero". When sort_by is configured, top_n must be set
+	// explicitly: zero means "match all files" and a positive value caps the
+	// match count.
+	TopN    *int   `mapstructure:"top_n,omitempty"`
+	SortBy  []Sort `mapstructure:"sort_by,omitempty"`
+	GroupBy string `mapstructure:"group_by,omitempty"`
 }
 
 type Sort struct {
@@ -61,7 +61,7 @@ type Sort struct {
 
 func New(c Criteria) (*Matcher, error) {
 	if len(c.Include) == 0 {
-		return nil, fmt.Errorf("'include' must be specified")
+		return nil, errors.New("'include' must be specified")
 	}
 
 	if err := finder.Validate(c.Include); err != nil {
@@ -80,26 +80,29 @@ func New(c Criteria) (*Matcher, error) {
 		m.filterOpts = append(m.filterOpts, filter.ExcludeOlderThan(c.ExcludeOlderThan))
 	}
 
+	if c.OrderingCriteria.GroupBy != "" {
+		r, err := regexp.Compile(c.OrderingCriteria.GroupBy)
+		if err != nil {
+			return nil, fmt.Errorf("compile group_by regex: %w", err)
+		}
+		m.groupBy = r
+	}
+
 	if len(c.OrderingCriteria.SortBy) == 0 {
 		return m, nil
 	}
 
-	if c.OrderingCriteria.TopN < 0 {
-		return nil, fmt.Errorf("'top_n' must be a positive integer")
+	if err := resolveTopN(&c.OrderingCriteria); err != nil {
+		return nil, err
 	}
 
-	if c.OrderingCriteria.TopN == 0 {
-		c.OrderingCriteria.TopN = defaultOrderingCriteriaTopN
-	}
-
-	var regex *regexp.Regexp
 	if orderingCriteriaNeedsRegex(c.OrderingCriteria.SortBy) {
 		if c.OrderingCriteria.Regex == "" {
-			return nil, fmt.Errorf("'regex' must be specified when 'sort_by' is specified")
+			return nil, errors.New("'regex' must be specified when 'sort_by' is specified")
 		}
 
 		var err error
-		regex, err = regexp.Compile(c.OrderingCriteria.Regex)
+		regex, err := regexp.Compile(c.OrderingCriteria.Regex)
 		if err != nil {
 			return nil, fmt.Errorf("compile regex: %w", err)
 		}
@@ -128,18 +131,45 @@ func New(c Criteria) (*Matcher, error) {
 			}
 			m.filterOpts = append(m.filterOpts, f)
 		case sortTypeMtime:
-			if !mtimeSortTypeFeatureGate.IsEnabled() {
-				return nil, fmt.Errorf("the %q feature gate must be enabled to use %q sort type", mtimeSortTypeFeatureGate.ID(), sortTypeMtime)
+			if !metadata.FilelogMtimeSortTypeFeatureGate.IsEnabled() {
+				return nil, fmt.Errorf("the %q feature gate must be enabled to use %q sort type", metadata.FilelogMtimeSortTypeFeatureGate.ID(), sortTypeMtime)
 			}
 			m.filterOpts = append(m.filterOpts, filter.SortMtime(sc.Ascending))
 		default:
-			return nil, fmt.Errorf("'sort_type' must be specified")
+			return nil, errors.New("'sort_type' must be specified")
 		}
 	}
 
-	m.filterOpts = append(m.filterOpts, filter.TopNOption(c.OrderingCriteria.TopN))
+	if c.OrderingCriteria.TopN != nil && *c.OrderingCriteria.TopN > 0 {
+		m.filterOpts = append(m.filterOpts, filter.TopNOption(*c.OrderingCriteria.TopN))
+	}
 
 	return m, nil
+}
+
+// resolveTopN validates and normalizes the top_n setting. Callers must only
+// invoke this when len(c.SortBy) > 0.
+//
+// A negative top_n is always rejected, and zero always means "match all files"
+// (a positive value caps the match count). These apply regardless of any
+// feature gate.
+//
+// The one gated behavior is how an unset top_n is treated. With the
+// filelog.requireExplicitTopN gate enabled, an unset top_n is a config error,
+// forcing the choice to be explicit. With the gate disabled (the default), an
+// unset top_n falls back to the legacy default of 1.
+func resolveTopN(c *OrderingCriteria) error {
+	if c.TopN != nil && *c.TopN < 0 {
+		return errors.New("'top_n' must not be negative")
+	}
+	if c.TopN == nil {
+		if metadata.FilelogRequireExplicitTopNFeatureGate.IsEnabled() {
+			return errors.New("'top_n' must be set explicitly when 'ordering_criteria.sort_by' is configured (use 0 to match all files)")
+		}
+		legacy := legacyDefaultTopN
+		c.TopN = &legacy
+	}
+	return nil
 }
 
 // orderingCriteriaNeedsRegex returns true if any of the sort options require a regex to be set.
@@ -158,25 +188,42 @@ type Matcher struct {
 	exclude    []string
 	regex      *regexp.Regexp
 	filterOpts []filter.Option
+	groupBy    *regexp.Regexp
 }
 
 // MatchFiles gets a list of paths given an array of glob patterns to include and exclude
 func (m Matcher) MatchFiles() ([]string, error) {
 	var errs error
 	files, err := finder.FindFiles(m.include, m.exclude)
-	if err != nil {
-		errs = errors.Join(errs, err)
-	}
+	errs = multierr.Append(errs, err)
 	if len(files) == 0 {
-		return files, errors.Join(fmt.Errorf("no files match the configured criteria"), errs)
+		return files, multierr.Append(errors.New("no files match the configured criteria"), errs)
 	}
 	if len(m.filterOpts) == 0 {
 		return files, errs
 	}
 
-	result, err := filter.Filter(files, m.regex, m.filterOpts...)
-	if len(result) == 0 {
-		return result, errors.Join(err, errs)
+	groups := make(map[string][]string)
+	if m.groupBy != nil {
+		for _, f := range files {
+			matches := m.groupBy.FindStringSubmatch(f)
+			if len(matches) > 1 {
+				group := matches[1]
+				groups[group] = append(groups[group], f)
+			}
+		}
+	} else {
+		groups["1"] = files
 	}
+
+	var result []string
+	for _, groupedFiles := range groups {
+		groupResult, err := filter.Filter(groupedFiles, m.regex, m.filterOpts...)
+		if len(groupResult) == 0 {
+			return groupResult, multierr.Append(err, errs)
+		}
+		result = append(result, groupResult...)
+	}
+
 	return result, errs
 }

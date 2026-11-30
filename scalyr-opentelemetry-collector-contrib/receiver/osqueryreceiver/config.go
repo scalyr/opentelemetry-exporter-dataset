@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 )
 
 const (
@@ -26,9 +26,9 @@ func createDefaultConfig() component.Config {
 }
 
 type Config struct {
-	scraperhelper.ControllerConfig `mapstructure:",squash"`
-	ExtensionsSocket               string   `mapstructure:"extensions_socket"`
-	Queries                        []string `mapstructure:"queries"`
+	ControllerConfig scraperhelper.ControllerConfig `mapstructure:",squash"`
+	ExtensionsSocket string                         `mapstructure:"extensions_socket"`
+	Queries          []string                       `mapstructure:"queries"`
 }
 
 func (c Config) Validate() error {

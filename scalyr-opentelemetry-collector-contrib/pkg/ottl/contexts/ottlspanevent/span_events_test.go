@@ -4,25 +4,29 @@
 package ottlspanevent
 
 import (
-	"context"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/ottltest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/cachetest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/ctxresource"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/ctxscope"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/ctxspan"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/ctxspanevent"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/pathtest"
 )
 
-var (
-	spanID2 = [8]byte{8, 7, 6, 5, 4, 3, 2, 1}
-)
+var spanID2 = [8]byte{8, 7, 6, 5, 4, 3, 2, 1}
 
 func Test_newPathGetSetter(t *testing.T) {
-	refSpanEvent, refSpan, refIS, refResource := createTelemetry()
+	_, _, _, refSpanEvent := createTelemetry()
 
 	newAttrs := pcommon.NewMap()
 	newAttrs.PutStr("hello", "world")
@@ -49,170 +53,171 @@ func Test_newPathGetSetter(t *testing.T) {
 	newMap["k2"] = newMap2
 
 	tests := []struct {
-		name     string
-		path     ottl.Path[TransformContext]
-		orig     any
-		newVal   any
-		modified func(spanEvent ptrace.SpanEvent, span ptrace.Span, il pcommon.InstrumentationScope, resource pcommon.Resource, cache pcommon.Map)
+		name              string
+		path              ottl.Path[*TransformContext]
+		orig              any
+		newVal            any
+		expectSetterError bool
+		modified          func(spanEvent ptrace.SpanEvent, cache pcommon.Map)
 	}{
 		{
 			name: "span event time",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "time",
 			},
 			orig:   time.Date(1970, 1, 1, 0, 0, 0, 100000000, time.UTC),
 			newVal: time.Date(1970, 1, 1, 0, 0, 0, 200000000, time.UTC),
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(200)))
 			},
 		},
 		{
 			name: "cache",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "cache",
 			},
 			orig:   pcommon.NewMap(),
 			newVal: newCache,
-			modified: func(_ ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, cache pcommon.Map) {
+			modified: func(_ ptrace.SpanEvent, cache pcommon.Map) {
 				newCache.CopyTo(cache)
 			},
 		},
 		{
 			name: "cache access",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "cache",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("temp"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("temp"),
 					},
 				},
 			},
 			orig:   nil,
 			newVal: "new value",
-			modified: func(_ ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, cache pcommon.Map) {
+			modified: func(_ ptrace.SpanEvent, cache pcommon.Map) {
 				cache.PutStr("temp", "new value")
 			},
 		},
 		{
 			name: "name",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "name",
 			},
 			orig:   "bear",
 			newVal: "cat",
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.SetName("cat")
 			},
 		},
 		{
 			name: "time_unix_nano",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "time_unix_nano",
 			},
 			orig:   int64(100_000_000),
 			newVal: int64(200_000_000),
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(200)))
 			},
 		},
 		{
 			name: "attributes",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
 			},
 			orig:   refSpanEvent.Attributes(),
 			newVal: newAttrs,
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				newAttrs.CopyTo(spanEvent.Attributes())
 			},
 		},
 		{
 			name: "attributes string",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("str"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("str"),
 					},
 				},
 			},
 			orig:   "val",
 			newVal: "newVal",
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutStr("str", "newVal")
 			},
 		},
 		{
 			name: "attributes bool",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("bool"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("bool"),
 					},
 				},
 			},
 			orig:   true,
 			newVal: false,
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutBool("bool", false)
 			},
 		},
 		{
 			name: "attributes int",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("int"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("int"),
 					},
 				},
 			},
 			orig:   int64(10),
 			newVal: int64(20),
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutInt("int", 20)
 			},
 		},
 		{
 			name: "attributes float",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("double"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("double"),
 					},
 				},
 			},
 			orig:   float64(1.2),
 			newVal: float64(2.4),
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutDouble("double", 2.4)
 			},
 		},
 		{
 			name: "attributes bytes",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("bytes"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("bytes"),
 					},
 				},
 			},
 			orig:   []byte{1, 3, 2},
 			newVal: []byte{2, 3, 4},
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutEmptyBytes("bytes").FromRaw([]byte{2, 3, 4})
 			},
 		},
 		{
 			name: "attributes array string",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_str"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_str"),
 					},
 				},
 			},
@@ -221,17 +226,17 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Slice()
 			}(),
 			newVal: []string{"new"},
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutEmptySlice("arr_str").AppendEmpty().SetStr("new")
 			},
 		},
 		{
 			name: "attributes array bool",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_bool"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_bool"),
 					},
 				},
 			},
@@ -240,17 +245,17 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Slice()
 			}(),
 			newVal: []bool{false},
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutEmptySlice("arr_bool").AppendEmpty().SetBool(false)
 			},
 		},
 		{
 			name: "attributes array int",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_int"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_int"),
 					},
 				},
 			},
@@ -259,17 +264,17 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Slice()
 			}(),
 			newVal: []int64{20},
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutEmptySlice("arr_int").AppendEmpty().SetInt(20)
 			},
 		},
 		{
 			name: "attributes array float",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_float"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_float"),
 					},
 				},
 			},
@@ -278,17 +283,17 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Slice()
 			}(),
 			newVal: []float64{2.0},
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutEmptySlice("arr_float").AppendEmpty().SetDouble(2.0)
 			},
 		},
 		{
 			name: "attributes array bytes",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_bytes"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_bytes"),
 					},
 				},
 			},
@@ -297,17 +302,17 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Slice()
 			}(),
 			newVal: [][]byte{{9, 6, 4}},
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutEmptySlice("arr_bytes").AppendEmpty().SetEmptyBytes().FromRaw([]byte{9, 6, 4})
 			},
 		},
 		{
 			name: "attributes pcommon.Map",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("pMap"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("pMap"),
 					},
 				},
 			},
@@ -316,7 +321,7 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Map()
 			}(),
 			newVal: newPMap,
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				m := spanEvent.Attributes().PutEmptyMap("pMap")
 				m2 := m.PutEmptyMap("k2")
 				m2.PutStr("k1", "string")
@@ -324,11 +329,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes map[string]any",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("map"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("map"),
 					},
 				},
 			},
@@ -337,7 +342,7 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Map()
 			}(),
 			newVal: newMap,
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				m := spanEvent.Attributes().PutEmptyMap("map")
 				m2 := m.PutEmptyMap("k2")
 				m2.PutStr("k1", "string")
@@ -345,17 +350,17 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes nested",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("slice"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("slice"),
 					},
-					&internal.TestKey[TransformContext]{
-						I: ottltest.Intp(0),
+					&pathtest.Key[*TransformContext]{
+						I: new(int64(0)),
 					},
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("map"),
+					&pathtest.Key[*TransformContext]{
+						S: new("map"),
 					},
 				},
 			},
@@ -365,23 +370,23 @@ func Test_newPathGetSetter(t *testing.T) {
 				return val.Str()
 			}(),
 			newVal: "new",
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.Attributes().PutEmptySlice("slice").AppendEmpty().SetEmptyMap().PutStr("map", "new")
 			},
 		},
 		{
 			name: "attributes nested new values",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("new"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("new"),
 					},
-					&internal.TestKey[TransformContext]{
-						I: ottltest.Intp(2),
+					&pathtest.Key[*TransformContext]{
+						I: new(int64(2)),
 					},
-					&internal.TestKey[TransformContext]{
-						I: ottltest.Intp(0),
+					&pathtest.Key[*TransformContext]{
+						I: new(int64(0)),
 					},
 				},
 			},
@@ -389,7 +394,7 @@ func Test_newPathGetSetter(t *testing.T) {
 				return nil
 			}(),
 			newVal: "new",
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				s := spanEvent.Attributes().PutEmptySlice("new")
 				s.AppendEmpty()
 				s.AppendEmpty()
@@ -398,80 +403,247 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "dropped_attributes_count",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "dropped_attributes_count",
 			},
 			orig:   int64(10),
 			newVal: int64(20),
-			modified: func(spanEvent ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
+			modified: func(spanEvent ptrace.SpanEvent, _ pcommon.Map) {
 				spanEvent.SetDroppedAttributesCount(20)
 			},
 		},
 		{
-			name: "instrumentation_scope",
-			path: &internal.TestPath[TransformContext]{
-				N: "instrumentation_scope",
+			name: "event_index",
+			path: &pathtest.Path[*TransformContext]{
+				N: "event_index",
 			},
-			orig:   refIS,
-			newVal: pcommon.NewInstrumentationScope(),
-			modified: func(_ ptrace.SpanEvent, _ ptrace.Span, il pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
-				pcommon.NewInstrumentationScope().CopyTo(il)
-			},
+			orig:              int64(1),
+			newVal:            int64(1),
+			expectSetterError: true,
 		},
-		{
-			name: "resource",
-			path: &internal.TestPath[TransformContext]{
-				N: "resource",
-			},
-			orig:   refResource,
-			newVal: pcommon.NewResource(),
-			modified: func(_ ptrace.SpanEvent, _ ptrace.Span, _ pcommon.InstrumentationScope, resource pcommon.Resource, _ pcommon.Map) {
-				pcommon.NewResource().CopyTo(resource)
-			},
-		},
-		{
-			name: "span",
-			path: &internal.TestPath[TransformContext]{
-				N: "span",
-			},
-			orig:   refSpan,
-			newVal: ptrace.NewSpan(),
-			modified: func(_ ptrace.SpanEvent, span ptrace.Span, _ pcommon.InstrumentationScope, _ pcommon.Resource, _ pcommon.Map) {
-				ptrace.NewSpan().CopyTo(span)
-			},
-		},
+	}
+	// Copy all tests cases and sets the path.Context value to the generated ones.
+	// It ensures all exiting field access also work when the path context is set.
+	for _, tt := range slices.Clone(tests) {
+		testWithContext := tt
+		testWithContext.name = "with_path_context:" + tt.name
+		pathWithContext := *tt.path.(*pathtest.Path[*TransformContext])
+		pathWithContext.C = ctxspanevent.Name
+		testWithContext.path = ottl.Path[*TransformContext](&pathWithContext)
+		tests = append(tests, testWithContext)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pep := pathExpressionParser{}
-			accessor, err := pep.parsePath(tt.path)
-			assert.NoError(t, err)
+			testCache := pcommon.NewMap()
+			cacheGetter := func(*TransformContext) pcommon.Map {
+				return testCache
+			}
 
-			spanEvent, span, il, resource := createTelemetry()
+			accessor, err := pathExpressionParser(cacheGetter)(tt.path)
+			require.NoError(t, err)
 
-			tCtx := NewTransformContext(spanEvent, span, il, resource, ptrace.NewScopeSpans(), ptrace.NewResourceSpans())
+			rs, ss, span, spanEvent := createTelemetry()
 
-			got, err := accessor.Get(context.Background(), tCtx)
-			assert.NoError(t, err)
+			tCtx := NewTransformContext(rs, ss, span, spanEvent, WithEventIndex(1))
+			defer tCtx.Close()
+
+			got, err := accessor.Get(t.Context(), tCtx)
+			require.NoError(t, err)
 			assert.Equal(t, tt.orig, got)
 
-			err = accessor.Set(context.Background(), tCtx, tt.newVal)
-			assert.NoError(t, err)
+			err = accessor.Set(t.Context(), tCtx, tt.newVal)
+			if tt.expectSetterError {
+				assert.Error(t, err)
+				// A read-only setter (e.g. event_index) must also reject a nil value.
+				assert.Error(t, accessor.Set(t.Context(), tCtx, nil))
+				return
+			}
+			require.NoError(t, err)
 
-			exSpanEvent, exSpan, exIl, exRes := createTelemetry()
+			exRS, _, _, exSpanEvent := createTelemetry()
 			exCache := pcommon.NewMap()
-			tt.modified(exSpanEvent, exSpan, exIl, exRes, exCache)
+			tt.modified(exSpanEvent, exCache)
 
-			assert.Equal(t, exSpan, span)
-			assert.Equal(t, exIl, il)
-			assert.Equal(t, exRes, resource)
-			assert.Equal(t, exCache, tCtx.getCache())
+			assert.Equal(t, exRS, rs)
+			assert.Equal(t, exCache, testCache)
 		})
 	}
 }
 
-func createTelemetry() (ptrace.SpanEvent, ptrace.Span, pcommon.InstrumentationScope, pcommon.Resource) {
-	spanEvent := ptrace.NewSpanEvent()
+func Test_newPathGetSetter_higherContextPath(t *testing.T) {
+	rs := ptrace.NewResourceSpans()
+	rs.Resource().Attributes().PutStr("foo", "bar")
+
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().SetName("scope")
+
+	span := ss.Spans().AppendEmpty()
+	span.SetName("span")
+
+	ctx := NewTransformContext(rs, ss, span, ptrace.NewSpanEvent())
+	defer ctx.Close()
+
+	tests := []struct {
+		name     string
+		path     ottl.Path[*TransformContext]
+		expected any
+	}{
+		{
+			name: "resource",
+			path: &pathtest.Path[*TransformContext]{C: "", N: "resource", NextPath: &pathtest.Path[*TransformContext]{
+				N: "attributes",
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("foo"),
+					},
+				},
+			}},
+			expected: "bar",
+		},
+		{
+			name: "resource with context",
+			path: &pathtest.Path[*TransformContext]{C: "resource", N: "attributes", KeySlice: []ottl.Key[*TransformContext]{
+				&pathtest.Key[*TransformContext]{
+					S: new("foo"),
+				},
+			}},
+			expected: "bar",
+		},
+		{
+			name:     "instrumentation_scope",
+			path:     &pathtest.Path[*TransformContext]{N: "instrumentation_scope", NextPath: &pathtest.Path[*TransformContext]{N: "name"}},
+			expected: "scope",
+		},
+		{
+			name:     "instrumentation_scope with context",
+			path:     &pathtest.Path[*TransformContext]{C: "instrumentation_scope", N: "name"},
+			expected: "scope",
+		},
+		{
+			name:     "scope",
+			path:     &pathtest.Path[*TransformContext]{N: "scope", NextPath: &pathtest.Path[*TransformContext]{N: "name"}},
+			expected: "scope",
+		},
+		{
+			name:     "scope with context",
+			path:     &pathtest.Path[*TransformContext]{C: "scope", N: "name"},
+			expected: "scope",
+		},
+		{
+			name:     "span",
+			path:     &pathtest.Path[*TransformContext]{N: "span", NextPath: &pathtest.Path[*TransformContext]{N: "name"}},
+			expected: span.Name(),
+		},
+		{
+			name:     "span with context",
+			path:     &pathtest.Path[*TransformContext]{C: "span", N: "name"},
+			expected: span.Name(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accessor, err := pathExpressionParser(getCache)(tt.path)
+			require.NoError(t, err)
+
+			got, err := accessor.Get(t.Context(), ctx)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func Test_setAndGetEventIndex(t *testing.T) {
+	tests := []struct {
+		name             string
+		setEventIndex    bool
+		eventIndexValue  int64
+		expected         any
+		expectedErrorMsg string
+	}{
+		{
+			name:            "event index set",
+			setEventIndex:   true,
+			eventIndexValue: 1,
+			expected:        int64(1),
+		},
+		{
+			name:             "invalid value for event index",
+			setEventIndex:    true,
+			eventIndexValue:  -1,
+			expectedErrorMsg: "found invalid value for 'event_index'",
+		},
+		{
+			name:             "no value for event index",
+			setEventIndex:    false,
+			expectedErrorMsg: "no 'event_index' property has been set",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rs, ss, span, spanEvent := createTelemetry()
+
+			var tCtx *TransformContext
+			if tt.setEventIndex {
+				tCtx = NewTransformContext(rs, ss, span, spanEvent, WithEventIndex(tt.eventIndexValue))
+			} else {
+				tCtx = NewTransformContext(rs, ss, span, spanEvent)
+			}
+			defer tCtx.Close()
+
+			accessor, err := pathExpressionParser(getCache)(&pathtest.Path[*TransformContext]{
+				N: "event_index",
+			})
+			require.NoError(t, err)
+
+			got, err := accessor.Get(t.Context(), tCtx)
+			if tt.expectedErrorMsg != "" {
+				assert.Error(t, err)
+				assert.ErrorContains(t, err, tt.expectedErrorMsg)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestHigherContextCacheAccessError(t *testing.T) {
+	higherContexts := []string{
+		ctxresource.Name,
+		ctxscope.Name,
+		ctxscope.LegacyName,
+		ctxspan.Name,
+	}
+	for _, higherContext := range higherContexts {
+		t.Run(higherContext, func(t *testing.T) {
+			path := &pathtest.Path[*TransformContext]{
+				N: "cache",
+				C: higherContext,
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("key"),
+					},
+				},
+				FullPath: fmt.Sprintf("%s.cache[key]", higherContext),
+			}
+
+			_, err := pathExpressionParser(getCache)(path)
+			require.Error(t, err)
+			expectError := fmt.Sprintf(`replace "%s.cache[key]" with "spanevent.cache[key]"`, higherContext)
+			require.ErrorContains(t, err, expectError)
+		})
+	}
+}
+
+func createTelemetry() (ptrace.ResourceSpans, ptrace.ScopeSpans, ptrace.Span, ptrace.SpanEvent) {
+	rs := ptrace.NewResourceSpans()
+	ss := rs.ScopeSpans().AppendEmpty()
+	span := ss.Spans().AppendEmpty()
+	span.SetName("test")
+
+	spanEvent := span.Events().AppendEmpty()
 
 	spanEvent.SetName("bear")
 	spanEvent.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
@@ -512,17 +684,12 @@ func createTelemetry() (ptrace.SpanEvent, ptrace.Span, pcommon.InstrumentationSc
 	s := spanEvent.Attributes().PutEmptySlice("slice")
 	s.AppendEmpty().SetEmptyMap().PutStr("map", "pass")
 
-	span := ptrace.NewSpan()
-	span.SetName("test")
+	ss.Scope().SetName("library")
+	ss.Scope().SetVersion("version")
 
-	il := pcommon.NewInstrumentationScope()
-	il.SetName("library")
-	il.SetVersion("version")
+	span.Attributes().CopyTo(rs.Resource().Attributes())
 
-	resource := pcommon.NewResource()
-	span.Attributes().CopyTo(resource.Attributes())
-
-	return spanEvent, span, il, resource
+	return rs, ss, span, spanEvent
 }
 
 func Test_ParseEnum(t *testing.T) {
@@ -569,9 +736,9 @@ func Test_ParseEnum(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual, err := parseEnum((*ottl.EnumSymbol)(ottltest.Strp(tt.name)))
-			assert.NoError(t, err)
-			assert.Equal(t, *actual, tt.want)
+			actual, err := parseEnum((*ottl.EnumSymbol)(new(tt.name)))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, *actual)
 		})
 	}
 }
@@ -583,7 +750,7 @@ func Test_ParseEnum_False(t *testing.T) {
 	}{
 		{
 			name:       "unknown enum symbol",
-			enumSymbol: (*ottl.EnumSymbol)(ottltest.Strp("not an enum")),
+			enumSymbol: (*ottl.EnumSymbol)(new("not an enum")),
 		},
 		{
 			name:       "nil enum symbol",
@@ -597,4 +764,21 @@ func Test_ParseEnum_False(t *testing.T) {
 			assert.Nil(t, actual)
 		})
 	}
+}
+
+func Test_WithCache(t *testing.T) {
+	cachetest.TestWithCache(t, cachetest.Context[*TransformContext, TransformContextOption]{
+		Name:                 ContextName,
+		PathExpressionParser: pathExpressionParser(getCache),
+		NewTransformContext: func(options ...TransformContextOption) *TransformContext {
+			return NewTransformContext(ptrace.NewResourceSpans(), ptrace.NewScopeSpans(), ptrace.NewSpan(), ptrace.NewSpanEvent(), options...)
+		},
+		WithCache: WithCache,
+		LocalCache: func(tCtx *TransformContext) pcommon.Map {
+			return tCtx.cache
+		},
+		ExternalCache: func(tCtx *TransformContext) *pcommon.Map {
+			return tCtx.externalCache
+		},
+	})
 }

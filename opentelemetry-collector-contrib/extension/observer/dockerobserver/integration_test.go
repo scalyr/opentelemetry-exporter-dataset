@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -26,7 +27,7 @@ func TestObserverEmitsEndpointsIntegration(t *testing.T) {
 	image := "docker.io/library/nginx"
 	tag := "1.17"
 
-	ctx := context.Background()
+	ctx := t.Context()
 	req := testcontainers.ContainerRequest{
 		Image:        fmt.Sprintf("%s:%s", image, tag),
 		ExposedPorts: []string{"80/tcp"},
@@ -55,14 +56,15 @@ func TestObserverEmitsEndpointsIntegration(t *testing.T) {
 	endpoints := mn.EndpointsMap()
 	found := false
 	for _, e := range endpoints {
-		if e.Details.Env()["image"] == "docker.io/library/nginx" {
-			found = true
-			require.Equal(t, uint16(80), e.Details.Env()["alternate_port"])
-			require.Equal(t, container.GetContainerID(), e.Details.Env()["container_id"])
-			require.Equal(t, image, e.Details.Env()["image"])
-			require.Equal(t, tag, e.Details.Env()["tag"])
-			break
+		if e.Details.Env()["image"] != "docker.io/library/nginx" {
+			continue
 		}
+		found = true
+		require.Equal(t, uint16(80), e.Details.Env()["alternate_port"])
+		require.Equal(t, container.GetContainerID(), e.Details.Env()["container_id"])
+		require.Equal(t, image, e.Details.Env()["image"])
+		require.Equal(t, tag, e.Details.Env()["tag"])
+		break
 	}
 	require.True(t, found, "No nginx container found")
 }
@@ -71,7 +73,7 @@ func TestObserverUpdatesEndpointsIntegration(t *testing.T) {
 	image := "docker.io/library/nginx"
 	tag := "1.17"
 
-	ctx := context.Background()
+	ctx := t.Context()
 	req := testcontainers.ContainerRequest{
 		Image:        fmt.Sprintf("%s:%s", image, tag),
 		ExposedPorts: []string{"80/tcp"},
@@ -108,7 +110,8 @@ func TestObserverUpdatesEndpointsIntegration(t *testing.T) {
 	tcDockerClient, err := testcontainers.NewDockerClientWithOpts(ctx)
 	require.NoError(t, err)
 
-	require.NoError(t, tcDockerClient.ContainerRename(context.Background(), container.GetContainerID(), "nginx-updated"))
+	_, err = tcDockerClient.ContainerRename(t.Context(), container.GetContainerID(), client.ContainerRenameOptions{NewName: "nginx-updated"})
+	require.NoError(t, err)
 
 	require.Eventually(t, func() bool { return mn.ChangeCount() == 1 }, 3*time.Second, 10*time.Millisecond)
 	require.Equal(t, 1, mn.AddCount())
@@ -116,13 +119,14 @@ func TestObserverUpdatesEndpointsIntegration(t *testing.T) {
 	endpoints = mn.EndpointsMap()
 	found = false
 	for _, e := range endpoints {
-		if image == e.Details.Env()["image"] {
-			found = true
-			require.Equal(t, "nginx-updated", e.Details.Env()["name"])
-			require.Equal(t, uint16(80), e.Details.Env()["port"])
-			require.Equal(t, container.GetContainerID(), e.Details.Env()["container_id"])
-			require.Equal(t, tag, e.Details.Env()["tag"])
+		if image != e.Details.Env()["image"] {
+			continue
 		}
+		found = true
+		require.Equal(t, "nginx-updated", e.Details.Env()["name"])
+		require.Equal(t, uint16(80), e.Details.Env()["port"])
+		require.Equal(t, container.GetContainerID(), e.Details.Env()["container_id"])
+		require.Equal(t, tag, e.Details.Env()["tag"])
 	}
 	require.True(t, found, "No nginx container found")
 }
@@ -131,7 +135,7 @@ func TestObserverRemovesEndpointsIntegration(t *testing.T) {
 	image := "docker.io/library/nginx"
 	tag := "1.17"
 
-	ctx := context.Background()
+	ctx := t.Context()
 	req := testcontainers.ContainerRequest{
 		Image:        fmt.Sprintf("%s:%s", image, tag),
 		ExposedPorts: []string{"80/tcp"},
@@ -168,7 +172,7 @@ func TestObserverRemovesEndpointsIntegration(t *testing.T) {
 }
 
 func TestObserverExcludesImagesIntegration(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	req := testcontainers.ContainerRequest{
 		Image:        "docker.io/library/nginx:1.17",
 		ExposedPorts: []string{"80/tcp"},
@@ -187,7 +191,7 @@ func TestObserverExcludesImagesIntegration(t *testing.T) {
 	require.NotNil(t, container)
 
 	config := NewFactory().CreateDefaultConfig().(*Config)
-	config.ExcludedImages = []string{"*nginx*"}
+	config.Config.ExcludedImages = []string{"*nginx*"}
 
 	mn := &mockNotifier{endpointsMap: map[observer.EndpointID]observer.Endpoint{}}
 	obvs := startObserverWithConfig(t, mn, config)
@@ -197,6 +201,71 @@ func TestObserverExcludesImagesIntegration(t *testing.T) {
 	require.Equal(t, 0, mn.ChangeCount())
 }
 
+func TestObserverMultipleNetworksIntegration(t *testing.T) {
+	ctx := t.Context()
+
+	tcDockerClient, err := testcontainers.NewDockerClientWithOpts(ctx)
+	require.NoError(t, err)
+
+	netA := fmt.Sprintf("test-multi-a-%d", time.Now().UnixNano())
+	netB := fmt.Sprintf("test-multi-b-%d", time.Now().UnixNano())
+
+	_, err = tcDockerClient.NetworkCreate(ctx, netA, client.NetworkCreateOptions{})
+	require.NoError(t, err)
+	defer func() {
+		_, _ = tcDockerClient.NetworkRemove(ctx, netA, client.NetworkRemoveOptions{})
+	}()
+
+	_, err = tcDockerClient.NetworkCreate(ctx, netB, client.NetworkCreateOptions{})
+	require.NoError(t, err)
+	defer func() {
+		_, _ = tcDockerClient.NetworkRemove(ctx, netB, client.NetworkRemoveOptions{})
+	}()
+
+	req := testcontainers.ContainerRequest{
+		Image:        "docker.io/library/nginx:1.17",
+		ExposedPorts: []string{"80/tcp"},
+		WaitingFor:   wait.ForListeningPort("80/tcp"),
+		Networks:     []string{netB, netA},
+		SkipReaper:   true,
+	}
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+	})
+	require.NoError(t, err)
+	defer func() {
+		_ = container.Terminate(ctx)
+	}()
+	require.NotNil(t, container)
+
+	inspect, err := tcDockerClient.ContainerInspect(ctx, container.GetContainerID(), client.ContainerInspectOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, inspect.Container.NetworkSettings)
+	netASettings := inspect.Container.NetworkSettings.Networks[netA]
+	require.NotNil(t, netASettings)
+	require.True(t, netASettings.IPAddress.IsValid())
+	expectedIP := netASettings.IPAddress.String()
+
+	config := NewFactory().CreateDefaultConfig().(*Config)
+	config.CacheSyncInterval = 1 * time.Second
+	mn := &mockNotifier{endpointsMap: map[observer.EndpointID]observer.Endpoint{}}
+	obvs := startObserverWithConfig(t, mn, config)
+	defer stopObserver(t, obvs)
+
+	require.Eventually(t, func() bool { return mn.AddCount() == 1 }, 3*time.Second, 10*time.Millisecond)
+	endpoints := mn.EndpointsMap()
+
+	found := false
+	for _, e := range endpoints {
+		if e.Details.Env()["container_id"] == container.GetContainerID() {
+			found = true
+			require.Equal(t, expectedIP, e.Details.Env()["host"])
+		}
+	}
+	require.True(t, found, "Container endpoint not found")
+}
+
 func startObserver(t *testing.T, listener observer.Notify) *dockerObserver {
 	config := NewFactory().CreateDefaultConfig().(*Config)
 	require.NoError(t, config.Validate())
@@ -204,7 +273,7 @@ func startObserver(t *testing.T, listener observer.Notify) *dockerObserver {
 }
 
 func startObserverWithConfig(t *testing.T, listener observer.Notify, c *Config) *dockerObserver {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	ext, err := newObserver(zap.NewNop(), c)
@@ -221,7 +290,7 @@ func startObserverWithConfig(t *testing.T, listener observer.Notify, c *Config) 
 }
 
 func stopObserver(t *testing.T, obvs *dockerObserver) {
-	assert.NoError(t, obvs.Shutdown(context.Background()))
+	assert.NoError(t, obvs.Shutdown(t.Context()))
 }
 
 var _ observer.Notify = (*mockNotifier)(nil)
@@ -234,7 +303,7 @@ type mockNotifier struct {
 	changeCount  int
 }
 
-func (m *mockNotifier) ID() observer.NotifyID {
+func (*mockNotifier) ID() observer.NotifyID {
 	return "mockNotifier"
 }
 

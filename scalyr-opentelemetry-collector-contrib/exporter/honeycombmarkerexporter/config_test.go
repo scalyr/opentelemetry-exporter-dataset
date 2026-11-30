@@ -10,7 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/confighttp"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 
@@ -23,6 +26,9 @@ func TestLoadConfig(t *testing.T) {
 	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
 	require.NoError(t, err)
 
+	clientConfig := confighttp.NewDefaultClientConfig()
+	defaultQueueSettings := createDefaultConfig().(*Config).QueueSettings
+
 	tests := []struct {
 		id       component.ID
 		expected component.Config
@@ -30,8 +36,10 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewIDWithName(metadata.Type, ""),
 			expected: &Config{
-				APIKey: "test-apikey",
-				APIURL: "https://api.honeycomb.io",
+				ClientConfig:  clientConfig,
+				QueueSettings: defaultQueueSettings,
+				APIKey:        "test-apikey",
+				APIURL:        "https://api.honeycomb.io",
 				Markers: []Marker{
 					{
 						Type: "fooType",
@@ -47,7 +55,14 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewIDWithName(metadata.Type, "all_fields"),
 			expected: &Config{
-				QueueSettings: exporterhelper.NewDefaultQueueSettings(),
+				ClientConfig: clientConfig,
+				QueueSettings: func() configoptional.Optional[exporterhelper.QueueBatchConfig] {
+					queue := *createDefaultConfig().(*Config).QueueSettings.GetOrInsertDefault()
+					queue.NumConsumers = 10
+					queue.QueueSize = 1000
+					queue.Sizer = exporterhelper.RequestSizerTypeRequests
+					return configoptional.Some(queue)
+				}(),
 				BackOffConfig: configretry.NewDefaultBackOffConfig(),
 				APIKey:        "test-apikey",
 				APIURL:        "https://api.testhost.io",
@@ -78,6 +93,49 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewIDWithName(metadata.Type, "no_markers_supplied"),
 		},
+		{
+			id: component.NewIDWithName(metadata.Type, "path_context_log"),
+			expected: &Config{
+				ClientConfig:  clientConfig,
+				QueueSettings: defaultQueueSettings,
+				APIKey:        "test-apikey",
+				APIURL:        "https://api.honeycomb.io",
+				Markers: []Marker{
+					{
+						Type: "fooType",
+						Rules: Rules{
+							LogConditions: []string{
+								`log.body == "test"`,
+								`log.attributes["level"] == "ERROR"`,
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "path_context_mixed"),
+			expected: &Config{
+				ClientConfig:  clientConfig,
+				QueueSettings: defaultQueueSettings,
+				APIKey:        "test-apikey",
+				APIURL:        "https://api.honeycomb.io",
+				Markers: []Marker{
+					{
+						Type: "fooType",
+						Rules: Rules{
+							LogConditions: []string{
+								`body == "test"`,
+								`resource.attributes["service.name"] == "checkout"`,
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "path_context_invalid"),
+		},
 	}
 
 	for _, tt := range tests {
@@ -90,12 +148,12 @@ func TestLoadConfig(t *testing.T) {
 			require.NoError(t, sub.Unmarshal(cfg))
 
 			if tt.expected == nil {
-				err = component.ValidateConfig(cfg)
+				err = confmap.Validate(cfg)
 				assert.Error(t, err)
 				return
 			}
 
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}

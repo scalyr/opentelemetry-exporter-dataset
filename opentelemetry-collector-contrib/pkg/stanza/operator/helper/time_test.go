@@ -203,7 +203,7 @@ func TestTimeParser(t *testing.T) {
 		{
 			name:           "oracle",
 			sample:         "2019-10-15T10:42:01.900436-10:00",
-			expected:       time.Date(2019, time.October, 15, 10, 42, 01, 900436*1000, hst),
+			expected:       time.Date(2019, time.October, 15, 10, 42, 0o1, 900436*1000, hst),
 			gotimeLayout:   "2006-01-02T15:04:05.999999-07:00",
 			strptimeLayout: "%Y-%m-%dT%H:%M:%S.%f%j",
 		},
@@ -239,7 +239,7 @@ func TestTimeParser(t *testing.T) {
 		{
 			name:           "puppet",
 			sample:         "Aug  4 03:26:02",
-			expected:       time.Date(timeutils.Now().Year(), time.August, 4, 3, 26, 02, 0, time.Local),
+			expected:       time.Date(timeutils.Now().Year(), time.August, 4, 3, 26, 0o2, 0, time.Local),
 			gotimeLayout:   "Jan _2 15:04:05",
 			strptimeLayout: "%b %e %H:%M:%S",
 		},
@@ -523,11 +523,11 @@ func TestTimeErrors(t *testing.T) {
 	}
 }
 
-func runTimeParseTest(timeParser *TimeParser, ent *entry.Entry, buildErr bool, parseErr bool, expected time.Time) func(*testing.T) {
+func runTimeParseTest(timeParser *TimeParser, ent *entry.Entry, buildErr, parseErr bool, expected time.Time) func(*testing.T) {
 	return runLossyTimeParseTest(timeParser, ent, buildErr, parseErr, expected, time.Duration(0))
 }
 
-func runLossyTimeParseTest(timeParser *TimeParser, ent *entry.Entry, buildErr bool, parseErr bool, expected time.Time, maxLoss time.Duration) func(*testing.T) {
+func runLossyTimeParseTest(timeParser *TimeParser, ent *entry.Entry, buildErr, parseErr bool, expected time.Time, maxLoss time.Duration) func(*testing.T) {
 	return func(t *testing.T) {
 		err := timeParser.Validate()
 		if buildErr {
@@ -547,7 +547,7 @@ func runLossyTimeParseTest(timeParser *TimeParser, ent *entry.Entry, buildErr bo
 			require.True(t, expected.Equal(ent.Timestamp))
 		} else {
 			diff := time.Duration(math.Abs(float64(expected.Sub(ent.Timestamp))))
-			require.True(t, diff <= maxLoss)
+			require.LessOrEqual(t, diff, maxLoss)
 		}
 	}
 }
@@ -567,12 +567,198 @@ func makeTestEntry(field entry.Field, value any) *entry.Entry {
 	return e
 }
 
-func TestSetInvalidLocation(t *testing.T) {
-	tp := NewTimeParser()
-	tp.Location = "not_a_location"
-	err := tp.setLocation()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "failed to load location "+"not_a_location")
+func TestTimeZoneLocations(t *testing.T) {
+	kolkata, err := time.LoadLocation("Asia/Kolkata")
+	require.NoError(t, err)
+	losAngeles, err := time.LoadLocation("America/Los_Angeles")
+	require.NoError(t, err)
+	auckland, err := time.LoadLocation("Pacific/Auckland")
+	require.NoError(t, err)
+
+	// override with deterministic value
+	timeutils.Now = func() time.Time { return time.Date(2025, 8, 27, 0, 0, 0, 0, time.UTC) }
+
+	rootField := entry.NewBodyField()
+
+	testCases := []struct {
+		name              string
+		sample            string
+		location          string
+		timeZoneLocations map[string]string
+		expected          time.Time
+	}{
+		{
+			// IST not in time_zone_locations → falls back to location (Asia/Kolkata)
+			name:     "ist-fallback-to-location",
+			sample:   "Wed Aug 27 15:08:58 IST 2025",
+			location: "Asia/Kolkata",
+			timeZoneLocations: map[string]string{
+				"PDT":  "America/Los_Angeles",
+				"NZST": "Pacific/Auckland",
+			},
+			expected: time.Date(2025, time.August, 27, 15, 8, 58, 0, kolkata),
+		},
+		{
+			// PDT resolved via time_zone_locations → America/Los_Angeles
+			name:     "pdt-via-time-zone-locations",
+			sample:   "Wed Aug 20 14:08:48 PDT 2025",
+			location: "Asia/Kolkata",
+			timeZoneLocations: map[string]string{
+				"PDT":  "America/Los_Angeles",
+				"NZST": "Pacific/Auckland",
+			},
+			expected: time.Date(2025, time.August, 20, 14, 8, 48, 0, losAngeles),
+		},
+		{
+			// NZST resolved via time_zone_locations → Pacific/Auckland
+			// Use a NZ winter date (July) where NZST (+12:00) is the active offset,
+			// so the expected time and location are unambiguous.
+			name:     "nzst-via-time-zone-locations",
+			sample:   "Wed Jul 16 10:00:00 NZST 2025",
+			location: "Asia/Kolkata",
+			timeZoneLocations: map[string]string{
+				"PDT":  "America/Los_Angeles",
+				"NZST": "Pacific/Auckland",
+			},
+			expected: time.Date(2025, time.July, 16, 10, 0, 0, 0, auckland),
+		},
+		{
+			// no time_zone_locations configured — existing single-location behavior unchanged
+			name:     "single-location-no-map",
+			sample:   "Wed Aug 27 15:08:58 IST 2025",
+			location: "Asia/Kolkata",
+			expected: time.Date(2025, time.August, 27, 15, 8, 58, 0, kolkata),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			parseFrom := rootField
+			tp := &TimeParser{
+				LayoutType:        StrptimeKey,
+				Layout:            "%a %b %d %H:%M:%S %Z %Y",
+				ParseFrom:         &parseFrom,
+				Location:          tc.location,
+				TimeZoneLocations: tc.timeZoneLocations,
+			}
+			runTimeParseTest(tp, makeTestEntry(rootField, tc.sample), false, false, tc.expected)(t)
+		})
+	}
+}
+
+func TestTimeZoneLocationsErrors(t *testing.T) {
+	rootField := entry.NewBodyField()
+	parseFrom := rootField
+
+	t.Run("invalid-iana-name-in-time-zone-locations", func(t *testing.T) {
+		tp := &TimeParser{
+			LayoutType: StrptimeKey,
+			Layout:     "%a %b %d %H:%M:%S %Z %Y",
+			ParseFrom:  &parseFrom,
+			TimeZoneLocations: map[string]string{
+				"PDT": "Not/A/ValidZone",
+			},
+		}
+		err := tp.Validate()
+		require.ErrorContains(t, err, "invalid time_zone_locations entry")
+		require.ErrorContains(t, err, "Not/A/ValidZone")
+	})
+
+	t.Run("time-zone-locations-without-tz-directive", func(t *testing.T) {
+		tp := &TimeParser{
+			LayoutType: StrptimeKey,
+			Layout:     "%Y-%m-%d %H:%M:%S", // no %Z
+			ParseFrom:  &parseFrom,
+			TimeZoneLocations: map[string]string{
+				"PDT": "America/Los_Angeles",
+			},
+		}
+		err := tp.Validate()
+		require.ErrorContains(t, err, "time_zone_locations")
+		require.ErrorContains(t, err, "timezone abbreviation directive")
+	})
+}
+
+func TestSetLocation(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+
+	parseFrom := entry.NewBodyField()
+
+	testCases := []struct {
+		name       string
+		layoutType string
+		layout     string
+		location   string
+		expected   *time.Location
+		expectErr  string
+	}{
+		{
+			name:       "explicit-location",
+			layoutType: GotimeKey,
+			layout:     "2006-01-02 15:04:05",
+			location:   "America/New_York",
+			expected:   ny,
+		},
+		{
+			name:       "strptime-percent-Z",
+			layoutType: StrptimeKey,
+			layout:     "%Y-%m-%d %H:%M:%S.%L %Z",
+			expected:   time.Local,
+		},
+		{
+			name:       "gotime-Z-suffix",
+			layoutType: GotimeKey,
+			layout:     "2006-01-02T15:04:05Z",
+			expected:   time.UTC,
+		},
+		{
+			name:       "gotime-MST-suffix",
+			layoutType: GotimeKey,
+			layout:     "2006-01-02 15:04:05 MST",
+			expected:   time.Local,
+		},
+		{
+			name:       "gotime-percent-Z-literal-suffix",
+			layoutType: GotimeKey,
+			layout:     "2006-01-02 15:04:05 %Z",
+			expected:   time.UTC,
+		},
+		{
+			name:       "default",
+			layoutType: GotimeKey,
+			layout:     "2006-01-02 15:04:05",
+			expected:   time.Local,
+		},
+		{
+			name:       "invalid-location",
+			layoutType: GotimeKey,
+			layout:     "2006-01-02 15:04:05",
+			location:   "not_a_location",
+			expectErr:  "failed to load location not_a_location",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := &TimeParser{
+				LayoutType: tc.layoutType,
+				Layout:     tc.layout,
+				Location:   tc.location,
+				ParseFrom:  &parseFrom,
+			}
+
+			err := tp.setLocation()
+
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, tp.location)
+		})
+	}
 }
 
 func TestUnmarshal(t *testing.T) {
@@ -631,6 +817,47 @@ func TestUnmarshalTimeConfig(t *testing.T) {
 					return c
 				}(),
 			},
+			{
+				Name: "time_zone_locations",
+				Expect: func() *helpersConfig {
+					c := newHelpersConfig()
+					c.Time = NewTimeParser()
+					c.Time.TimeZoneLocations = map[string]string{
+						"PDT":  "America/Los_Angeles",
+						"NZST": "Pacific/Auckland",
+					}
+					return c
+				}(),
+			},
+			{
+				Name: "drop_field",
+				Expect: func() *helpersConfig {
+					c := newHelpersConfig()
+					c.Time = NewTimeParser()
+					c.Time.DropField = true
+					return c
+				}(),
+			},
 		},
 	}.Run(t)
+}
+
+func TestTimeParserDropField(t *testing.T) {
+	t.Parallel()
+
+	parseFrom := entry.NewBodyField("timestamp_field")
+	tp := &TimeParser{
+		LayoutType:      EpochKey,
+		Layout:          "s",
+		ParseFrom:       &parseFrom,
+		DropFieldConfig: DropFieldConfig{DropField: true},
+	}
+
+	ent := makeTestEntry(parseFrom, "1136214245")
+	require.NoError(t, tp.Validate())
+	require.NoError(t, tp.Parse(ent))
+
+	require.Equal(t, time.Unix(1136214245, 0), ent.Timestamp)
+	_, ok := ent.Get(parseFrom)
+	require.False(t, ok, "expected parseFrom field to be dropped")
 }

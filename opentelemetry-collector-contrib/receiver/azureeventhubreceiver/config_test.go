@@ -10,66 +10,146 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/otelcol/otelcoltest"
+	"go.opentelemetry.io/collector/confmap"
+	"go.opentelemetry.io/collector/confmap/confmaptest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/azureeventhubreceiver/internal/metadata"
 )
 
 func TestLoadConfig(t *testing.T) {
-	factories, err := otelcoltest.NopFactories()
-	assert.NoError(t, err)
+	t.Parallel()
 
-	factory := NewFactory()
-	factories.Receivers[metadata.Type] = factory
-	// https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/33594
-	// nolint:staticcheck
-	cfg, err := otelcoltest.LoadConfigAndValidate(filepath.Join("testdata", "config.yaml"), factories)
-
+	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
 	require.NoError(t, err)
-	require.NotNil(t, cfg)
 
-	assert.Equal(t, len(cfg.Receivers), 2)
+	authID := component.MustNewID("azureauth")
+	encodingID := component.MustNewID("azure_encoding")
 
-	r0 := cfg.Receivers[component.NewID(metadata.Type)]
-	assert.Equal(t, "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=superSecret1234=;EntityPath=hubName", r0.(*Config).Connection)
-	assert.Equal(t, "", r0.(*Config).Offset)
-	assert.Equal(t, "", r0.(*Config).Partition)
-	assert.Equal(t, defaultLogFormat, logFormat(r0.(*Config).Format))
-
-	r1 := cfg.Receivers[component.NewIDWithName(metadata.Type, "all")]
-	assert.Equal(t, "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=superSecret1234=;EntityPath=hubName", r1.(*Config).Connection)
-	assert.Equal(t, "1234-5566", r1.(*Config).Offset)
-	assert.Equal(t, "foo", r1.(*Config).Partition)
-	assert.Equal(t, rawLogFormat, logFormat(r1.(*Config).Format))
-}
-
-func TestMissingConnection(t *testing.T) {
-	factory := NewFactory()
-	cfg := factory.CreateDefaultConfig()
-	err := component.ValidateConfig(cfg)
-	assert.EqualError(t, err, "missing connection")
-}
-
-func TestInvalidConnectionString(t *testing.T) {
-	factory := NewFactory()
-	cfg := factory.CreateDefaultConfig()
-	cfg.(*Config).Connection = "foo"
-	err := component.ValidateConfig(cfg)
-	assert.EqualError(t, err, "failed parsing connection string due to unmatched key value separated by '='")
-}
-
-func TestIsValidFormat(t *testing.T) {
-	for _, format := range []logFormat{defaultLogFormat, rawLogFormat, azureLogFormat} {
-		assert.True(t, isValidFormat(string(format)))
+	tests := []struct {
+		id                  component.ID
+		expected            component.Config
+		expectedErrContains string
+	}{
+		{
+			id: component.NewID(metadata.Type),
+			expected: &Config{
+				Connection: "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=superSecret1234=;EntityPath=hubName",
+			},
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "auth"),
+			expected: &Config{
+				EventHub: EventHubConfig{
+					Name:      "hubName",
+					Namespace: "namespace.servicebus.windows.net",
+				},
+				Auth: &authID,
+			},
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "missing_connection"),
+			expectedErrContains: "missing connection",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "invalid_connection_string"),
+			expectedErrContains: "failed parsing connection string",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "invalid_format"),
+			expectedErrContains: "invalid format",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "offset_without_partition"),
+			expectedErrContains: "cannot use 'offset' without 'partition'",
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "offset_with_partition"),
+			expected: &Config{
+				Connection: "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=superSecret1234=;EntityPath=hubName",
+				Partition:  "foo",
+				Offset:     "1234-5566",
+			},
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "auth_missing_event_hub_name"),
+			expectedErrContains: "event_hub.name is required when using auth",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "auth_missing_namespace"),
+			expectedErrContains: "event_hub.namespace is required when using auth",
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "blob_checkpoint_store"),
+			expected: &Config{
+				Connection: "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=superSecret1234=;EntityPath=hubName",
+				BlobCheckpointStore: &BlobCheckpointStoreConfig{
+					Connection:    "DefaultEndpointsProtocol=https;AccountName=myaccount;AccountKey=mykey;EndpointSuffix=core.windows.net",
+					ContainerName: "eventhub-checkpoints",
+				},
+			},
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "blob_checkpoint_store_auth"),
+			expected: &Config{
+				EventHub: EventHubConfig{
+					Name:      "hubName",
+					Namespace: "namespace.servicebus.windows.net",
+				},
+				Auth: &authID,
+				BlobCheckpointStore: &BlobCheckpointStoreConfig{
+					StorageAccountURL: "https://myaccount.blob.core.windows.net",
+					ContainerName:     "eventhub-checkpoints",
+				},
+			},
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "blob_checkpoint_store_missing_container"),
+			expectedErrContains: "blob_checkpoint_store.container_name is required",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "blob_checkpoint_store_missing_connection"),
+			expectedErrContains: "blob_checkpoint_store.connection is required when not using auth",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "blob_checkpoint_store_auth_missing_url"),
+			expectedErrContains: "blob_checkpoint_store.storage_account_url is required when using auth",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "blob_checkpoint_store_with_partition"),
+			expectedErrContains: "blob_checkpoint_store is mutually exclusive with partition and offset",
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "blob_checkpoint_store_with_storage"),
+			expectedErrContains: "blob_checkpoint_store is mutually exclusive with storage",
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "encoding"),
+			expected: &Config{
+				Connection: "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=superSecret1234=;EntityPath=hubName",
+				Encoding:   &encodingID,
+			},
+		},
+		{
+			id:                  component.NewIDWithName(metadata.Type, "format_and_encoding"),
+			expectedErrContains: "format and encoding are mutually exclusive",
+		},
 	}
-	assert.False(t, isValidFormat("invalid-format"))
-}
 
-func TestInvalidFormat(t *testing.T) {
-	factory := NewFactory()
-	cfg := factory.CreateDefaultConfig()
-	cfg.(*Config).Connection = "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=superSecret1234=;EntityPath=hubName"
-	cfg.(*Config).Format = "invalid"
-	err := component.ValidateConfig(cfg)
-	assert.ErrorContains(t, err, "invalid format; must be one of")
+	for _, tt := range tests {
+		t.Run(tt.id.String(), func(t *testing.T) {
+			factory := NewFactory()
+			cfg := factory.CreateDefaultConfig()
+
+			sub, err := cm.Sub(tt.id.String())
+			require.NoError(t, err)
+			require.NoError(t, sub.Unmarshal(cfg))
+
+			if tt.expectedErrContains != "" {
+				assert.ErrorContains(t, confmap.Validate(cfg), tt.expectedErrContains)
+				return
+			}
+			assert.NoError(t, confmap.Validate(cfg))
+			assert.Equal(t, tt.expected, cfg)
+		})
+	}
 }

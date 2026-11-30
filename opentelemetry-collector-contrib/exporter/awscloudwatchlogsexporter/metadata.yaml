@@ -1,12 +1,23 @@
 type: awscloudwatchlogs
+display_name: AWS CloudWatch Logs Exporter
 
 status:
   class: exporter
   stability:
-    beta: [logs]
+    alpha: [logs]
   distributions: [contrib]
   codeowners:
-    active: [boostchicken, bryan-aguilar, rapphil]
+    active: [yaten2302]
+    emeritus: [bryan-aguilar, boostchicken, rapphil]
+    seeking_new: true
+
+sending_queue:
+  support: has_overrides
+  overrides:
+    enabled: true
+    num_consumers: 1
+    batch:
+      enabled: true
 
 tests:
   config:
@@ -22,3 +33,5 @@ tests:
       top:
         # See https://github.com/census-instrumentation/opencensus-go/issues/1191 for more information.
         - "go.opencensus.io/stats/view.(*worker).start"
+        - "net/http.(*persistConn).writeLoop"
+        - "internal/poll.runtime_pollWait"

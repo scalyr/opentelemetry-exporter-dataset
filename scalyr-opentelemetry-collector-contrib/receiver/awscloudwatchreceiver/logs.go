@@ -10,42 +10,65 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/request"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/cloudwatchlogs"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/receiver"
 	"go.uber.org/zap"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/adapter"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/awscloudwatchreceiver/internal/metadata"
 )
 
 const (
-	noStreamName = "THIS IS INVALID STREAM"
+	noStreamName             = "THIS IS INVALID STREAM"
+	maxLogGroupsPerDiscovery = int32(50)
+)
+
+// errLeaderElectionWithoutStorage rejects leader election for logs without shared
+// checkpoints: a new leader would restart from the configured start time, which
+// duplicates or skips events on every failover.
+var errLeaderElectionWithoutStorage = errors.New(
+	"logs collection with k8s_leader_elector requires a storage extension that several collectors can use at the same time",
 )
 
 type logsReceiver struct {
-	region              string
-	profile             string
-	imdsEndpoint        string
-	pollInterval        time.Duration
-	maxEventsPerRequest int
-	nextStartTime       time.Time
-	groupRequests       []groupRequest
-	autodiscover        *AutodiscoverConfig
-	logger              *zap.Logger
-	client              client
-	consumer            consumer.Logs
-	wg                  *sync.WaitGroup
-	doneChan            chan bool
+	settings                      receiver.Settings
+	region                        string
+	profile                       string
+	imdsEndpoint                  string
+	pollInterval                  time.Duration
+	delay                         time.Duration
+	maxEventsPerRequest           int
+	initialStartTime              time.Time
+	groupNextStartTimes           map[string]time.Time
+	groupRequests                 []groupRequest
+	autodiscover                  *AutodiscoverConfig
+	client                        client
+	consumer                      consumer.Logs
+	wg                            *sync.WaitGroup
+	storageID                     *component.ID
+	cloudwatchCheckpointPersister *cloudwatchCheckpointPersister
+	accountID                     string
+	k8sLeaderElector              *component.ID
+
+	// mu guards the polling lifecycle, which leader election may stop and start repeatedly.
+	mu         sync.Mutex
+	pollCancel context.CancelFunc
+	// shutdown stops leadership callbacks from starting a new loop after Shutdown. The
+	// extension keeps them registered, and extensions shut down after receivers.
+	shutdown bool
 }
 
-const maxLogGroupsPerDiscovery = int64(50)
-
 type client interface {
-	DescribeLogGroupsWithContext(ctx context.Context, input *cloudwatchlogs.DescribeLogGroupsInput, opts ...request.Option) (*cloudwatchlogs.DescribeLogGroupsOutput, error)
-	FilterLogEventsWithContext(ctx context.Context, input *cloudwatchlogs.FilterLogEventsInput, opts ...request.Option) (*cloudwatchlogs.FilterLogEventsOutput, error)
+	DescribeLogGroups(ctx context.Context, input *cloudwatchlogs.DescribeLogGroupsInput, opts ...func(options *cloudwatchlogs.Options)) (*cloudwatchlogs.DescribeLogGroupsOutput, error)
+	FilterLogEvents(ctx context.Context, input *cloudwatchlogs.FilterLogEventsInput, opts ...func(options *cloudwatchlogs.Options)) (*cloudwatchlogs.FilterLogEventsOutput, error)
 }
 
 type streamNames struct {
@@ -53,15 +76,17 @@ type streamNames struct {
 	names []*string
 }
 
+var nowFunc = time.Now
+
 func (sn *streamNames) request(limit int, nextToken string, st, et *time.Time) *cloudwatchlogs.FilterLogEventsInput {
 	base := &cloudwatchlogs.FilterLogEventsInput{
 		LogGroupName: &sn.group,
 		StartTime:    aws.Int64(st.UnixMilli()),
 		EndTime:      aws.Int64(et.UnixMilli()),
-		Limit:        aws.Int64(int64(limit)),
+		Limit:        aws.Int32(int32(limit)),
 	}
 	if len(sn.names) > 0 {
-		base.LogStreamNames = sn.names
+		base.LogStreamNames = aws.ToStringSlice(sn.names)
 	}
 	if nextToken != "" {
 		base.NextToken = aws.String(nextToken)
@@ -83,7 +108,7 @@ func (sp *streamPrefix) request(limit int, nextToken string, st, et *time.Time) 
 		LogGroupName:        &sp.group,
 		StartTime:           aws.Int64(st.UnixMilli()),
 		EndTime:             aws.Int64(et.UnixMilli()),
-		Limit:               aws.Int64(int64(limit)),
+		Limit:               aws.Int32(int32(limit)),
 		LogStreamNamePrefix: sp.prefix,
 	}
 	if nextToken != "" {
@@ -101,7 +126,7 @@ type groupRequest interface {
 	groupName() string
 }
 
-func newLogsReceiver(cfg *Config, logger *zap.Logger, consumer consumer.Logs) *logsReceiver {
+func newLogsReceiver(cfg *Config, settings receiver.Settings, consumer consumer.Logs) *logsReceiver {
 	groups := []groupRequest{}
 	for logGroupName, sc := range cfg.Logs.Groups.NamedConfigs {
 		for _, prefix := range sc.Prefixes {
@@ -121,7 +146,22 @@ func newLogsReceiver(cfg *Config, logger *zap.Logger, consumer consumer.Logs) *l
 		autodiscover = nil
 	}
 
+	startTime := time.Unix(0, 0)
+	if cfg.Logs.StartFrom != "" {
+		parsedTime, err := time.Parse(time.RFC3339, cfg.Logs.StartFrom)
+		if err != nil {
+			settings.Logger.Error("Unable to parse start time", zap.Error(err))
+		} else {
+			startTime = parsedTime
+		}
+	}
+
+	if cfg.Logs.InitialLookback != 0 {
+		startTime = nowFunc().Add(-cfg.Logs.InitialLookback)
+	}
+
 	return &logsReceiver{
+		settings:            settings,
 		region:              cfg.Region,
 		profile:             cfg.Profile,
 		consumer:            consumer,
@@ -129,25 +169,85 @@ func newLogsReceiver(cfg *Config, logger *zap.Logger, consumer consumer.Logs) *l
 		imdsEndpoint:        cfg.IMDSEndpoint,
 		autodiscover:        autodiscover,
 		pollInterval:        cfg.Logs.PollInterval,
-		nextStartTime:       time.Now().Add(-cfg.Logs.PollInterval),
+		delay:               cfg.Logs.Delay,
+		initialStartTime:    startTime,
+		groupNextStartTimes: map[string]time.Time{},
 		groupRequests:       groups,
-		logger:              logger,
 		wg:                  &sync.WaitGroup{},
-		doneChan:            make(chan bool),
+		storageID:           cfg.StorageID,
+		k8sLeaderElector:    cfg.K8sLeaderElector,
 	}
 }
 
-func (l *logsReceiver) Start(ctx context.Context, _ component.Host) error {
-	l.logger.Debug("starting to poll for Cloudwatch logs")
-	l.wg.Add(1)
-	go l.startPolling(ctx)
+func (l *logsReceiver) Start(ctx context.Context, host component.Host) error {
+	if l.cloudwatchCheckpointPersister == nil {
+		storageClient, err := adapter.GetStorageClient(ctx, host, l.storageID, l.settings.ID)
+		if err != nil {
+			l.settings.Logger.Debug("Error connecting to Storage", zap.Error(err))
+			return err
+		}
+		l.cloudwatchCheckpointPersister = newCloudwatchCheckpointPersister(storageClient, l.settings.Logger)
+	}
+
+	if l.k8sLeaderElector != nil {
+		elector, err := getLeaderElector(host, *l.k8sLeaderElector)
+		if err != nil {
+			return err
+		}
+		if l.storageID == nil {
+			return errLeaderElectionWithoutStorage
+		}
+		// The extension invokes the start callback inline when this instance is already the leader.
+		elector.SetCallBackFuncs(l.startCollecting, l.stopCollecting)
+		return nil
+	}
+
+	l.startCollecting(ctx)
 	return nil
 }
 
-func (l *logsReceiver) Shutdown(_ context.Context) error {
-	l.logger.Debug("shutting down logs receiver")
-	close(l.doneChan)
+// startCollecting polls until leadership is lost or the receiver is shut down. The context is
+// recreated per term, so leadership regained after a loss starts a clean polling loop.
+func (l *logsReceiver) startCollecting(ctx context.Context) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.shutdown || l.pollCancel != nil || ctx.Err() != nil {
+		return
+	}
+
+	pollCtx, cancel := context.WithCancel(ctx)
+	l.pollCancel = cancel
+
+	l.settings.Logger.Debug("starting to poll for Cloudwatch logs")
+	l.wg.Add(1)
+	go l.startPolling(pollCtx)
+}
+
+func (l *logsReceiver) stopCollecting() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pollCancel == nil {
+		return
+	}
+	l.pollCancel()
+	l.pollCancel = nil
 	l.wg.Wait()
+}
+
+func (l *logsReceiver) Shutdown(ctx context.Context) error {
+	l.settings.Logger.Debug("shutting down logs receiver")
+	l.mu.Lock()
+	l.shutdown = true
+	l.mu.Unlock()
+	l.stopCollecting()
+
+	if l.cloudwatchCheckpointPersister != nil {
+		if err := l.cloudwatchCheckpointPersister.Shutdown(ctx); err != nil {
+			l.settings.Logger.Error("failed to close storage client", zap.Error(err))
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -155,25 +255,26 @@ func (l *logsReceiver) startPolling(ctx context.Context) {
 	defer l.wg.Done()
 
 	t := time.NewTicker(l.pollInterval)
+	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case <-l.doneChan:
 			return
 		case <-t.C:
 			if l.autodiscover != nil {
 				group, err := l.discoverGroups(ctx, l.autodiscover)
 				if err != nil {
-					l.logger.Error("unable to perform discovery of log groups", zap.Error(err))
+					if ctx.Err() == nil {
+						l.settings.Logger.Error("unable to perform discovery of log groups", zap.Error(err))
+					}
 					continue
 				}
 				l.groupRequests = group
 			}
 
-			err := l.poll(ctx)
-			if err != nil {
-				l.logger.Error("there was an error during the poll", zap.Error(err))
+			// A poll canceled because collection is stopping is not an error worth reporting.
+			if err := l.poll(ctx); err != nil && ctx.Err() == nil {
+				l.settings.Logger.Error("there was an error during the poll", zap.Error(err))
 			}
 		}
 	}
@@ -181,70 +282,171 @@ func (l *logsReceiver) startPolling(ctx context.Context) {
 
 func (l *logsReceiver) poll(ctx context.Context) error {
 	var errs error
-	startTime := l.nextStartTime
-	endTime := time.Now()
+	currentGroups := make(map[string]bool)
+	// Shift the window end back by delay so events that CloudWatch makes visible late are
+	// still inside the window when it is queried.
+	endTime := nowFunc().Add(-l.delay)
 	for _, r := range l.groupRequests {
-		if err := l.pollForLogs(ctx, r, startTime, endTime); err != nil {
+		// Collection stopped. The groups left in this cycle were never polled, so there is
+		// nothing new to checkpoint for them.
+		if ctx.Err() != nil {
+			return errs
+		}
+
+		groupName := r.groupName()
+		currentGroups[groupName] = true
+		startTime, ok := l.groupNextStartTimes[groupName]
+		if !ok {
+			startTime = l.initialStartTime
+		}
+
+		// Retrieve the last persisted timestamp for this log group if exists
+		if l.cloudwatchCheckpointPersister != nil {
+			logGroup := r.groupName()
+			checkpoint, err := l.cloudwatchCheckpointPersister.GetCheckpoint(ctx, logGroup)
+			if err != nil && ctx.Err() != nil {
+				// Collection stopped before the stored position was known. Continuing would
+				// write the configured start time over it.
+				return errs
+			}
+			if err == nil && checkpoint != "" {
+				parsedTime, parseErr := time.Parse(time.RFC3339, checkpoint)
+				if parseErr == nil && parsedTime.After(startTime) {
+					startTime = parsedTime
+					l.settings.Logger.Info("Resuming from previously known checkpoint(s)",
+						zap.String("logGroup", logGroup),
+						zap.Time("startTime", startTime))
+				} else if parseErr != nil {
+					l.settings.Logger.Warn("Failed to parse persisted timestamp, using default start time",
+						zap.String("logGroup", logGroup),
+						zap.String("checkpoint", checkpoint),
+						zap.Error(parseErr))
+					if err := l.cloudwatchCheckpointPersister.DeleteCheckpoint(ctx, logGroup); err != nil {
+						l.settings.Logger.Error("Failed to delete invalid checkpoint",
+							zap.String("logGroup", logGroup),
+							zap.String("checkpoint", checkpoint),
+							zap.Error(err))
+					}
+				}
+			}
+		}
+
+		// With a delay, the window end can be at or before the start (for example right
+		// after startup). Skip the group this cycle and keep its start time.
+		if !endTime.After(startTime) {
+			l.groupNextStartTimes[groupName] = startTime
+			continue
+		}
+
+		// Poll logs for the current log group
+		nextStartTime, err := l.pollForLogs(ctx, r, startTime, endTime)
+		if err != nil {
 			errs = errors.Join(errs, err)
 		}
+
+		// Persist nextStartTime so a restart resumes from the last consumed position.
+		if l.cloudwatchCheckpointPersister != nil {
+			logGroup := r.groupName()
+			newCheckpoint := nextStartTime.UTC().Format(time.RFC3339Nano)
+			// The checkpoint covers events already sent downstream, so it has to be written
+			// even when the poll was cut short by leadership loss or shutdown. A storage
+			// extension that honors cancellation, such as redis_storage, would reject it.
+			err := l.cloudwatchCheckpointPersister.SetCheckpoint(context.WithoutCancel(ctx), logGroup, newCheckpoint)
+			if err != nil {
+				l.settings.Logger.Error("failed to persist timestamp checkpoint",
+					zap.String("logGroup", logGroup),
+					zap.String("checkpoint", newCheckpoint),
+					zap.Error(err))
+			}
+		}
+
+		// Update the receiver's nextStartTime for the next poll cycle
+		l.groupNextStartTimes[groupName] = nextStartTime
 	}
-	l.nextStartTime = endTime
+
+	// Clean up stale entries from groupNextStartTimes map
+	for groupName := range l.groupNextStartTimes {
+		if !currentGroups[groupName] {
+			delete(l.groupNextStartTimes, groupName)
+			l.settings.Logger.Debug("Cleaned up stale timestamp for removed log group", zap.String("logGroup", groupName))
+		}
+	}
 	return errs
 }
 
-func (l *logsReceiver) pollForLogs(ctx context.Context, pc groupRequest, startTime, endTime time.Time) error {
+func (l *logsReceiver) pollForLogs(ctx context.Context, pc groupRequest, startTime, endTime time.Time) (time.Time, error) {
+	// nextStartTime advances past each consumed page. On failure it is the position the next poll retries from.
+	nextStartTime := startTime
+
 	err := l.ensureSession()
 	if err != nil {
-		return err
+		return nextStartTime, err
 	}
+	logGroup := pc.groupName()
 	nextToken := aws.String("")
 
 	for nextToken != nil {
 		select {
-		// if done, we want to stop processing paginated stream of events
-		case _, ok := <-l.doneChan:
-			if !ok {
-				return nil
-			}
+		case <-ctx.Done():
+			return nextStartTime, nil
 		default:
 			input := pc.request(l.maxEventsPerRequest, *nextToken, &startTime, &endTime)
-			resp, err := l.client.FilterLogEventsWithContext(ctx, input)
+			resp, err := l.client.FilterLogEvents(ctx, input)
 			if err != nil {
-				l.logger.Error("unable to retrieve logs from cloudwatch", zap.String("log group", pc.groupName()), zap.Error(err))
-				break
-			}
-			observedTime := pcommon.NewTimestampFromTime(time.Now())
-			logs := l.processEvents(observedTime, pc.groupName(), resp)
-			if logs.LogRecordCount() > 0 {
-				if err = l.consumer.ConsumeLogs(ctx, logs); err != nil {
-					l.logger.Error("unable to consume logs", zap.Error(err))
-					break
+				if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
+					l.settings.Logger.Warn("log group no longer exists, skipping",
+						zap.String("logGroup", logGroup),
+						zap.Error(err))
+					return nextStartTime, fmt.Errorf("log group %s no longer exists: %w", logGroup, err)
 				}
+				return nextStartTime, fmt.Errorf("failed to retrieve logs from log group %s: %w", logGroup, err)
+			}
+
+			observedTime := pcommon.NewTimestampFromTime(nowFunc())
+			logs := l.processEvents(observedTime, logGroup, resp)
+			if logs.LogRecordCount() > 0 {
+				// A page already read is delivered even when collection stops mid-export, as
+				// scraperhelper does for scrapes. Canceling it would drop the page.
+				if err = l.consumer.ConsumeLogs(context.WithoutCancel(ctx), logs); err != nil {
+					l.settings.Logger.Error("unable to consume logs",
+						zap.String("logGroup", logGroup),
+						zap.Error(err))
+					return nextStartTime, fmt.Errorf("failed to consume logs from log group %s: %w", logGroup, err)
+				}
+				// the next timestamp should be 1 more millisecond than the last log
+				nextStartTime = time.UnixMilli(*resp.Events[len(resp.Events)-1].Timestamp + 1)
 			}
 			nextToken = resp.NextToken
 		}
 	}
-	return nil
+
+	// If no events were observed across any page of this window, advance to
+	// endTime so we don't repeatedly re-scan the same empty range.
+	if nextStartTime.Equal(startTime) {
+		nextStartTime = endTime
+	}
+
+	return nextStartTime, nil
 }
 
 func (l *logsReceiver) processEvents(now pcommon.Timestamp, logGroupName string, output *cloudwatchlogs.FilterLogEventsOutput) plog.Logs {
 	logs := plog.NewLogs()
 
-	resourceMap := map[string](map[string]*plog.ResourceLogs){}
+	resourceMap := map[string]map[string]*plog.ResourceLogs{}
 
 	for _, e := range output.Events {
 		if e.Timestamp == nil {
-			l.logger.Error("unable to determine timestamp of event as the timestamp is nil")
+			l.settings.Logger.Error("unable to determine timestamp of event as the timestamp is nil")
 			continue
 		}
 
 		if e.EventId == nil {
-			l.logger.Error("no event ID was present on the event, skipping entry")
+			l.settings.Logger.Error("no event ID was present on the event, skipping entry")
 			continue
 		}
 
 		if e.Message == nil {
-			l.logger.Error("no message was present on the event", zap.String("event.id", *e.EventId))
+			l.settings.Logger.Error("no message was present on the event", zap.String("event.id", *e.EventId))
 			continue
 		}
 
@@ -266,11 +468,17 @@ func (l *logsReceiver) processEvents(now pcommon.Timestamp, logGroupName string,
 			resourceAttributes := resourceLogs.Resource().Attributes()
 			resourceAttributes.PutStr("aws.region", l.region)
 			resourceAttributes.PutStr("cloudwatch.log.group.name", logGroupName)
-			resourceAttributes.PutStr("cloudwatch.log.stream", logStreamName)
+			if l.accountID != "" {
+				resourceAttributes.PutStr("cloud.account.id", l.accountID)
+			}
+			if logStreamName != "" {
+				resourceAttributes.PutStr("cloudwatch.log.stream", logStreamName)
+			}
 			group[logStreamName] = resourceLogs
 
-			// Ensure one scopeLogs is initialized so we can handle in standardized way going forward.
-			_ = resourceLogs.ScopeLogs().AppendEmpty()
+			scopeLogs := resourceLogs.ScopeLogs().AppendEmpty()
+			scopeLogs.Scope().SetName(metadata.ScopeName)
+			scopeLogs.Scope().SetVersion(l.settings.BuildInfo.Version)
 		}
 
 		// Now we know resourceLogs is initialized and has one scopeLogs so we don't have to handle any special cases.
@@ -287,7 +495,7 @@ func (l *logsReceiver) processEvents(now pcommon.Timestamp, logGroupName string,
 }
 
 func (l *logsReceiver) discoverGroups(ctx context.Context, auto *AutodiscoverConfig) ([]groupRequest, error) {
-	l.logger.Debug("attempting to discover log groups.", zap.Int("limit", auto.Limit))
+	l.settings.Logger.Debug("attempting to discover log groups.", zap.Int("limit", auto.Limit))
 	groups := []groupRequest{}
 	err := l.ensureSession()
 	if err != nil {
@@ -295,39 +503,52 @@ func (l *logsReceiver) discoverGroups(ctx context.Context, auto *AutodiscoverCon
 	}
 
 	numGroups := 0
-	var nextToken = aws.String("")
+	nextToken := aws.String("")
 	for nextToken != nil {
 		if numGroups >= auto.Limit {
 			break
 		}
 
 		req := &cloudwatchlogs.DescribeLogGroupsInput{
-			Limit: aws.Int64(maxLogGroupsPerDiscovery),
+			Limit: aws.Int32(maxLogGroupsPerDiscovery),
 		}
 
-		if len(*nextToken) > 0 {
+		if *nextToken != "" {
 			req.NextToken = nextToken
+		}
+
+		if auto.Pattern != "" {
+			req.LogGroupNamePattern = &auto.Pattern
 		}
 
 		if auto.Prefix != "" {
 			req.LogGroupNamePrefix = &auto.Prefix
 		}
 
-		dlgResults, err := l.client.DescribeLogGroupsWithContext(ctx, req)
+		if auto.IncludeLinkedAccounts != nil {
+			req.IncludeLinkedAccounts = auto.IncludeLinkedAccounts
+		}
+
+		if len(auto.AccountIdentifiers) > 0 {
+			req.AccountIdentifiers = auto.AccountIdentifiers
+		}
+
+		dlgResults, err := l.client.DescribeLogGroups(ctx, req)
 		if err != nil {
 			return groups, fmt.Errorf("unable to list log groups: %w", err)
 		}
 
-		for _, lg := range dlgResults.LogGroups {
+		for i := range dlgResults.LogGroups {
+			lg := &dlgResults.LogGroups[i]
 			if numGroups == auto.Limit {
-				l.logger.Debug("reached limit of the number of log groups to discover."+
+				l.settings.Logger.Debug("reached limit of the number of log groups to discover."+
 					"To increase the number of groups able to be discovered, please increase the autodiscover limit field.",
 					zap.Int("groups_discovered", numGroups), zap.Int("limit", auto.Limit))
 				break
 			}
 
 			numGroups++
-			l.logger.Debug("discovered log group", zap.String("log group", lg.GoString()))
+
 			// default behavior is to collect all if not stream filtered
 			if len(auto.Streams.Names) == 0 && len(auto.Streams.Prefixes) == 0 {
 				groups = append(groups, &streamNames{group: *lg.LogGroupName})
@@ -351,17 +572,29 @@ func (l *logsReceiver) ensureSession() error {
 	if l.client != nil {
 		return nil
 	}
-	awsConfig := aws.NewConfig().WithRegion(l.region)
-	options := session.Options{
-		Config: *awsConfig,
+
+	cfgOptions := []func(*config.LoadOptions) error{
+		config.WithRegion(l.region),
 	}
+
 	if l.imdsEndpoint != "" {
-		options.EC2IMDSEndpoint = l.imdsEndpoint
+		cfgOptions = append(cfgOptions, config.WithEC2IMDSEndpoint(l.imdsEndpoint))
 	}
+
 	if l.profile != "" {
-		options.Profile = l.profile
+		cfgOptions = append(cfgOptions, config.WithSharedConfigProfile(l.profile))
 	}
-	s, err := session.NewSessionWithOptions(options)
-	l.client = cloudwatchlogs.New(s)
+
+	cfg, err := config.LoadDefaultConfig(context.Background(), cfgOptions...)
+	l.client = cloudwatchlogs.NewFromConfig(cfg)
+
+	stsClient := sts.NewFromConfig(cfg)
+	stsResult, stsErr := stsClient.GetCallerIdentity(context.Background(), &sts.GetCallerIdentityInput{})
+	if stsErr != nil {
+		l.settings.Logger.Warn("unable to get AWS account ID", zap.Error(stsErr))
+	} else if stsResult != nil {
+		l.accountID = aws.ToString(stsResult.Account)
+	}
+
 	return err
 }

@@ -23,7 +23,7 @@ type memoryStorage struct {
 	metricsCollectionInterval time.Duration
 }
 
-var _ storage = (*memoryStorage)(nil)
+var _ traceStorage = (*memoryStorage)(nil)
 
 func newMemoryStorage(telemetry *metadata.TelemetryBuilder) *memoryStorage {
 	return &memoryStorage{
@@ -49,6 +49,7 @@ func (st *memoryStorage) createOrAppend(traceID pcommon.TraceID, td ptrace.Trace
 
 	return nil
 }
+
 func (st *memoryStorage) get(traceID pcommon.TraceID) ([]ptrace.ResourceSpans, error) {
 	st.RLock()
 	rss, ok := st.content[traceID]

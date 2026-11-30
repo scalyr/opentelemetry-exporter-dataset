@@ -4,7 +4,6 @@
 package tencentcloudlogserviceexporter
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -13,7 +12,8 @@ import (
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/tencentcloudlogserviceexporter/internal/metadata"
 )
 
 func createSimpleLogData(numberOfLogs int) plog.Logs {
@@ -23,13 +23,13 @@ func createSimpleLogData(numberOfLogs int) plog.Logs {
 	rl.ScopeLogs().AppendEmpty() // Add an empty ScopeLogs
 	sl := rl.ScopeLogs().AppendEmpty()
 
-	for i := 0; i < numberOfLogs; i++ {
+	for i := range numberOfLogs {
 		ts := pcommon.Timestamp(int64(i) * time.Millisecond.Nanoseconds())
 		logRecord := sl.LogRecords().AppendEmpty()
 		logRecord.Body().SetStr("mylog")
-		logRecord.Attributes().PutStr(conventions.AttributeServiceName, "myapp")
+		logRecord.Attributes().PutStr("service.name", "myapp")
 		logRecord.Attributes().PutStr("my-label", "myapp-type")
-		logRecord.Attributes().PutStr(conventions.AttributeHostName, "myhost")
+		logRecord.Attributes().PutStr("host.name", "myhost")
 		logRecord.Attributes().PutStr("custom", "custom")
 		logRecord.SetTimestamp(ts)
 	}
@@ -39,21 +39,23 @@ func createSimpleLogData(numberOfLogs int) plog.Logs {
 }
 
 func TestNewLogsExporter(t *testing.T) {
-	got, err := newLogsExporter(exportertest.NewNopSettings(), &Config{
-		Region: "ap-beijing",
-		LogSet: "demo-logset",
-		Topic:  "demo-topic",
+	got, err := newLogsExporter(exportertest.NewNopSettings(metadata.Type), &Config{
+		Region:    "ap-beijing",
+		LogSet:    "demo-logset",
+		Topic:     "demo-topic",
+		SecretID:  "demo-secret-id",
+		SecretKey: "demo-secret-key-at-least-14-bytes",
 	})
 	assert.NoError(t, err)
 	require.NotNil(t, got)
 
 	// This will put log data to send buffer and return success.
 	// Tip: Unit tests require valid access credential.
-	_ = got.ConsumeLogs(context.Background(), createSimpleLogData(3))
+	_ = got.ConsumeLogs(t.Context(), createSimpleLogData(3))
 }
 
 func TestNewFailsWithEmptyLogsExporterName(t *testing.T) {
-	got, err := newLogsExporter(exportertest.NewNopSettings(), &Config{})
+	got, err := newLogsExporter(exportertest.NewNopSettings(metadata.Type), &Config{})
 	assert.NoError(t, err)
 	require.NotNil(t, got)
 }

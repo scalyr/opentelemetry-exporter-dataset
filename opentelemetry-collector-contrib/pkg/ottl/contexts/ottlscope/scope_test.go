@@ -4,20 +4,22 @@
 package ottlscope
 
 import (
-	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
-	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/ottltest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/cachetest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/ctxscope"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/internal/pathtest"
 )
 
 func Test_newPathGetSetter(t *testing.T) {
-	refIS, refResource := createTelemetry()
+	refIS, _ := createTelemetry()
 
 	newAttrs := pcommon.NewMap()
 	newAttrs.PutStr("hello", "world")
@@ -34,16 +36,18 @@ func Test_newPathGetSetter(t *testing.T) {
 	newMap2["k1"] = "string"
 	newMap["k2"] = newMap2
 
-	tests := []struct {
+	type testCase struct {
 		name     string
-		path     ottl.Path[TransformContext]
+		path     ottl.Path[*TransformContext]
 		orig     any
 		newVal   any
 		modified func(is pcommon.InstrumentationScope, resource pcommon.Resource, cache pcommon.Map)
-	}{
+	}
+
+	tests := []testCase{
 		{
 			name: "cache",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "cache",
 			},
 			orig:   pcommon.NewMap(),
@@ -54,11 +58,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "cache access",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "cache",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("temp"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("temp"),
 					},
 				},
 			},
@@ -70,7 +74,7 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
 			},
 			orig:   refIS.Attributes(),
@@ -81,11 +85,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes string",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("str"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("str"),
 					},
 				},
 			},
@@ -97,11 +101,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes bool",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("bool"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("bool"),
 					},
 				},
 			},
@@ -113,11 +117,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes int",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("int"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("int"),
 					},
 				},
 			},
@@ -129,11 +133,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes float",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("double"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("double"),
 					},
 				},
 			},
@@ -145,11 +149,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes bytes",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("bytes"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("bytes"),
 					},
 				},
 			},
@@ -161,11 +165,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes array string",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_str"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_str"),
 					},
 				},
 			},
@@ -180,11 +184,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes array bool",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_bool"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_bool"),
 					},
 				},
 			},
@@ -199,11 +203,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes array int",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_int"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_int"),
 					},
 				},
 			},
@@ -218,11 +222,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes array float",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_float"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_float"),
 					},
 				},
 			},
@@ -237,11 +241,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes array bytes",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("arr_bytes"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("arr_bytes"),
 					},
 				},
 			},
@@ -256,11 +260,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes pcommon.Map",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("pMap"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("pMap"),
 					},
 				},
 			},
@@ -277,11 +281,11 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes map[string]any",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("map"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("map"),
 					},
 				},
 			},
@@ -298,17 +302,17 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes nested",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("slice"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("slice"),
 					},
-					&internal.TestKey[TransformContext]{
-						I: ottltest.Intp(0),
+					&pathtest.Key[*TransformContext]{
+						I: new(int64(0)),
 					},
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("map"),
+					&pathtest.Key[*TransformContext]{
+						S: new("map"),
 					},
 				},
 			},
@@ -324,17 +328,17 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "attributes nested new values",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "attributes",
-				KeySlice: []ottl.Key[TransformContext]{
-					&internal.TestKey[TransformContext]{
-						S: ottltest.Strp("new"),
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("new"),
 					},
-					&internal.TestKey[TransformContext]{
-						I: ottltest.Intp(2),
+					&pathtest.Key[*TransformContext]{
+						I: new(int64(2)),
 					},
-					&internal.TestKey[TransformContext]{
-						I: ottltest.Intp(0),
+					&pathtest.Key[*TransformContext]{
+						I: new(int64(0)),
 					},
 				},
 			},
@@ -351,7 +355,7 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "dropped_attributes_count",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "dropped_attributes_count",
 			},
 			orig:   int64(10),
@@ -362,7 +366,7 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "name",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "name",
 			},
 			orig:   refIS.Name(),
@@ -373,7 +377,7 @@ func Test_newPathGetSetter(t *testing.T) {
 		},
 		{
 			name: "version",
-			path: &internal.TestPath[TransformContext]{
+			path: &pathtest.Path[*TransformContext]{
 				N: "version",
 			},
 			orig:   refIS.Version(),
@@ -382,41 +386,127 @@ func Test_newPathGetSetter(t *testing.T) {
 				is.SetVersion("next")
 			},
 		},
-		{
-			name: "resource",
-			path: &internal.TestPath[TransformContext]{
-				N: "resource",
-			},
-			orig:   refResource,
-			newVal: pcommon.NewResource(),
-			modified: func(_ pcommon.InstrumentationScope, resource pcommon.Resource, _ pcommon.Map) {
-				pcommon.NewResource().CopyTo(resource)
-			},
-		},
 	}
+	// Copy all tests cases and sets the path.Context value to the generated ones.
+	// It ensures all exiting field access also work when the path context is set.
+	copyTestCase := func(test testCase, prefix, contextName string) testCase {
+		testWithContext := test
+		testWithContext.name = prefix + test.name
+		pathWithContext := *test.path.(*pathtest.Path[*TransformContext])
+		pathWithContext.C = contextName
+		testWithContext.path = ottl.Path[*TransformContext](&pathWithContext)
+		return testWithContext
+	}
+
+	for _, tt := range slices.Clone(tests) {
+		tests = append(tests, copyTestCase(tt, "with_path_context:", ContextName))
+		if tt.path.Name() != "cache" {
+			tests = append(tests, copyTestCase(tt, "with_legacy_path_context:", ctxscope.LegacyName))
+		}
+	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pep := pathExpressionParser{}
-			accessor, err := pep.parsePath(tt.path)
-			assert.NoError(t, err)
+			testCache := pcommon.NewMap()
+			cacheGetter := func(*TransformContext) pcommon.Map {
+				return testCache
+			}
+			accessor, err := pathExpressionParser(cacheGetter)(tt.path)
+			require.NoError(t, err)
 
-			il, resource := createTelemetry()
+			is, res := createTelemetry()
 
-			tCtx := NewTransformContext(il, resource, plog.NewScopeLogs())
-			got, err := accessor.Get(context.Background(), tCtx)
-			assert.NoError(t, err)
+			tCtx := NewTransformContext(is, res, pmetric.NewScopeMetrics(), pmetric.NewResourceMetrics())
+			defer tCtx.Close()
+			got, err := accessor.Get(t.Context(), tCtx)
+			require.NoError(t, err)
 			assert.Equal(t, tt.orig, got)
 
-			err = accessor.Set(context.Background(), tCtx, tt.newVal)
-			assert.NoError(t, err)
+			err = accessor.Set(t.Context(), tCtx, tt.newVal)
+			require.NoError(t, err)
 
-			exIl, exRes := createTelemetry()
+			exIs, exRes := createTelemetry()
 			exCache := pcommon.NewMap()
-			tt.modified(exIl, exRes, exCache)
+			tt.modified(exIs, exRes, exCache)
 
-			assert.Equal(t, exIl, il)
-			assert.Equal(t, exRes, resource)
-			assert.Equal(t, exCache, tCtx.getCache())
+			assert.Equal(t, exIs, is)
+			assert.Equal(t, exRes, res)
+			assert.Equal(t, exCache, testCache)
+		})
+	}
+}
+
+func Test_newPathGetSetter_higherContextPath(t *testing.T) {
+	resource := pcommon.NewResource()
+	resource.Attributes().PutStr("foo", "bar")
+
+	scope := pcommon.NewInstrumentationScope()
+	scope.SetName("instrumentation_scope")
+
+	sm := pmetric.NewScopeMetrics()
+	sm.SetSchemaUrl("scope_schema")
+
+	rm := pmetric.NewResourceMetrics()
+	rm.SetSchemaUrl("resource_schema")
+
+	ctx := NewTransformContext(scope, resource, sm, rm)
+	defer ctx.Close()
+
+	tests := []struct {
+		name     string
+		path     ottl.Path[*TransformContext]
+		expected any
+	}{
+		{
+			name: "resource",
+			path: &pathtest.Path[*TransformContext]{C: "", N: "resource", NextPath: &pathtest.Path[*TransformContext]{
+				N: "attributes",
+				KeySlice: []ottl.Key[*TransformContext]{
+					&pathtest.Key[*TransformContext]{
+						S: new("foo"),
+					},
+				},
+			}},
+			expected: "bar",
+		},
+		{
+			name: "resource with context",
+			path: &pathtest.Path[*TransformContext]{C: "resource", N: "attributes", KeySlice: []ottl.Key[*TransformContext]{
+				&pathtest.Key[*TransformContext]{
+					S: new("foo"),
+				},
+			}},
+			expected: "bar",
+		},
+		{
+			name: "scope schema_url",
+			path: &pathtest.Path[*TransformContext]{
+				N: "schema_url",
+			},
+			expected: "scope_schema",
+		},
+		{
+			name: "resource schema_url",
+			path: &pathtest.Path[*TransformContext]{C: "", N: "resource", NextPath: &pathtest.Path[*TransformContext]{
+				N: "schema_url",
+			}},
+			expected: "resource_schema",
+		},
+		{
+			name:     "resource schema_url with context",
+			path:     &pathtest.Path[*TransformContext]{C: "resource", N: "schema_url"},
+			expected: "resource_schema",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accessor, err := pathExpressionParser(getCache)(tt.path)
+			require.NoError(t, err)
+
+			got, err := accessor.Get(t.Context(), ctx)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
 		})
 	}
 }
@@ -466,4 +556,21 @@ func createTelemetry() (pcommon.InstrumentationScope, pcommon.Resource) {
 	is.Attributes().CopyTo(resource.Attributes())
 
 	return is, resource
+}
+
+func Test_WithCache(t *testing.T) {
+	cachetest.TestWithCache(t, cachetest.Context[*TransformContext, TransformContextOption]{
+		Name:                 ContextName,
+		PathExpressionParser: pathExpressionParser(getCache),
+		NewTransformContext: func(options ...TransformContextOption) *TransformContext {
+			return NewTransformContext(pcommon.NewInstrumentationScope(), pcommon.NewResource(), pmetric.NewScopeMetrics(), pmetric.NewResourceMetrics(), options...)
+		},
+		WithCache: WithCache,
+		LocalCache: func(tCtx *TransformContext) pcommon.Map {
+			return tCtx.cache
+		},
+		ExternalCache: func(tCtx *TransformContext) *pcommon.Map {
+			return tCtx.externalCache
+		},
+	})
 }

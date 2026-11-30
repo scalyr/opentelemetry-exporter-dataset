@@ -23,23 +23,25 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "100 milliseconds",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "100ms", nil
 				},
 			},
 			expected: time.Duration(100000000),
-		}, {
+		},
+		{
 			name: "234 microseconds",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "234us", nil
 				},
 			},
 			expected: time.Duration(234000),
-		}, {
+		},
+		{
 			name: "777 nanoseconds",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "777ns", nil
 				},
 			},
@@ -48,7 +50,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "one second",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "1s", nil
 				},
 			},
@@ -57,7 +59,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "two hundred second",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "200s", nil
 				},
 			},
@@ -66,7 +68,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "three minutes",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "3m", nil
 				},
 			},
@@ -75,7 +77,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "45 minutes",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "45m", nil
 				},
 			},
@@ -84,7 +86,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "7 mins, 12 secs",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "7m12s", nil
 				},
 			},
@@ -93,7 +95,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "4 hours",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "4h", nil
 				},
 			},
@@ -102,7 +104,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "5 hours, 23 mins, 59 secs",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "5h23m59s", nil
 				},
 			},
@@ -111,7 +113,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "5 hours, 59 secs",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "5h59s", nil
 				},
 			},
@@ -120,7 +122,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "5 hours, 23 mins",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "5h23m", nil
 				},
 			},
@@ -129,7 +131,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "2 mins, 1 sec, 64 microsecs",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "2m1s64us", nil
 				},
 			},
@@ -138,7 +140,7 @@ func Test_Duration(t *testing.T) {
 		{
 			name: "59 hours, 1 min, 78 millisecs",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "59h1m78ms", nil
 				},
 			},
@@ -147,10 +149,9 @@ func Test_Duration(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			exprFunc, err := Duration(tt.duration)
-			assert.NoError(t, err)
+			exprFunc := parseDuration(tt.duration)
 			result, err := exprFunc(nil, nil)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result)
 		})
 	}
@@ -165,7 +166,7 @@ func Test_DurationError(t *testing.T) {
 		{
 			name: "empty duration",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "", nil
 				},
 			},
@@ -174,7 +175,7 @@ func Test_DurationError(t *testing.T) {
 		{
 			name: "empty duration",
 			duration: &ottl.StandardStringGetter[any]{
-				Getter: func(_ context.Context, _ any) (any, error) {
+				Getter: func(context.Context, any) (any, error) {
 					return "one second", nil
 				},
 			},
@@ -183,10 +184,61 @@ func Test_DurationError(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			exprFunc, err := Duration[any](tt.duration)
-			require.NoError(t, err)
-			_, err = exprFunc(context.Background(), nil)
+			exprFunc := parseDuration[any](tt.duration)
+			_, err := exprFunc(t.Context(), nil)
 			assert.ErrorContains(t, err, tt.expectedError)
 		})
+	}
+}
+
+func Test_DurationFactory(t *testing.T) {
+	t.Run("factory creation", func(t *testing.T) {
+		factory := NewDurationFactory[any]()
+		assert.Equal(t, "Duration", factory.Name())
+	})
+
+	t.Run("default arguments", func(t *testing.T) {
+		factory := NewDurationFactory[any]()
+		args := factory.CreateDefaultArguments()
+
+		assert.IsType(t, &durationArguments[any]{}, args)
+		assertArgumentFieldNames(t, args, []string{"Duration"})
+	})
+
+	t.Run("function creation", func(t *testing.T) {
+		factory := NewDurationFactory[any]()
+		args := factory.CreateDefaultArguments()
+		durationArgs, ok := args.(*durationArguments[any])
+		require.True(t, ok)
+		durationArgs.Duration = &ottl.StandardStringGetter[any]{
+			Getter: func(context.Context, any) (any, error) {
+				return "1h", nil
+			},
+		}
+
+		fn, err := factory.CreateFunction(ottl.FunctionContext{}, args)
+		require.NoError(t, err)
+		assert.NotNil(t, fn)
+	})
+
+	t.Run("invalid arguments type", func(t *testing.T) {
+		_, err := createDurationFunction[any](ottl.FunctionContext{}, "invalid args")
+		assert.ErrorContains(t, err, "DurationFactory args must be of type *durationArguments[K]")
+	})
+}
+
+func BenchmarkDuration(b *testing.B) {
+	exprFunc := parseDuration[any](&ottl.StandardStringGetter[any]{
+		Getter: func(context.Context, any) (any, error) {
+			return "5h23m59s", nil
+		},
+	})
+
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := exprFunc(ctx, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

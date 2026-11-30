@@ -4,18 +4,32 @@
 package reader
 
 import (
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/unicode"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/filetest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/attrs"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/emit"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/fingerprint"
-	internaltime "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/internal/time"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/internal/scanner"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/internal/filetest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/internal/stanzatime"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/split"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/trim"
 )
 
 func TestFileReader_FingerprintUpdated(t *testing.T) {
@@ -34,7 +48,7 @@ func TestFileReader_FingerprintUpdated(t *testing.T) {
 	defer reader.Close()
 
 	filetest.WriteString(t, temp, "testlog1\n")
-	reader.ReadToEnd(context.Background())
+	reader.ReadToEnd(t.Context())
 	sink.ExpectToken(t, []byte("testlog1"))
 	require.Equal(t, fingerprint.New([]byte("testlog1\n")), reader.Fingerprint)
 }
@@ -57,7 +71,6 @@ func TestFingerprintGrowsAndStops(t *testing.T) {
 	lineLens := []int{3, 5, 7, 11, 13, 17, 19, 23, 27}
 
 	for _, lineLen := range lineLens {
-		lineLen := lineLen
 		t.Run(fmt.Sprintf("%d", lineLen), func(t *testing.T) {
 			t.Parallel()
 
@@ -91,7 +104,7 @@ func TestFingerprintGrowsAndStops(t *testing.T) {
 				fileContent = append(fileContent, []byte(line)...)
 
 				filetest.WriteString(t, temp, line)
-				reader.ReadToEnd(context.Background())
+				reader.ReadToEnd(t.Context())
 				require.Equal(t, fingerprint.New(fileContent[:expectedFP]), reader.Fingerprint)
 			}
 		})
@@ -118,7 +131,6 @@ func TestFingerprintChangeSize(t *testing.T) {
 	lineLens := []int{3, 4, 5, 6, 7, 8, 11, 12, 13, 17, 19, 23, 27, 36}
 
 	for _, lineLen := range lineLens {
-		lineLen := lineLen
 		t.Run(fmt.Sprintf("%d", lineLen), func(t *testing.T) {
 			t.Parallel()
 
@@ -151,7 +163,7 @@ func TestFingerprintChangeSize(t *testing.T) {
 				fileContent = append(fileContent, []byte(line)...)
 
 				filetest.WriteString(t, temp, line)
-				reader.ReadToEnd(context.Background())
+				reader.ReadToEnd(t.Context())
 				require.Equal(t, fingerprint.New(fileContent[:expectedFP]), reader.Fingerprint)
 			}
 
@@ -167,7 +179,7 @@ func TestFingerprintChangeSize(t *testing.T) {
 			fileContent = append(fileContent, []byte(line)...)
 
 			filetest.WriteString(t, temp, line)
-			reader.ReadToEnd(context.Background())
+			reader.ReadToEnd(t.Context())
 			require.Equal(t, fingerprint.New(fileContent[:fpSizeUp]), reader.Fingerprint)
 
 			// Recreate the factory with a smaller fingerprint size
@@ -182,7 +194,7 @@ func TestFingerprintChangeSize(t *testing.T) {
 			fileContent = append(fileContent, []byte(line)...)
 
 			filetest.WriteString(t, temp, line)
-			reader.ReadToEnd(context.Background())
+			reader.ReadToEnd(t.Context())
 			require.Equal(t, fingerprint.New(fileContent[:fpSizeDown]), reader.Fingerprint)
 		})
 	}
@@ -191,6 +203,7 @@ func TestFingerprintChangeSize(t *testing.T) {
 func TestFlushPeriodEOF(t *testing.T) {
 	tempDir := t.TempDir()
 	temp := filetest.OpenTemp(t, tempDir)
+
 	// Create a long enough initial token, so the scanner can't read the whole file at once
 	aContentLength := 2 * 16 * 1024
 	content := []byte(strings.Repeat("a", aContentLength))
@@ -198,17 +211,608 @@ func TestFlushPeriodEOF(t *testing.T) {
 	_, err := temp.WriteString(string(content))
 	require.NoError(t, err)
 
-	// Make sure FlushPeriod is small, so it is guaranteed to expire
-	f, sink := testFactory(t, withFlushPeriod(5*time.Nanosecond))
+	flushPeriod := time.Millisecond
+	f, sink := testFactory(t, withFlushPeriod(flushPeriod))
 	fp, err := f.NewFingerprint(temp)
 	require.NoError(t, err)
 	r, err := f.NewReader(temp, fp)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), r.Offset)
 
-	internaltime.Now = internaltime.NewAlwaysIncreasingClock().Now
-	defer func() { internaltime.Now = time.Now }()
+	clock := stanzatime.NewAlwaysIncreasingClock()
+	stanzatime.Now = clock.Now
+	stanzatime.Since = clock.Since
+	defer func() {
+		stanzatime.Now = time.Now
+		stanzatime.Since = time.Since
+	}()
 
-	r.ReadToEnd(context.Background())
-	sink.ExpectTokens(t, content[0:aContentLength], []byte{'b'})
+	// First ReadToEnd should not emit only the terminated token
+	r.ReadToEnd(t.Context())
+	sink.ExpectToken(t, content[0:aContentLength])
+
+	// Advance time past the flush period
+	clock.Advance(2 * flushPeriod)
+
+	// Second ReadToEnd should emit the unterminated token because of flush timeout
+	r.ReadToEnd(t.Context())
+	sink.ExpectToken(t, []byte{'b'})
+}
+
+func TestUntermintedLongLogEntry(t *testing.T) {
+	tempDir := t.TempDir()
+	temp := filetest.OpenTemp(t, tempDir)
+
+	// Create a log entry longer than DefaultBufferSize (16KB) but shorter than maxLogSize
+	content := filetest.TokenWithLength(20 * 1024) // 20KB
+	_, err := temp.WriteString(string(content))    // no newline
+	require.NoError(t, err)
+
+	// Use a controlled clock. It advances by 1ns each time Now() is called, which may happen
+	// a few times during a call to ReadToEnd.
+	clock := stanzatime.NewAlwaysIncreasingClock()
+	stanzatime.Now = clock.Now
+	stanzatime.Since = clock.Since
+	defer func() {
+		stanzatime.Now = time.Now
+		stanzatime.Since = time.Since
+	}()
+
+	// Use a long flush period to ensure it does not expire DURING a ReadToEnd
+	flushPeriod := time.Second
+
+	f, sink := testFactory(t, withFlushPeriod(flushPeriod))
+	fp, err := f.NewFingerprint(temp)
+	require.NoError(t, err)
+	r, err := f.NewReader(temp, fp)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), r.Offset)
+
+	// First ReadToEnd should not emit anything as flush period hasn't expired
+	r.ReadToEnd(t.Context())
+	sink.ExpectNoCalls(t)
+
+	// Advance time past the flush period to test behavior after timer is expired
+	clock.Advance(2 * flushPeriod)
+
+	// Second ReadToEnd should emit the full untruncated token
+	r.ReadToEnd(t.Context())
+	sink.ExpectToken(t, content)
+
+	sink.ExpectNoCalls(t)
+}
+
+func TestUntermintedLogEntryGrows(t *testing.T) {
+	tempDir := t.TempDir()
+	temp := filetest.OpenTemp(t, tempDir)
+
+	// Create a log entry longer than DefaultBufferSize (16KB) but shorter than maxLogSize
+	content := filetest.TokenWithLength(20 * 1024) // 20KB
+	_, err := temp.WriteString(string(content))    // no newline
+	require.NoError(t, err)
+
+	// Use a controlled clock. It advances by 1ns each time Now() is called, which may happen
+	// a few times during a call to ReadToEnd.
+	clock := stanzatime.NewAlwaysIncreasingClock()
+	stanzatime.Now = clock.Now
+	stanzatime.Since = clock.Since
+	defer func() {
+		stanzatime.Now = time.Now
+		stanzatime.Since = time.Since
+	}()
+
+	// Use a long flush period to ensure it does not expire DURING a ReadToEnd
+	flushPeriod := time.Second
+
+	f, sink := testFactory(t, withFlushPeriod(flushPeriod))
+	fp, err := f.NewFingerprint(temp)
+	require.NoError(t, err)
+	r, err := f.NewReader(temp, fp)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), r.Offset)
+
+	// First ReadToEnd should not emit anything as flush period hasn't expired
+	r.ReadToEnd(t.Context())
+	sink.ExpectNoCalls(t)
+
+	// Advance time past the flush period to test behavior after timer is expired
+	clock.Advance(2 * flushPeriod)
+
+	// Write additional unterminated content to ensure all is picked up in the same token
+	// The flusher should notice new data and not return anything on the next call
+	additionalContext := filetest.TokenWithLength(1024)
+	_, err = temp.WriteString(string(additionalContext)) // no newline
+	require.NoError(t, err)
+
+	r.ReadToEnd(t.Context())
+	sink.ExpectNoCalls(t)
+
+	// Advance time past the flush period to test behavior after timer is expired
+	clock.Advance(2 * flushPeriod)
+
+	// Finally, since we haven't seen new data, flusher should emit the token
+	r.ReadToEnd(t.Context())
+	sink.ExpectToken(t, append(content, additionalContext...))
+
+	sink.ExpectNoCalls(t)
+}
+
+// TestFileCacheAdvise verifies that enabling file_cache_advise does not affect the
+// correctness of token emission.
+func TestFileCacheAdvise(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	temp := filetest.OpenTemp(t, tempDir)
+
+	const numLines = 10
+	for i := range numLines {
+		filetest.WriteString(t, temp, fmt.Sprintf("log line %d\n", i))
+	}
+
+	f, sink := testFactory(t)
+	fp, err := f.NewFingerprint(temp)
+	require.NoError(t, err)
+	r, err := f.NewReader(temp, fp)
+	require.NoError(t, err)
+	defer r.Close()
+
+	r.fileCacheAdvise = true
+	r.maxBatchSize = 3
+
+	r.ReadToEnd(t.Context())
+
+	for i := range numLines {
+		sink.ExpectToken(t, fmt.Appendf(nil, "log line %d", i))
+	}
+	sink.ExpectNoCalls(t)
+}
+
+func BenchmarkFileReadASCII(b *testing.B) {
+	benchmarkFileRead(b, unicode.UTF8, string(filetest.TokenWithLength(999)))
+}
+
+func BenchmarkFileReadUTF8(b *testing.B) {
+	benchmarkFileRead(b, unicode.UTF8, strings.Repeat("hello é✨🌍🚀!", 50))
+}
+
+func BenchmarkFileReadInvalidUTF8(b *testing.B) {
+	line := string(filetest.TokenWithLength(998)) + "\xff"
+	require.False(b, utf8.ValidString(line))
+	benchmarkFileRead(b, unicode.UTF8, line)
+}
+
+func BenchmarkFileReadUTF16(b *testing.B) {
+	utf16le := unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM)
+	benchmarkFileRead(b, utf16le, strings.Repeat("hello é✨🌍🚀!", 50))
+}
+
+func benchmarkFileRead(b *testing.B, enc encoding.Encoding, line string) {
+	fileName, f, counter := setupBenchmark(b, enc, line)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; b.Loop(); i++ {
+		file, err := os.OpenFile(fileName, os.O_CREATE|os.O_RDWR, 0o600)
+		require.NoError(b, err)
+		fp, err := f.NewFingerprint(file)
+		require.NoError(b, err)
+		reader, err := f.NewReader(file, fp)
+		require.NoError(b, err)
+		reader.ReadToEnd(b.Context())
+		assert.EqualValues(b, (i+1)*101, counter.Load())
+		reader.Close()
+	}
+}
+
+func BenchmarkReadContentsASCII(b *testing.B) {
+	benchmarkReadContents(b, unicode.UTF8, string(filetest.TokenWithLength(999)))
+}
+
+func BenchmarkReadContentsUTF8(b *testing.B) {
+	benchmarkReadContents(b, unicode.UTF8, strings.Repeat("hello é✨🌍🚀!", 50))
+}
+
+func BenchmarkReadContentsInvalidUTF8(b *testing.B) {
+	line := string(filetest.TokenWithLength(998)) + "\xff"
+	require.False(b, utf8.ValidString(line))
+	benchmarkReadContents(b, unicode.UTF8, line)
+}
+
+func BenchmarkReadContentsUTF16(b *testing.B) {
+	utf16le := unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM)
+	benchmarkReadContents(b, utf16le, strings.Repeat("hello é✨🌍🚀!", 50))
+}
+
+func benchmarkReadContents(b *testing.B, enc encoding.Encoding, line string) {
+	fileName, f, counter := setupBenchmark(b, enc, line)
+
+	file, err := os.OpenFile(fileName, os.O_RDONLY, 0o600)
+	require.NoError(b, err)
+	defer file.Close()
+
+	fp, err := f.NewFingerprint(file)
+	require.NoError(b, err)
+	reader, err := f.NewReader(file, fp)
+	require.NoError(b, err)
+	defer reader.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; b.Loop(); i++ {
+		reader.Offset = 0
+		reader.RecordNum = 0
+		reader.ReadToEnd(b.Context())
+		assert.EqualValues(b, (i+1)*101, counter.Load())
+	}
+}
+
+func setupBenchmark(b *testing.B, enc encoding.Encoding, line string) (string, *Factory, *atomic.Int64) {
+	tempDir := b.TempDir()
+	temp := filetest.OpenTemp(b, tempDir)
+
+	firstLine := temp.Name() + "\n"
+	encodedLine := line + "\n"
+	if enc != unicode.UTF8 {
+		encoder := enc.NewEncoder()
+		var err error
+		firstLine, err = encoder.String(firstLine)
+		require.NoError(b, err)
+		encodedLine, err = encoder.String(encodedLine)
+		require.NoError(b, err)
+	}
+	_, err := temp.WriteString(firstLine)
+	require.NoError(b, err)
+
+	for range 100 {
+		_, err = temp.WriteString(encodedLine)
+		require.NoError(b, err)
+	}
+
+	counter := &atomic.Int64{}
+	f := newTestFactoryWithEncoding(b, enc, func(_ context.Context, tokens [][]byte, _ map[string]any, _ int64, _ []int64) error {
+		counter.Add(int64(len(tokens)))
+		return nil
+	})
+	return temp.Name(), f, counter
+}
+
+func newTestFactory(tb testing.TB, callback emit.Callback) *Factory {
+	return newTestFactoryWithEncoding(tb, unicode.UTF8, callback)
+}
+
+func newTestFactoryWithEncoding(tb testing.TB, enc encoding.Encoding, callback emit.Callback) *Factory {
+	splitFunc, err := split.Config{}.Func(enc, false, defaultMaxLogSize)
+	require.NoError(tb, err)
+
+	return &Factory{
+		TelemetrySettings: componenttest.NewNopTelemetrySettings(),
+		FromBeginning:     true,
+		FingerprintSize:   fingerprint.DefaultSize,
+		InitialBufferSize: scanner.DefaultBufferSize,
+		MaxLogSize:        defaultMaxLogSize,
+		Encoding:          enc,
+		SplitFunc:         splitFunc,
+		TrimFunc:          trim.Whitespace,
+		FlushTimeout:      defaultFlushPeriod,
+		EmitFunc:          callback,
+		Attributes: attrs.Resolver{
+			IncludeFileName: true,
+		},
+	}
+}
+
+func TestReadContentsCancelledDuringEmit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		content           string
+		maxBatchSize      int
+		cancelOnCall      int
+		expectedOffset    int64
+		expectedRecordNum int64
+	}{
+		{
+			name:              "full_batch",
+			content:           "line1\nline2\nline3\nline4\n",
+			maxBatchSize:      2,
+			cancelOnCall:      2,
+			expectedOffset:    int64(len("line1\nline2\n")),
+			expectedRecordNum: 2,
+		},
+		{
+			name:              "end_of_file",
+			content:           "line1\nline2\n",
+			maxBatchSize:      100,
+			cancelOnCall:      1,
+			expectedOffset:    0,
+			expectedRecordNum: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			temp := filetest.OpenTemp(t, t.TempDir())
+			filetest.WriteString(t, temp, tc.content)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var calls int
+			f := newTestFactory(t, func(ctx context.Context, _ [][]byte, _ map[string]any, _ int64, _ []int64) error {
+				calls++
+				if calls == tc.cancelOnCall {
+					// Simulate Stop() canceling the context while the emit is blocked.
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			})
+
+			fp, err := f.NewFingerprint(temp)
+			require.NoError(t, err)
+			reader, err := f.NewReader(filetest.OpenFile(t, temp.Name()), fp)
+			require.NoError(t, err)
+			defer reader.Close()
+			reader.maxBatchSize = tc.maxBatchSize
+
+			reader.ReadToEnd(ctx)
+
+			assert.Equal(t, tc.cancelOnCall, calls)
+			assert.Equal(t, tc.expectedOffset, reader.Offset)
+			assert.Equal(t, tc.expectedRecordNum, reader.RecordNum)
+		})
+	}
+}
+
+func TestReadContentsEmitErrorAdvancesOffset(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		content       string
+		maxBatchSize  int
+		expectedCalls int
+	}{
+		{
+			name:          "full_batch",
+			content:       "line1\nline2\nline3\nline4\n",
+			maxBatchSize:  2,
+			expectedCalls: 2,
+		},
+		{
+			name:          "end_of_file",
+			content:       "line1\nline2\n",
+			maxBatchSize:  100,
+			expectedCalls: 1,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			temp := filetest.OpenTemp(t, t.TempDir())
+			filetest.WriteString(t, temp, tc.content)
+
+			var calls int
+			f := newTestFactory(t, func(context.Context, [][]byte, map[string]any, int64, []int64) error {
+				calls++
+				return errors.New("emit failed")
+			})
+
+			fp, err := f.NewFingerprint(temp)
+			require.NoError(t, err)
+			reader, err := f.NewReader(filetest.OpenFile(t, temp.Name()), fp)
+			require.NoError(t, err)
+			defer reader.Close()
+			reader.maxBatchSize = tc.maxBatchSize
+
+			reader.ReadToEnd(t.Context())
+
+			// The context is still live, so a failed emit is not retried: the offset moves past the batch.
+			assert.Equal(t, tc.expectedCalls, calls)
+			assert.Equal(t, int64(len(tc.content)), reader.Offset)
+			assert.Equal(t, int64(strings.Count(tc.content, "\n")), reader.RecordNum)
+
+			// A later poll must not emit the failed batches again.
+			reader.ReadToEnd(t.Context())
+			assert.Equal(t, tc.expectedCalls, calls)
+		})
+	}
+}
+
+// errAfterCallsCtx reports cancellation once Err has been called more than n times. It cancels
+// deterministically at a point that has no other hook, e.g. after the last emit has been checked.
+type errAfterCallsCtx struct {
+	context.Context
+	n     int
+	calls int
+}
+
+func (c *errAfterCallsCtx) Err() error {
+	c.calls++
+	if c.calls > c.n {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestGzipCanceledAfterLastEmit(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "test.log.gz")
+	gzipFile, err := os.Create(path)
+	require.NoError(t, err)
+	gzipWriter := gzip.NewWriter(gzipFile)
+	_, err = gzipWriter.Write([]byte("line1\nline2\nline3\nline4\n"))
+	require.NoError(t, err)
+	require.NoError(t, gzipWriter.Close())
+	require.NoError(t, gzipFile.Close())
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+
+	var calls int
+	f := newTestFactory(t, func(context.Context, [][]byte, map[string]any, int64, []int64) error {
+		calls++
+		return nil
+	})
+	f.Compression = "gzip"
+
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	fp, err := f.NewFingerprint(file)
+	require.NoError(t, err)
+	reader, err := f.NewReader(file, fp)
+	require.NoError(t, err)
+	defer reader.Close()
+	reader.maxBatchSize = 2
+
+	// Each emitted batch checks the context once, so with 2 batches the context is reported as
+	// canceled only after the last batch has been emitted successfully.
+	ctx := &errAfterCallsCtx{Context: t.Context(), n: 2}
+	reader.ReadToEnd(ctx)
+
+	require.Equal(t, 2, calls)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	// Every batch was emitted before the cancellation, so the chunk is checkpointed instead of being
+	// rolled back and read again.
+	assert.Equal(t, info.Size(), reader.Offset)
+	assert.Equal(t, int64(4), reader.RecordNum)
+}
+
+func TestDeleteAtEOFCancelledDuringEmit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		cancel         bool
+		expectDeleted  bool
+		expectedOffset int64
+	}{
+		{
+			name:           "emit_cancelled",
+			cancel:         true,
+			expectDeleted:  false,
+			expectedOffset: 0,
+		},
+		{
+			name:           "emit_succeeded",
+			cancel:         false,
+			expectDeleted:  true,
+			expectedOffset: int64(len("line1\nline2\n")),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			temp := filetest.OpenTemp(t, t.TempDir())
+			filetest.WriteString(t, temp, "line1\nline2\n")
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			f := newTestFactory(t, func(ctx context.Context, _ [][]byte, _ map[string]any, _ int64, _ []int64) error {
+				if tc.cancel {
+					// Simulate Stop() canceling the context while the emit is blocked.
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			})
+			f.DeleteAtEOF = true
+
+			fp, err := f.NewFingerprint(temp)
+			require.NoError(t, err)
+			require.NoError(t, temp.Close())
+			reader, err := f.NewReader(filetest.OpenFile(t, temp.Name()), fp)
+			require.NoError(t, err)
+			defer reader.Close()
+
+			reader.ReadToEnd(ctx)
+
+			assert.Equal(t, tc.expectedOffset, reader.Offset)
+			if tc.expectDeleted {
+				assert.NoFileExists(t, temp.Name())
+			} else {
+				assert.FileExists(t, temp.Name())
+			}
+		})
+	}
+}
+
+func TestGzipCancelledDuringEmit(t *testing.T) {
+	t.Parallel()
+
+	for _, deleteAtEOF := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete_at_eof_%t", deleteAtEOF), func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "test.log.gz")
+			gzipFile, err := os.Create(path)
+			require.NoError(t, err)
+			gzipWriter := gzip.NewWriter(gzipFile)
+			_, err = gzipWriter.Write([]byte("line1\nline2\nline3\nline4\n"))
+			require.NoError(t, err)
+			require.NoError(t, gzipWriter.Close())
+			require.NoError(t, gzipFile.Close())
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var calls int
+			f := newTestFactory(t, func(ctx context.Context, _ [][]byte, _ map[string]any, _ int64, _ []int64) error {
+				calls++
+				if calls == 2 {
+					// Simulate Stop() canceling the context while the emit is blocked.
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			})
+			f.Compression = "gzip"
+			f.DeleteAtEOF = deleteAtEOF
+
+			file, err := os.Open(path)
+			require.NoError(t, err)
+			fp, err := f.NewFingerprint(file)
+			require.NoError(t, err)
+			reader, err := f.NewReader(file, fp)
+			require.NoError(t, err)
+			reader.maxBatchSize = 2
+
+			reader.ReadToEnd(ctx)
+			metadata := reader.Close()
+
+			// The interrupted chunk must not be checkpointed.
+			assert.Equal(t, int64(0), metadata.Offset)
+			assert.Equal(t, int64(0), metadata.RecordNum)
+			assert.FileExists(t, path)
+
+			// After a restart the whole chunk is read again.
+			restarted, sink := testFactory(t, withCompression("gzip"))
+			restarted.DeleteAtEOF = deleteAtEOF
+			file, err = os.Open(path)
+			require.NoError(t, err)
+			reader, err = restarted.NewReaderFromMetadata(file, metadata)
+			require.NoError(t, err)
+
+			reader.ReadToEnd(t.Context())
+			sink.ExpectTokens(t, []byte("line1"), []byte("line2"), []byte("line3"), []byte("line4"))
+			assert.Equal(t, int64(4), reader.RecordNum)
+			reader.Close()
+
+			if deleteAtEOF {
+				assert.NoFileExists(t, path)
+			} else {
+				assert.FileExists(t, path)
+			}
+		})
+	}
 }

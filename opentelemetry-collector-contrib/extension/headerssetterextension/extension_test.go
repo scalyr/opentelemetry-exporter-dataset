@@ -4,17 +4,22 @@
 package headerssetterextension
 
 import (
-	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/client"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configopaque"
 )
 
 type mockRoundTripper struct{}
 
-func (m *mockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+func (*mockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp := &http.Response{StatusCode: http.StatusOK, Header: map[string][]string{}}
 	for k, v := range req.Header {
 		resp.Header.Set(k, v[0])
@@ -34,12 +39,12 @@ func TestRoundTripper(t *testing.T) {
 			assert.NotNil(t, roundTripper)
 
 			ctx := client.NewContext(
-				context.Background(),
+				t.Context(),
 				client.Info{
 					Metadata: tt.metadata,
 				},
 			)
-			req, err := http.NewRequestWithContext(ctx, "GET", "", nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "", http.NoBody)
 			assert.NoError(t, err)
 			assert.NotNil(t, req)
 
@@ -69,7 +74,7 @@ func TestPerRPCCredentials(t *testing.T) {
 			assert.NotNil(t, perRPC)
 
 			ctx := client.NewContext(
-				context.Background(),
+				t.Context(),
 				client.Info{Metadata: tt.metadata},
 			)
 
@@ -89,7 +94,7 @@ func TestPerRPCCredentials(t *testing.T) {
 
 var (
 	mrt           = &mockRoundTripper{}
-	header        = "header_name"
+	headername    = "header_name"
 	anotherHeader = "another_header_name"
 	tests         = []struct {
 		cfg             *Config
@@ -100,9 +105,9 @@ var (
 			cfg: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:         &header,
+						Key:         &headername,
 						Action:      INSERT,
-						FromContext: stringp("tenant"),
+						FromContext: new("tenant"),
 					},
 				},
 			},
@@ -117,9 +122,9 @@ var (
 			cfg: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:    &header,
+						Key:    &headername,
 						Action: INSERT,
-						Value:  stringp("config value"),
+						Value:  new(configopaque.String("config value")),
 					},
 				},
 			},
@@ -131,14 +136,14 @@ var (
 			cfg: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:         &header,
+						Key:         &headername,
 						Action:      INSERT,
-						FromContext: stringp("tenant"),
+						FromContext: new("tenant"),
 					},
 					{
 						Key:         &anotherHeader,
 						Action:      INSERT,
-						FromContext: stringp("tenant"),
+						FromContext: new("tenant"),
 					},
 				},
 			},
@@ -154,9 +159,9 @@ var (
 			cfg: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:         &header,
+						Key:         &headername,
 						Action:      INSERT,
-						FromContext: stringp(""),
+						FromContext: new(""),
 					},
 				},
 			},
@@ -168,9 +173,9 @@ var (
 			cfg: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:    &header,
+						Key:    &headername,
 						Action: INSERT,
-						Value:  stringp(""),
+						Value:  new(configopaque.String("")),
 					},
 				},
 			},
@@ -182,14 +187,14 @@ var (
 			cfg: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:         &header,
+						Key:         &headername,
 						Action:      INSERT,
-						FromContext: stringp("tenant"),
+						FromContext: new("tenant"),
 					},
 					{
 						Key:         &anotherHeader,
 						Action:      INSERT,
-						FromContext: stringp("tenant_"),
+						FromContext: new("tenant_"),
 					},
 				},
 			},
@@ -205,9 +210,9 @@ var (
 			cfg: &Config{
 				HeadersConfig: []HeaderConfig{
 					{
-						Key:         &header,
+						Key:         &headername,
 						Action:      INSERT,
-						FromContext: stringp("tenant_"),
+						FromContext: new("tenant_"),
 					},
 				},
 			},
@@ -218,9 +223,230 @@ var (
 				"header_name": "",
 			},
 		},
+		{
+			cfg: &Config{
+				HeadersConfig: []HeaderConfig{
+					{
+						Key:          &headername,
+						Action:       INSERT,
+						FromContext:  new("tenant"),
+						DefaultValue: new(configopaque.String("default_tenant")),
+					},
+				},
+			},
+			metadata: client.NewMetadata(
+				map[string][]string{},
+			),
+			expectedHeaders: map[string]string{
+				"header_name": "default_tenant",
+			},
+		},
+		{
+			cfg: &Config{
+				HeadersConfig: []HeaderConfig{
+					{
+						Key:          &headername,
+						Action:       INSERT,
+						FromContext:  new("tenant"),
+						DefaultValue: new(configopaque.String("default_tenant")),
+					},
+				},
+			},
+			metadata: client.NewMetadata(
+				map[string][]string{"tenant": {"acme"}},
+			),
+			expectedHeaders: map[string]string{
+				"header_name": "acme",
+			},
+		},
 	}
 )
 
-func stringp(str string) *string {
-	return &str
+func TestRoundTripper_FileSource(t *testing.T) {
+	dir := t.TempDir()
+	apiKeyFile := filepath.Join(dir, "api-key")
+	require.NoError(t, os.WriteFile(apiKeyFile, []byte("secret123"), 0o600))
+
+	headerKey := "X-API-Key"
+	cfg := &Config{
+		HeadersConfig: []HeaderConfig{
+			{
+				Key:       &headerKey,
+				Action:    UPSERT,
+				ValueFile: &apiKeyFile,
+			},
+		},
+	}
+
+	ext, err := newHeadersSetterExtension(cfg, componenttest.NewNopTelemetrySettings().Logger)
+	require.NoError(t, err)
+	require.NotNil(t, ext)
+
+	require.NoError(t, ext.start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ext.shutdown(t.Context())) }()
+
+	roundTripper, err := ext.RoundTripper(mrt)
+	require.NoError(t, err)
+	require.NotNil(t, roundTripper)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "", http.NoBody)
+	require.NoError(t, err)
+
+	resp, err := roundTripper.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, "secret123", resp.Header.Get("X-API-Key"))
+}
+
+func TestRoundTripper_FileSource_UpdatesOnChange(t *testing.T) {
+	dir := t.TempDir()
+	apiKeyFile := filepath.Join(dir, "api-key")
+	require.NoError(t, os.WriteFile(apiKeyFile, []byte("original"), 0o600))
+
+	headerKey := "X-API-Key"
+	cfg := &Config{
+		HeadersConfig: []HeaderConfig{
+			{
+				Key:       &headerKey,
+				Action:    UPSERT,
+				ValueFile: &apiKeyFile,
+			},
+		},
+	}
+
+	ext, err := newHeadersSetterExtension(cfg, componenttest.NewNopTelemetrySettings().Logger)
+	require.NoError(t, err)
+	require.NoError(t, ext.start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ext.shutdown(t.Context())) }()
+
+	roundTripper, err := ext.RoundTripper(mrt)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "", http.NoBody)
+	require.NoError(t, err)
+
+	resp, err := roundTripper.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, "original", resp.Header.Get("X-API-Key"))
+
+	// Update the file
+	require.NoError(t, os.WriteFile(apiKeyFile, []byte("updated"), 0o600))
+
+	// Verify the header value updates
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "", http.NoBody)
+		assert.NoError(c, err)
+		resp, err := roundTripper.RoundTrip(req)
+		assert.NoError(c, err)
+		assert.Equal(c, "updated", resp.Header.Get("X-API-Key"))
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestPerRPCCredentials_FileSource(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("bearer-token-123"), 0o600))
+
+	headerKey := "Authorization"
+	cfg := &Config{
+		HeadersConfig: []HeaderConfig{
+			{
+				Key:       &headerKey,
+				Action:    INSERT,
+				ValueFile: &tokenFile,
+			},
+		},
+	}
+
+	ext, err := newHeadersSetterExtension(cfg, componenttest.NewNopTelemetrySettings().Logger)
+	require.NoError(t, err)
+	require.NoError(t, ext.start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ext.shutdown(t.Context())) }()
+
+	perRPC, err := ext.PerRPCCredentials()
+	require.NoError(t, err)
+	require.NotNil(t, perRPC)
+
+	metadata, err := perRPC.GetRequestMetadata(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "bearer-token-123", metadata["Authorization"])
+}
+
+func TestPerRPCCredentials_FileSource_UpdatesOnChange(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("token-v1"), 0o600))
+
+	headerKey := "X-Auth-Token"
+	cfg := &Config{
+		HeadersConfig: []HeaderConfig{
+			{
+				Key:       &headerKey,
+				Action:    UPSERT,
+				ValueFile: &tokenFile,
+			},
+		},
+	}
+
+	ext, err := newHeadersSetterExtension(cfg, componenttest.NewNopTelemetrySettings().Logger)
+	require.NoError(t, err)
+	require.NoError(t, ext.start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ext.shutdown(t.Context())) }()
+
+	perRPC, err := ext.PerRPCCredentials()
+	require.NoError(t, err)
+
+	metadata, err := perRPC.GetRequestMetadata(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "token-v1", metadata["X-Auth-Token"])
+
+	// Update the file
+	require.NoError(t, os.WriteFile(tokenFile, []byte("token-v2"), 0o600))
+
+	// Verify the metadata updates
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		metadata, err := perRPC.GetRequestMetadata(t.Context())
+		assert.NoError(c, err)
+		assert.Equal(c, "token-v2", metadata["X-Auth-Token"])
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestFileSource_MultipleHeaders(t *testing.T) {
+	dir := t.TempDir()
+	apiKeyFile := filepath.Join(dir, "api-key")
+	tokenFile := filepath.Join(dir, "token")
+	require.NoError(t, os.WriteFile(apiKeyFile, []byte("key123"), 0o600))
+	require.NoError(t, os.WriteFile(tokenFile, []byte("token456"), 0o600))
+
+	apiKeyHeader := "X-API-Key"
+	tokenHeader := "X-Token"
+	cfg := &Config{
+		HeadersConfig: []HeaderConfig{
+			{
+				Key:       &apiKeyHeader,
+				Action:    UPSERT,
+				ValueFile: &apiKeyFile,
+			},
+			{
+				Key:       &tokenHeader,
+				Action:    INSERT,
+				ValueFile: &tokenFile,
+			},
+		},
+	}
+
+	ext, err := newHeadersSetterExtension(cfg, componenttest.NewNopTelemetrySettings().Logger)
+	require.NoError(t, err)
+	require.NoError(t, ext.start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ext.shutdown(t.Context())) }()
+
+	roundTripper, err := ext.RoundTripper(mrt)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "", http.NoBody)
+	require.NoError(t, err)
+
+	resp, err := roundTripper.RoundTrip(req)
+	require.NoError(t, err)
+	assert.Equal(t, "key123", resp.Header.Get("X-API-Key"))
+	assert.Equal(t, "token456", resp.Header.Get("X-Token"))
 }

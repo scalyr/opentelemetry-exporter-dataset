@@ -17,16 +17,18 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/exp/metrics/identity"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/intervalprocessor/internal/data"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/intervalprocessor/internal/metrics"
 )
 
-var _ processor.Metrics = (*Processor)(nil)
+var _ processor.Metrics = (*intervalProcessor)(nil)
 
-type Processor struct {
+type intervalProcessor struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	logger *zap.Logger
 
+	wg        sync.WaitGroup
 	stateLock sync.Mutex
 
 	md                 pmetric.Metrics
@@ -36,16 +38,17 @@ type Processor struct {
 	numberLookup       map[identity.Stream]pmetric.NumberDataPoint
 	histogramLookup    map[identity.Stream]pmetric.HistogramDataPoint
 	expHistogramLookup map[identity.Stream]pmetric.ExponentialHistogramDataPoint
+	summaryLookup      map[identity.Stream]pmetric.SummaryDataPoint
 
-	exportInterval time.Duration
+	config *Config
 
 	nextConsumer consumer.Metrics
 }
 
-func newProcessor(config *Config, log *zap.Logger, nextConsumer consumer.Metrics) *Processor {
+func newProcessor(config *Config, log *zap.Logger, nextConsumer consumer.Metrics) *intervalProcessor {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	return &Processor{
+	return &intervalProcessor{
 		ctx:    ctx,
 		cancel: cancel,
 		logger: log,
@@ -59,40 +62,45 @@ func newProcessor(config *Config, log *zap.Logger, nextConsumer consumer.Metrics
 		numberLookup:       map[identity.Stream]pmetric.NumberDataPoint{},
 		histogramLookup:    map[identity.Stream]pmetric.HistogramDataPoint{},
 		expHistogramLookup: map[identity.Stream]pmetric.ExponentialHistogramDataPoint{},
+		summaryLookup:      map[identity.Stream]pmetric.SummaryDataPoint{},
 
-		exportInterval: config.Interval,
+		config: config,
 
 		nextConsumer: nextConsumer,
 	}
 }
 
-func (p *Processor) Start(_ context.Context, _ component.Host) error {
-	exportTicker := time.NewTicker(p.exportInterval)
-	go func() {
+func (p *intervalProcessor) Start(_ context.Context, _ component.Host) error {
+	exportTicker := time.NewTicker(p.config.Interval)
+	p.wg.Go(func() {
 		for {
 			select {
 			case <-p.ctx.Done():
 				exportTicker.Stop()
+				// Flush remaining buffered metrics before exiting.
+				// Use context.Background() since p.ctx is already cancelled.
+				p.exportMetrics(context.Background())
 				return
 			case <-exportTicker.C:
-				p.exportMetrics()
+				p.exportMetrics(p.ctx)
 			}
 		}
-	}()
+	})
 
 	return nil
 }
 
-func (p *Processor) Shutdown(_ context.Context) error {
+func (p *intervalProcessor) Shutdown(_ context.Context) error {
 	p.cancel()
+	p.wg.Wait()
 	return nil
 }
 
-func (p *Processor) Capabilities() consumer.Capabilities {
+func (*intervalProcessor) Capabilities() consumer.Capabilities {
 	return consumer.Capabilities{MutatesData: true}
 }
 
-func (p *Processor) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) error {
+func (p *intervalProcessor) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) error {
 	var errs error
 
 	p.stateLock.Lock()
@@ -102,8 +110,22 @@ func (p *Processor) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) erro
 		rm.ScopeMetrics().RemoveIf(func(sm pmetric.ScopeMetrics) bool {
 			sm.Metrics().RemoveIf(func(m pmetric.Metric) bool {
 				switch m.Type() {
-				case pmetric.MetricTypeGauge, pmetric.MetricTypeSummary:
-					return false
+				case pmetric.MetricTypeSummary:
+					if p.config.PassThrough.Summary {
+						return false
+					}
+
+					mClone, metricID := p.getOrCloneMetric(rm, sm, m)
+					aggregateDataPoints(m.Summary().DataPoints(), mClone.Summary().DataPoints(), metricID, p.summaryLookup)
+					return true
+				case pmetric.MetricTypeGauge:
+					if p.config.PassThrough.Gauge {
+						return false
+					}
+
+					mClone, metricID := p.getOrCloneMetric(rm, sm, m)
+					aggregateDataPoints(m.Gauge().DataPoints(), mClone.Gauge().DataPoints(), metricID, p.numberLookup)
+					return true
 				case pmetric.MetricTypeSum:
 					// Check if we care about this value
 					sum := m.Sum()
@@ -112,38 +134,44 @@ func (p *Processor) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) erro
 						return false
 					}
 
-					if sum.AggregationTemporality() != pmetric.AggregationTemporalityCumulative {
-						return false
-					}
+					temporality := sum.AggregationTemporality()
 
 					mClone, metricID := p.getOrCloneMetric(rm, sm, m)
 					cloneSum := mClone.Sum()
 
-					aggregateDataPoints(sum.DataPoints(), cloneSum.DataPoints(), metricID, p.numberLookup)
+					if temporality == pmetric.AggregationTemporalityCumulative {
+						aggregateDataPoints(sum.DataPoints(), cloneSum.DataPoints(), metricID, p.numberLookup)
+					} else {
+						aggregateDeltaDataPoints(sum.DataPoints(), cloneSum.DataPoints(), metricID, p.numberLookup, data.Adder{}.Numbers)
+					}
 					return true
 				case pmetric.MetricTypeHistogram:
 					histogram := m.Histogram()
 
-					if histogram.AggregationTemporality() != pmetric.AggregationTemporalityCumulative {
-						return false
-					}
+					temporality := histogram.AggregationTemporality()
 
 					mClone, metricID := p.getOrCloneMetric(rm, sm, m)
 					cloneHistogram := mClone.Histogram()
 
-					aggregateDataPoints(histogram.DataPoints(), cloneHistogram.DataPoints(), metricID, p.histogramLookup)
+					if temporality == pmetric.AggregationTemporalityCumulative {
+						aggregateDataPoints(histogram.DataPoints(), cloneHistogram.DataPoints(), metricID, p.histogramLookup)
+					} else {
+						aggregateDeltaDataPoints(histogram.DataPoints(), cloneHistogram.DataPoints(), metricID, p.histogramLookup, data.Adder{}.Histograms)
+					}
 					return true
 				case pmetric.MetricTypeExponentialHistogram:
 					expHistogram := m.ExponentialHistogram()
 
-					if expHistogram.AggregationTemporality() != pmetric.AggregationTemporalityCumulative {
-						return false
-					}
+					temporality := expHistogram.AggregationTemporality()
 
 					mClone, metricID := p.getOrCloneMetric(rm, sm, m)
 					cloneExpHistogram := mClone.ExponentialHistogram()
 
-					aggregateDataPoints(expHistogram.DataPoints(), cloneExpHistogram.DataPoints(), metricID, p.expHistogramLookup)
+					if temporality == pmetric.AggregationTemporalityCumulative {
+						aggregateDataPoints(expHistogram.DataPoints(), cloneExpHistogram.DataPoints(), metricID, p.expHistogramLookup)
+					} else {
+						aggregateDeltaDataPoints(expHistogram.DataPoints(), cloneExpHistogram.DataPoints(), metricID, p.expHistogramLookup, data.Adder{}.Exponential)
+					}
 					return true
 				default:
 					errs = errors.Join(fmt.Errorf("invalid MetricType %d", m.Type()))
@@ -162,7 +190,7 @@ func (p *Processor) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) erro
 	return errs
 }
 
-func aggregateDataPoints[DPS metrics.DataPointSlice[DP], DP metrics.DataPoint[DP]](dataPoints DPS, mCloneDataPoints DPS, metricID identity.Metric, dpLookup map[identity.Stream]DP) {
+func aggregateDataPoints[DPS metrics.DataPointSlice[DP], DP metrics.DataPoint[DP]](dataPoints, mCloneDataPoints DPS, metricID identity.Metric, dpLookup map[identity.Stream]DP) {
 	for i := 0; i < dataPoints.Len(); i++ {
 		dp := dataPoints.At(i)
 
@@ -185,7 +213,31 @@ func aggregateDataPoints[DPS metrics.DataPointSlice[DP], DP metrics.DataPoint[DP
 	}
 }
 
-func (p *Processor) exportMetrics() {
+func aggregateDeltaDataPoints[DPS metrics.DataPointSlice[DP], DP metrics.DataPoint[DP]](dataPoints, mCloneDataPoints DPS, metricID identity.Metric, dpLookup map[identity.Stream]DP, addFunc func(state, dp DP)) {
+	for i := 0; i < dataPoints.Len(); i++ {
+		dp := dataPoints.At(i)
+
+		streamID := identity.OfStream(metricID, dp)
+		existingDP, ok := dpLookup[streamID]
+		if !ok {
+			dpClone := mCloneDataPoints.AppendEmpty()
+			dp.CopyTo(dpClone)
+			dpLookup[streamID] = dpClone
+			continue
+		}
+
+		addFunc(existingDP, dp)
+
+		if dp.StartTimestamp() < existingDP.StartTimestamp() || existingDP.StartTimestamp() == 0 {
+			existingDP.SetStartTimestamp(dp.StartTimestamp())
+		}
+		if dp.Timestamp() > existingDP.Timestamp() {
+			existingDP.SetTimestamp(dp.Timestamp())
+		}
+	}
+}
+
+func (p *intervalProcessor) exportMetrics(ctx context.Context) {
 	md := func() pmetric.Metrics {
 		p.stateLock.Lock()
 		defer p.stateLock.Unlock()
@@ -202,16 +254,17 @@ func (p *Processor) exportMetrics() {
 		clear(p.numberLookup)
 		clear(p.histogramLookup)
 		clear(p.expHistogramLookup)
+		clear(p.summaryLookup)
 
 		return out
 	}()
 
-	if err := p.nextConsumer.ConsumeMetrics(p.ctx, md); err != nil {
+	if err := p.nextConsumer.ConsumeMetrics(ctx, md); err != nil {
 		p.logger.Error("Metrics export failed", zap.Error(err))
 	}
 }
 
-func (p *Processor) getOrCloneMetric(rm pmetric.ResourceMetrics, sm pmetric.ScopeMetrics, m pmetric.Metric) (pmetric.Metric, identity.Metric) {
+func (p *intervalProcessor) getOrCloneMetric(rm pmetric.ResourceMetrics, sm pmetric.ScopeMetrics, m pmetric.Metric) (pmetric.Metric, identity.Metric) {
 	// Find the ResourceMetrics
 	resID := identity.OfResource(rm.Resource())
 	rmClone, ok := p.rmLookup[resID]

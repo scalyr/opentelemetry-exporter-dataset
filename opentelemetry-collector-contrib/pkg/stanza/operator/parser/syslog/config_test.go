@@ -20,9 +20,9 @@ func TestUnmarshal(t *testing.T) {
 		TestsFile:     filepath.Join(".", "testdata", "config.yaml"),
 		Tests: []operatortest.ConfigUnmarshalTest{
 			{
-				Name:      "default",
-				Expect:    NewConfig(),
-				ExpectErr: false, // missing protocol, caught later by Config.Validate()
+				Name:               "default",
+				Expect:             NewConfig(),
+				ExpectUnmarshalErr: false, // missing protocol, caught later by Config.Validate()
 			},
 			{
 				Name: "rfc3164",
@@ -37,6 +37,14 @@ func TestUnmarshal(t *testing.T) {
 				Expect: func() *Config {
 					cfg := NewConfig()
 					cfg.Protocol = RFC5424
+					return cfg
+				}(),
+			},
+			{
+				Name: "none",
+				Expect: func() *Config {
+					cfg := NewConfig()
+					cfg.Protocol = None
 					return cfg
 				}(),
 			},
@@ -121,15 +129,66 @@ func TestUnmarshal(t *testing.T) {
 					return cfg
 				}(),
 			},
+			{
+				Name: "rfc3164_timestamp_options",
+				Expect: func() *Config {
+					cfg := NewConfig()
+					cfg.Protocol = RFC3164
+					cfg.AllowRFC3339Timestamp = true
+					cfg.AllowSecondFractions = true
+					return cfg
+				}(),
+			},
 		},
 	}.Run(t)
+}
+
+func TestRFC3164TimestampOptions(t *testing.T) {
+	testCases := []struct {
+		desc        string
+		base        BaseConfig
+		errContents string
+	}{
+		{
+			desc: "RFC3339 timestamp with RFC3164",
+			base: BaseConfig{Protocol: RFC3164, AllowRFC3339Timestamp: true},
+		},
+		{
+			desc: "Second fractions with RFC3164 and octet counting",
+			base: BaseConfig{Protocol: RFC3164, AllowSecondFractions: true, EnableOctetCounting: true},
+		},
+		{
+			desc:        "RFC3339 timestamp with RFC5424",
+			base:        BaseConfig{Protocol: RFC5424, AllowRFC3339Timestamp: true},
+			errContents: "allow_rfc3339_timestamp is only compatible with protocol rfc3164",
+		},
+		{
+			desc:        "Second fractions with none",
+			base:        BaseConfig{Protocol: None, AllowSecondFractions: true},
+			errContents: "allow_second_fractions is only compatible with protocol rfc3164",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			cfg := &Config{
+				ParserConfig: helper.NewParserConfig(operatorType, operatorType),
+				BaseConfig:   tc.base,
+			}
+			_, err := cfg.Build(componenttest.NewNopTelemetrySettings())
+			if tc.errContents != "" {
+				require.ErrorContains(t, err, tc.errContents)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestParserMissingProtocol(t *testing.T) {
 	set := componenttest.NewNopTelemetrySettings()
 	_, err := NewConfig().Build(set)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "missing field 'protocol'")
+	require.ErrorContains(t, err, "missing field 'protocol'")
 }
 
 func TestRFC6587ConfigOptions(t *testing.T) {
@@ -141,7 +200,7 @@ func TestRFC6587ConfigOptions(t *testing.T) {
 		errContents string
 	}{
 		{
-			desc: "Octet Counting with RFC3164",
+			desc: "Valid Octet Counting with RFC3164",
 			cfg: &Config{
 				ParserConfig: helper.NewParserConfig(operatorType, operatorType),
 				BaseConfig: BaseConfig{
@@ -149,7 +208,7 @@ func TestRFC6587ConfigOptions(t *testing.T) {
 					EnableOctetCounting: true,
 				},
 			},
-			errContents: "octet_counting and non_transparent_framing are only compatible with protocol rfc5424",
+			errContents: "",
 		},
 		{
 			desc: "Non-Transparent-Framing with RFC3164",
@@ -160,7 +219,7 @@ func TestRFC6587ConfigOptions(t *testing.T) {
 					NonTransparentFramingTrailer: &validFramingTrailer,
 				},
 			},
-			errContents: "octet_counting and non_transparent_framing are only compatible with protocol rfc5424",
+			errContents: "non_transparent_framing is only compatible with protocol rfc5424",
 		},
 		{
 			desc: "Non-Transparent-Framing and Octet counting both enabled with RFC5424",
@@ -232,6 +291,5 @@ func TestParserInvalidLocation(t *testing.T) {
 
 	set := componenttest.NewNopTelemetrySettings()
 	_, err := config.Build(set)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "failed to load location "+config.Location)
+	require.ErrorContains(t, err, "failed to load location "+config.Location)
 }

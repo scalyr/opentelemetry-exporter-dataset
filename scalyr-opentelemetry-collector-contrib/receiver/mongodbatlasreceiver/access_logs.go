@@ -13,7 +13,7 @@ import (
 	"go.mongodb.org/atlas/mongodbatlas"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
-	"go.opentelemetry.io/collector/extension/experimental/storage"
+	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	rcvr "go.opentelemetry.io/collector/receiver"
@@ -37,7 +37,7 @@ type accessLogStorageRecord struct {
 type accessLogClient interface {
 	GetProject(ctx context.Context, groupID string) (*mongodbatlas.Project, error)
 	GetClusters(ctx context.Context, groupID string) ([]mongodbatlas.Cluster, error)
-	GetAccessLogs(ctx context.Context, groupID string, clusterName string, opts *internal.GetAccessLogsOptions) (ret []*mongodbatlas.AccessLogs, err error)
+	GetAccessLogs(ctx context.Context, groupID, clusterName string, opts *internal.GetAccessLogsOptions) (ret []*mongodbatlas.AccessLogs, err error)
 }
 
 type accessLogsReceiver struct {
@@ -53,10 +53,15 @@ type accessLogsReceiver struct {
 	cancel     context.CancelFunc
 }
 
-func newAccessLogsReceiver(settings rcvr.Settings, cfg *Config, consumer consumer.Logs) *accessLogsReceiver {
+func newAccessLogsReceiver(settings rcvr.Settings, cfg *Config, consumer consumer.Logs) (*accessLogsReceiver, error) {
+	client, err := internal.NewMongoDBAtlasClient(cfg.BaseURL, cfg.PublicKey, string(cfg.PrivateKey), cfg.BackOffConfig, settings.Logger, settings.BuildInfo)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create MongoDB Atlas client for access logs receiver: %w", err)
+	}
+
 	r := &accessLogsReceiver{
 		cancel:        func() {},
-		client:        internal.NewMongoDBAtlasClient(cfg.PublicKey, string(cfg.PrivateKey), cfg.BackOffConfig, settings.Logger),
+		client:        client,
 		cfg:           cfg,
 		logger:        settings.Logger,
 		consumer:      consumer,
@@ -66,7 +71,7 @@ func newAccessLogsReceiver(settings rcvr.Settings, cfg *Config, consumer consume
 	}
 
 	for _, p := range cfg.Logs.Projects {
-		p.populateIncludesAndExcludes()
+		p.ProjectConfig.populateIncludesAndExcludes()
 		if p.AccessLogs != nil && p.AccessLogs.IsEnabled() {
 			if p.AccessLogs.PageSize <= 0 {
 				p.AccessLogs.PageSize = defaultAccessLogsPageSize
@@ -80,7 +85,7 @@ func newAccessLogsReceiver(settings rcvr.Settings, cfg *Config, consumer consume
 		}
 	}
 
-	return r
+	return r, nil
 }
 
 func (alr *accessLogsReceiver) Start(ctx context.Context, _ component.Host, storageClient storage.Client) error {
@@ -101,15 +106,12 @@ func (alr *accessLogsReceiver) Shutdown(_ context.Context) error {
 
 func (alr *accessLogsReceiver) startPolling(ctx context.Context) error {
 	for _, pc := range alr.cfg.Logs.Projects {
-		pc := pc
 		if pc.AccessLogs == nil || !pc.AccessLogs.IsEnabled() {
 			continue
 		}
 
 		t := time.NewTicker(pc.AccessLogs.PollInterval)
-		alr.wg.Add(1)
-		go func() {
-			defer alr.wg.Done()
+		alr.wg.Go(func() {
 			for {
 				select {
 				case <-t.C:
@@ -120,7 +122,7 @@ func (alr *accessLogsReceiver) startPolling(ctx context.Context) error {
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	return nil
@@ -130,9 +132,9 @@ func (alr *accessLogsReceiver) pollAccessLogs(ctx context.Context, pc *LogsProje
 	st := pcommon.NewTimestampFromTime(time.Now().Add(-1 * pc.AccessLogs.PollInterval)).AsTime()
 	et := time.Now()
 
-	project, err := alr.client.GetProject(ctx, pc.Name)
+	project, err := alr.client.GetProject(ctx, pc.ProjectConfig.Name)
 	if err != nil {
-		alr.logger.Error("error retrieving project information", zap.Error(err), zap.String("project", pc.Name))
+		alr.logger.Error("error retrieving project information", zap.Error(err), zap.String("project", pc.ProjectConfig.Name))
 		return err
 	}
 
@@ -140,15 +142,16 @@ func (alr *accessLogsReceiver) pollAccessLogs(ctx context.Context, pc *LogsProje
 
 	clusters, err := alr.client.GetClusters(ctx, project.ID)
 	if err != nil {
-		alr.logger.Error("error retrieving cluster information", zap.Error(err), zap.String("project", pc.Name))
+		alr.logger.Error("error retrieving cluster information", zap.Error(err), zap.String("project", pc.ProjectConfig.Name))
 		return err
 	}
 	filteredClusters, err := filterClusters(clusters, pc.ProjectConfig)
 	if err != nil {
-		alr.logger.Error("error filtering clusters", zap.Error(err), zap.String("project", pc.Name))
+		alr.logger.Error("error filtering clusters", zap.Error(err), zap.String("project", pc.ProjectConfig.Name))
 		return err
 	}
-	for _, cluster := range filteredClusters {
+	for i := range filteredClusters {
+		cluster := &filteredClusters[i]
 		clusterCheckpoint := alr.getClusterCheckpoint(project.ID, cluster.Name)
 
 		if clusterCheckpoint == nil {
@@ -160,14 +163,14 @@ func (alr *accessLogsReceiver) pollAccessLogs(ctx context.Context, pc *LogsProje
 		}
 		clusterCheckpoint.NextPollStartTime = alr.pollCluster(ctx, pc, project, cluster, clusterCheckpoint.NextPollStartTime, et)
 		if err = alr.checkpoint(ctx, project.ID); err != nil {
-			alr.logger.Warn("error checkpointing", zap.Error(err), zap.String("project", pc.Name))
+			alr.logger.Warn("error checkpointing", zap.Error(err), zap.String("project", pc.ProjectConfig.Name))
 		}
 	}
 
 	return nil
 }
 
-func (alr *accessLogsReceiver) pollCluster(ctx context.Context, pc *LogsProjectConfig, project *mongodbatlas.Project, cluster mongodbatlas.Cluster, startTime, now time.Time) time.Time {
+func (alr *accessLogsReceiver) pollCluster(ctx context.Context, pc *LogsProjectConfig, project *mongodbatlas.Project, cluster *mongodbatlas.Cluster, startTime, now time.Time) time.Time {
 	nowTimestamp := pcommon.NewTimestampFromTime(now)
 
 	opts := &internal.GetAccessLogsOptions{
@@ -299,7 +302,7 @@ func parseLogMessage(log *mongodbatlas.AccessLogs) (map[string]any, error) {
 	return body, nil
 }
 
-func transformAccessLogs(now pcommon.Timestamp, accessLogs []*mongodbatlas.AccessLogs, p *mongodbatlas.Project, c mongodbatlas.Cluster, logger *zap.Logger) plog.Logs {
+func transformAccessLogs(now pcommon.Timestamp, accessLogs []*mongodbatlas.AccessLogs, p *mongodbatlas.Project, c *mongodbatlas.Cluster, logger *zap.Logger) plog.Logs {
 	logs := plog.NewLogs()
 	resourceLogs := logs.ResourceLogs().AppendEmpty()
 	ra := resourceLogs.Resource().Attributes()

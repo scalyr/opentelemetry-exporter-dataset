@@ -7,12 +7,14 @@ import (
 	"context"
 	"net"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/receiver/receiverhelper"
 	"go.uber.org/zap"
+	"golang.org/x/net/netutil"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/fluentforwardreceiver/internal/metadata"
 )
@@ -21,8 +23,18 @@ import (
 // FluentBit and increase throughput.
 const eventChannelLength = 100
 
+const (
+	defaultACKWaitTimeout = 30 * time.Second
+	// defaultMaxConnections bounds the number of simultaneously accepted
+	// connections. Each connection acknowledges its chunks serially (it blocks
+	// until the pipeline responds before reading the next event), so limiting
+	// connections also bounds the number of in-flight chunk acknowledgments and
+	// keeps memory use bounded when clients delay behind pipeline backpressure.
+	defaultMaxConnections = 100
+)
+
 type fluentReceiver struct {
-	collector *Collector
+	collector *collector
 	listener  net.Listener
 	conf      *Config
 	logger    *zap.Logger
@@ -45,10 +57,10 @@ func newFluentReceiver(set receiver.Settings, conf *Config, next consumer.Logs) 
 		return nil, err
 	}
 
-	eventCh := make(chan Event, eventChannelLength)
-	collector := newCollector(eventCh, next, set.Logger, obsrecv, telemetryBuilder)
+	eventCh := make(chan eventWithACK, eventChannelLength)
+	collector := newCollector(eventCh, next, defaultACKWaitTimeout, set.Logger, obsrecv, telemetryBuilder)
 
-	server := newServer(eventCh, set.Logger, telemetryBuilder)
+	server := newServer(eventCh, defaultACKWaitTimeout, set.Logger, telemetryBuilder)
 
 	return &fluentReceiver{
 		collector: collector,
@@ -82,6 +94,13 @@ func (r *fluentReceiver) Start(ctx context.Context, _ component.Host) error {
 		return err
 	}
 
+	// Bound the number of simultaneously accepted connections. Excess
+	// connections wait in the accept backlog until a slot frees, which keeps
+	// the number of in-flight chunk acknowledgments bounded under load.
+	if r.conf.MaxConnections > 0 {
+		listener = netutil.LimitListener(listener, r.conf.MaxConnections)
+	}
+
 	r.listener = listener
 
 	r.server.Start(receiverCtx, listener)
@@ -97,7 +116,9 @@ func (r *fluentReceiver) Shutdown(context.Context) error {
 	if r.listener == nil {
 		return nil
 	}
-	r.listener.Close()
+	// Close the listener to stop accepting new connections
+	_ = r.listener.Close()
+	r.server.closeAllConns()
 	r.cancel()
 	return nil
 }

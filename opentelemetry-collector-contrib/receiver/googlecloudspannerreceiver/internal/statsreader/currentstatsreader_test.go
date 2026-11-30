@@ -4,7 +4,6 @@
 package statsreader
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -26,7 +25,7 @@ const (
 
 func TestCurrentStatsReader_Name(t *testing.T) {
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, "")
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	metricsMetadata := &metadata.MetricsMetadata{
@@ -44,7 +43,7 @@ func TestCurrentStatsReader_Name(t *testing.T) {
 
 func TestNewCurrentStatsReader(t *testing.T) {
 	databaseID := datasource.NewDatabaseID(projectID, instanceID, databaseName)
-	ctx := context.Background()
+	ctx := t.Context()
 	client, _ := spanner.NewClient(ctx, "")
 	database := datasource.NewDatabaseFromClient(client, databaseID)
 	metricsMetadata := &metadata.MetricsMetadata{
@@ -53,6 +52,9 @@ func TestNewCurrentStatsReader(t *testing.T) {
 	logger := zaptest.NewLogger(t)
 	config := ReaderConfig{
 		TopMetricsQueryMaxRows: topMetricsQueryMaxRows,
+		HideSplitStatsKeys:     true,
+		HideClientIPAddress:    true,
+		TruncateText:           true,
 	}
 
 	reader := newCurrentStatsReader(logger, database, metricsMetadata, config)
@@ -61,6 +63,9 @@ func TestNewCurrentStatsReader(t *testing.T) {
 	assert.Equal(t, logger, reader.logger)
 	assert.Equal(t, metricsMetadata, reader.metricsMetadata)
 	assert.Equal(t, topMetricsQueryMaxRows, reader.topMetricsQueryMaxRows)
+	assert.True(t, reader.hideSplitStatsKeys)
+	assert.True(t, reader.hideClientIPAddress)
+	assert.True(t, reader.truncateText)
 }
 
 func TestCurrentStatsReader_NewPullStatement(t *testing.T) {

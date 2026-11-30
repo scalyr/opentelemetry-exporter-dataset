@@ -55,25 +55,25 @@ func TestExtensionAck_ProcessEvents_Concurrency(t *testing.T) {
 
 	// send events through different partitions
 	go func() {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			// each partition has 3 events
-			map1[ext.ProcessEvent(fmt.Sprint(partitionName))] = struct{}{}
+			map1[ext.ProcessEvent(partitionName)] = struct{}{}
 		}
 		wg.Done()
 	}()
 
 	go func() {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			// each partition has 3 events
-			map2[ext.ProcessEvent(fmt.Sprint(partitionName))] = struct{}{}
+			map2[ext.ProcessEvent(partitionName)] = struct{}{}
 		}
 		wg.Done()
 	}()
 
 	go func() {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			// each partition has 3 events
-			map3[ext.ProcessEvent(fmt.Sprint(partitionName))] = struct{}{}
+			map3[ext.ProcessEvent(partitionName)] = struct{}{}
 		}
 		wg.Done()
 	}()
@@ -83,7 +83,7 @@ func TestExtensionAck_ProcessEvents_Concurrency(t *testing.T) {
 	maps.Copy(map1, map2)
 	maps.Copy(map1, map3)
 
-	require.Equal(t, len(map1), 300)
+	require.Len(t, map1, 300)
 }
 
 func TestExtensionAck_ProcessEvents_EventsUnAcked(t *testing.T) {
@@ -94,20 +94,20 @@ func TestExtensionAck_ProcessEvents_EventsUnAcked(t *testing.T) {
 	ext := newInMemoryAckExtension(&conf)
 
 	// send events through different partitions
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		// each partition has 3 events
-		for j := 0; j < 3; j++ {
+		for range 3 {
 			ext.ProcessEvent(fmt.Sprintf("part-%d", i))
 		}
 	}
 
 	// non-acked events should be return false
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{0, 1, 2})
-		require.Equal(t, len(result), 3)
-		require.Equal(t, result[0], false)
-		require.Equal(t, result[1], false)
-		require.Equal(t, result[2], false)
+		require.Len(t, result, 3)
+		require.False(t, result[0])
+		require.False(t, result[1])
+		require.False(t, result[2])
 	}
 }
 
@@ -119,15 +119,15 @@ func TestExtensionAck_ProcessEvents_EventsAcked(t *testing.T) {
 	ext := newInMemoryAckExtension(&conf)
 
 	// send events through different partitions
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		// each partition has 3 events
-		for j := 0; j < 3; j++ {
+		for range 3 {
 			ext.ProcessEvent(fmt.Sprintf("part-%d", i))
 		}
 	}
 
 	// ack the second event of all even partitions and first and third events of all odd partitions
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if i%2 == 0 {
 			ext.Ack(fmt.Sprintf("part-%d", i), 2)
 		} else {
@@ -137,19 +137,19 @@ func TestExtensionAck_ProcessEvents_EventsAcked(t *testing.T) {
 	}
 
 	// second event of even partitions should be acked, and first and third events of odd partitions should be acked
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if i%2 == 0 {
 			result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-			require.Equal(t, len(result), 3)
-			require.Equal(t, result[1], false)
-			require.Equal(t, result[2], true)
-			require.Equal(t, result[3], false)
+			require.Len(t, result, 3)
+			require.False(t, result[1])
+			require.True(t, result[2])
+			require.False(t, result[3])
 		} else {
 			result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-			require.Equal(t, len(result), 3)
-			require.Equal(t, result[1], true)
-			require.Equal(t, result[2], false)
-			require.Equal(t, result[3], true)
+			require.Len(t, result, 3)
+			require.True(t, result[1])
+			require.False(t, result[2])
+			require.True(t, result[3])
 		}
 	}
 }
@@ -162,15 +162,15 @@ func TestExtensionAck_QueryAcks_Unidempotent(t *testing.T) {
 	ext := newInMemoryAckExtension(&conf)
 
 	// send events through different partitions
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		// each partition has 3 events
-		for j := 0; j < 3; j++ {
+		for range 3 {
 			ext.ProcessEvent(fmt.Sprintf("part-%d", i))
 		}
 	}
 
 	// ack the second event of all even partitions and first and third events of all odd partitions
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if i%2 == 0 {
 			ext.Ack(fmt.Sprintf("part-%d", i), 2)
 		} else {
@@ -180,29 +180,29 @@ func TestExtensionAck_QueryAcks_Unidempotent(t *testing.T) {
 	}
 
 	// second event of even partitions should be acked, and first and third events of odd partitions should be acked
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if i%2 == 0 {
 			result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-			require.Equal(t, len(result), 3)
-			require.Equal(t, result[1], false)
-			require.Equal(t, result[2], true)
-			require.Equal(t, result[3], false)
+			require.Len(t, result, 3)
+			require.False(t, result[1])
+			require.True(t, result[2])
+			require.False(t, result[3])
 		} else {
 			result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-			require.Equal(t, len(result), 3)
-			require.Equal(t, result[1], true)
-			require.Equal(t, result[2], false)
-			require.Equal(t, result[3], true)
+			require.Len(t, result, 3)
+			require.True(t, result[1])
+			require.False(t, result[2])
+			require.True(t, result[3])
 		}
 	}
 
 	// querying the same acked events should result in false
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-		require.Equal(t, len(result), 3)
-		require.Equal(t, result[1], false)
-		require.Equal(t, result[2], false)
-		require.Equal(t, result[3], false)
+		require.Len(t, result, 3)
+		require.False(t, result[1])
+		require.False(t, result[2])
+		require.False(t, result[3])
 	}
 }
 
@@ -217,11 +217,10 @@ func TestExtensionAckAsync(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(partitionCount)
 	// send events through different partitions
-	for i := 0; i < partitionCount; i++ {
-		i := i
+	for i := range partitionCount {
 		go func() {
 			// each partition has 3 events
-			for j := 0; j < 3; j++ {
+			for range 3 {
 				ext.ProcessEvent(fmt.Sprintf("part-%d", i))
 			}
 			wg.Done()
@@ -231,18 +230,17 @@ func TestExtensionAckAsync(t *testing.T) {
 	wg.Wait()
 
 	// non-acked events should be return false
-	for i := 0; i < partitionCount; i++ {
+	for i := range partitionCount {
 		result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-		require.Equal(t, len(result), 3)
-		require.Equal(t, result[1], false)
-		require.Equal(t, result[2], false)
-		require.Equal(t, result[3], false)
+		require.Len(t, result, 3)
+		require.False(t, result[1])
+		require.False(t, result[2])
+		require.False(t, result[3])
 	}
 
 	wg.Add(partitionCount)
 	// ack the second event of all even partitions and first and third events of all odd partitions
-	for i := 0; i < partitionCount; i++ {
-		i := i
+	for i := range partitionCount {
 		go func() {
 			if i%2 == 0 {
 				ext.Ack(fmt.Sprintf("part-%d", i), 2)
@@ -256,26 +254,25 @@ func TestExtensionAckAsync(t *testing.T) {
 
 	wg.Wait()
 	// second event of even partitions should be acked, and first and third events of odd partitions should be acked
-	for i := 0; i < partitionCount; i++ {
+	for i := range partitionCount {
 		if i%2 == 0 {
 			result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-			require.Equal(t, len(result), 3)
-			require.Equal(t, result[1], false)
-			require.Equal(t, result[2], true)
-			require.Equal(t, result[3], false)
+			require.Len(t, result, 3)
+			require.False(t, result[1])
+			require.True(t, result[2])
+			require.False(t, result[3])
 		} else {
 			result := ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
-			require.Equal(t, len(result), 3)
-			require.Equal(t, result[1], true)
-			require.Equal(t, result[2], false)
-			require.Equal(t, result[3], true)
+			require.Len(t, result, 3)
+			require.True(t, result[1])
+			require.False(t, result[2])
+			require.True(t, result[3])
 		}
 	}
 	wg.Add(100)
 	resultChan := make(chan map[uint64]bool, partitionCount)
 	// querying the same acked events should result in false
-	for i := 0; i < partitionCount; i++ {
-		i := i
+	for i := range partitionCount {
 		go func() {
 			resultChan <- ext.QueryAcks(fmt.Sprintf("part-%d", i), []uint64{1, 2, 3})
 			wg.Done()
@@ -283,11 +280,11 @@ func TestExtensionAckAsync(t *testing.T) {
 	}
 	wg.Wait()
 
-	for i := 0; i < partitionCount; i++ {
+	for range partitionCount {
 		result := <-resultChan
-		require.Equal(t, len(result), 3)
-		require.Equal(t, result[1], false)
-		require.Equal(t, result[2], false)
-		require.Equal(t, result[3], false)
+		require.Len(t, result, 3)
+		require.False(t, result[1])
+		require.False(t, result[2])
+		require.False(t, result[3])
 	}
 }

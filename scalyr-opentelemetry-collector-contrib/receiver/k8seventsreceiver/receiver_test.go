@@ -4,132 +4,261 @@
 package k8seventsreceiver
 
 import (
-	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	apiWatch "k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8s "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/storagetest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/k8sconfig"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/k8sleaderelectortest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8seventsreceiver/internal/metadata"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8seventsreceiver/internal/metadatatest"
 )
 
 func TestNewReceiver(t *testing.T) {
 	rCfg := createDefaultConfig().(*Config)
 	rCfg.makeClient = func(k8sconfig.APIConfig) (k8s.Interface, error) {
-		return fake.NewSimpleClientset(), nil
+		return fake.NewClientset(), nil
+	}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
 	}
 	r, err := newReceiver(
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		rCfg,
 		consumertest.NewNop(),
 	)
 
 	require.NoError(t, err)
 	require.NotNil(t, r)
-	require.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
-	assert.NoError(t, r.Shutdown(context.Background()))
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+	assert.NoError(t, r.Shutdown(t.Context()))
 
 	rCfg.Namespaces = []string{"test", "another_test"}
 	r1, err := newReceiver(
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		rCfg,
 		consumertest.NewNop(),
 	)
 
 	require.NoError(t, err)
 	require.NotNil(t, r1)
-	require.NoError(t, r1.Start(context.Background(), componenttest.NewNopHost()))
-	assert.NoError(t, r1.Shutdown(context.Background()))
+	require.NoError(t, r1.Start(t.Context(), componenttest.NewNopHost()))
+	assert.NoError(t, r1.Shutdown(t.Context()))
 }
 
 func TestHandleEvent(t *testing.T) {
 	rCfg := createDefaultConfig().(*Config)
 	sink := new(consumertest.LogsSink)
 	r, err := newReceiver(
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		rCfg,
 		sink,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, r)
 	recv := r.(*k8seventsReceiver)
-	recv.ctx = context.Background()
-	k8sEvent := getEvent()
-	recv.handleEvent(k8sEvent)
+	recv.ctx = t.Context()
+	k8sEvent := getEvent("Normal")
+	recv.handleEvent(k8sEvent, apiWatch.Added)
 
-	assert.Equal(t, sink.LogRecordCount(), 1)
+	assert.Equal(t, 1, sink.LogRecordCount())
 }
 
 func TestDropEventsOlderThanStartupTime(t *testing.T) {
 	rCfg := createDefaultConfig().(*Config)
 	sink := new(consumertest.LogsSink)
 	r, err := newReceiver(
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		rCfg,
 		sink,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, r)
 	recv := r.(*k8seventsReceiver)
-	recv.ctx = context.Background()
-	k8sEvent := getEvent()
+	recv.ctx = t.Context()
+	k8sEvent := getEvent("Normal")
 	k8sEvent.FirstTimestamp = v1.Time{Time: time.Now().Add(-time.Hour)}
-	recv.handleEvent(k8sEvent)
+	recv.handleEvent(k8sEvent, apiWatch.Added)
 
-	assert.Equal(t, sink.LogRecordCount(), 0)
-}
-
-func TestGetEventTimestamp(t *testing.T) {
-	k8sEvent := getEvent()
-	eventTimestamp := getEventTimestamp(k8sEvent)
-	assert.Equal(t, k8sEvent.FirstTimestamp.Time, eventTimestamp)
-
-	k8sEvent.FirstTimestamp = v1.Time{Time: time.Now().Add(-time.Hour)}
-	k8sEvent.LastTimestamp = v1.Now()
-	eventTimestamp = getEventTimestamp(k8sEvent)
-	assert.Equal(t, k8sEvent.LastTimestamp.Time, eventTimestamp)
-
-	k8sEvent.FirstTimestamp = v1.Time{}
-	k8sEvent.LastTimestamp = v1.Time{}
-	k8sEvent.EventTime = v1.MicroTime(v1.Now())
-	eventTimestamp = getEventTimestamp(k8sEvent)
-	assert.Equal(t, k8sEvent.EventTime.Time, eventTimestamp)
+	assert.Equal(t, 0, sink.LogRecordCount())
 }
 
 func TestAllowEvent(t *testing.T) {
 	rCfg := createDefaultConfig().(*Config)
 	r, err := newReceiver(
-		receivertest.NewNopSettings(),
+		receivertest.NewNopSettings(metadata.Type),
 		rCfg,
 		consumertest.NewNop(),
 	)
 	require.NoError(t, err)
 	require.NotNil(t, r)
 	recv := r.(*k8seventsReceiver)
-	k8sEvent := getEvent()
+	k8sEvent := getEvent("Normal")
 
 	shouldAllowEvent := recv.allowEvent(k8sEvent)
-	assert.Equal(t, shouldAllowEvent, true)
+	assert.True(t, shouldAllowEvent)
 
 	k8sEvent.FirstTimestamp = v1.Time{Time: time.Now().Add(-time.Hour)}
 	shouldAllowEvent = recv.allowEvent(k8sEvent)
-	assert.Equal(t, shouldAllowEvent, false)
+	assert.False(t, shouldAllowEvent)
 
 	k8sEvent.FirstTimestamp = v1.Time{}
 	shouldAllowEvent = recv.allowEvent(k8sEvent)
-	assert.Equal(t, shouldAllowEvent, false)
+	assert.False(t, shouldAllowEvent)
 }
 
-func getEvent() *corev1.Event {
+func TestReceiverWithLeaderElection(t *testing.T) {
+	le := &k8sleaderelectortest.FakeLeaderElection{}
+	host := &k8sleaderelectortest.FakeHost{FakeLeaderElection: le}
+	leaderID := component.MustNewID("k8s_leader_elector")
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.K8sLeaderElector = &leaderID
+	cfg.makeClient = func(_ k8sconfig.APIConfig) (k8s.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	cfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
+	}
+
+	sink := new(consumertest.LogsSink)
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		cfg,
+		sink,
+	)
+	require.NoError(t, err)
+	recv := r.(*k8seventsReceiver)
+
+	require.NoError(t, r.Start(t.Context(), host))
+
+	// Become leader: start processing events
+	le.InvokeOnLeading()
+	recv.handleEvent(getEvent("Normal"), apiWatch.Added)
+
+	require.Eventually(t, func() bool {
+		return sink.LogRecordCount() == 1
+	}, 5*time.Second, 100*time.Millisecond, "logs not collected while leader")
+
+	// lose leadership - this will trigger stopWatches()
+	le.InvokeOnStopping()
+
+	// Verify count remains at 1 after losing leadership
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, 1, sink.LogRecordCount(), "count should remain at 1 after losing leadership")
+
+	// regain leadership
+	le.InvokeOnLeading()
+	recv.handleEvent(getEvent("Normal"), apiWatch.Added)
+
+	require.Eventually(t, func() bool {
+		return sink.LogRecordCount() == 2
+	}, 5*time.Second, 100*time.Millisecond, "logs not collected after regaining leadership")
+
+	// Final cleanup
+	require.NoError(t, r.Shutdown(t.Context()))
+}
+
+func TestReceiverWithLeaderElectionAndStorage(t *testing.T) {
+	le := &k8sleaderelectortest.FakeLeaderElection{}
+	leaderID := component.MustNewID("k8s_leader_elector")
+	storageID := storagetest.NewStorageID("file_storage")
+	host := storagetest.NewStorageHost().
+		WithInMemoryStorageExtension("file_storage").
+		WithExtension(leaderID, le)
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.K8sLeaderElector = &leaderID
+	cfg.Storage = &storageID
+	cfg.makeClient = func(_ k8sconfig.APIConfig) (k8s.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	cfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
+	}
+
+	sink := new(consumertest.LogsSink)
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		cfg,
+		sink,
+	)
+	require.NoError(t, err)
+	recv := r.(*k8seventsReceiver)
+
+	require.NoError(t, r.Start(t.Context(), host))
+	require.NotNil(t, recv.storageClient)
+
+	// Step 1: Become leader
+	le.InvokeOnLeading()
+	recv.handleEvent(getEvent("Normal"), apiWatch.Added)
+	require.Eventually(t, func() bool {
+		return sink.LogRecordCount() == 1
+	}, 5*time.Second, 100*time.Millisecond, "logs not collected while leader")
+
+	// Ensure storage client is usable
+	err = recv.storageClient.Set(t.Context(), "key1", []byte("val1"))
+	require.NoError(t, err)
+
+	// Step 2: Lose leadership (calls stopWatches, NOT Shutdown)
+	le.InvokeOnStopping()
+
+	// Storage client must NOT be closed upon losing leadership
+	val, err := recv.storageClient.Get(t.Context(), "key1")
+	require.NoError(t, err)
+	require.Equal(t, []byte("val1"), val)
+
+	// Step 3: Regain leadership
+	le.InvokeOnLeading()
+	recv.handleEvent(getEvent("Normal"), apiWatch.Added)
+	require.Eventually(t, func() bool {
+		return sink.LogRecordCount() == 2
+	}, 5*time.Second, 100*time.Millisecond, "logs not collected after regaining leadership")
+
+	// Storage client must still be fully usable
+	err = recv.storageClient.Set(t.Context(), "key2", []byte("val2"))
+	require.NoError(t, err)
+
+	// Step 4: Final Shutdown of receiver component
+	require.NoError(t, r.Shutdown(t.Context()))
+
+	// Storage client must now be closed
+	_, err = recv.storageClient.Get(t.Context(), "key1")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "closed")
+
+	// Subsequent leadership callback after shutdown must be a no-op
+	le.InvokeOnLeading()
+	recv.mu.Lock()
+	assert.Empty(t, recv.stopperChanList, "watchers should not restart after shutdown")
+	recv.mu.Unlock()
+}
+
+func getEvent(eventType string) *corev1.Event {
 	return &corev1.Event{
 		InvolvedObject: corev1.ObjectReference{
 			APIVersion: "v1",
@@ -141,7 +270,7 @@ func getEvent() *corev1.Event {
 		Reason:         "testing_event_1",
 		Count:          2,
 		FirstTimestamp: v1.Now(),
-		Type:           "Normal",
+		Type:           eventType,
 		Message:        "testing event message",
 		ObjectMeta: v1.ObjectMeta{
 			UID:               types.UID("289686f9-a5c0"),
@@ -153,5 +282,390 @@ func getEvent() *corev1.Event {
 			Component: "testComponent",
 			Host:      "testHost",
 		},
+		ReportingController: "some-controller",
+		ReportingInstance:   "some-instance",
 	}
+}
+
+// TestConfigGetK8sClient tests the getK8sClient method
+func TestConfigGetK8sClient(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+
+	cfg.makeClient = func(k8sconfig.APIConfig) (k8s.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+
+	client, err := cfg.getK8sClient()
+	assert.NoError(t, err)
+	assert.NotNil(t, client)
+}
+
+// TestStartWithDynamicClientError tests Start when getDynamicClient fails
+func TestStartWithDynamicClientError(t *testing.T) {
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return nil, assert.AnError
+	}
+
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		rCfg,
+		consumertest.NewNop(),
+	)
+	require.NoError(t, err)
+
+	err = r.Start(t.Context(), componenttest.NewNopHost())
+	assert.Error(t, err)
+}
+
+// TestStartWithUnknownLeaderElector tests Start when leader elector extension is not found
+func TestStartWithUnknownLeaderElector(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+
+	leaderID := component.MustNewID("unknown_elector")
+
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.K8sLeaderElector = &leaderID
+	rCfg.makeClient = func(k8sconfig.APIConfig) (k8s.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
+	}
+
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		rCfg,
+		consumertest.NewNop(),
+	)
+	require.NoError(t, err)
+
+	err = r.Start(t.Context(), componenttest.NewNopHost())
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown k8s leader elector")
+}
+
+// TestShutdownWithNilCancel tests Shutdown when cancel is nil
+func TestShutdownWithNilCancel(t *testing.T) {
+	rCfg := createDefaultConfig().(*Config)
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		rCfg,
+		consumertest.NewNop(),
+	)
+	require.NoError(t, err)
+
+	recv := r.(*k8seventsReceiver)
+	recv.cancel = nil
+
+	err = recv.Shutdown(t.Context())
+	assert.NoError(t, err)
+}
+
+// TestHandleEventWithConsumerError tests handleEvent when consumer returns an error
+func TestHandleEventWithConsumerError(t *testing.T) {
+	rCfg := createDefaultConfig().(*Config)
+
+	errConsumer := consumertest.NewErr(assert.AnError)
+
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		rCfg,
+		errConsumer,
+	)
+	require.NoError(t, err)
+
+	recv := r.(*k8seventsReceiver)
+	recv.ctx = t.Context()
+
+	k8sEvent := getEvent("Normal")
+	recv.handleEvent(k8sEvent, apiWatch.Added)
+}
+
+// TestAllowEventWithZeroTimestamp tests allowEvent with zero-value timestamp
+func TestAllowEventWithZeroTimestamp(t *testing.T) {
+	rCfg := createDefaultConfig().(*Config)
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		rCfg,
+		consumertest.NewNop(),
+	)
+	require.NoError(t, err)
+
+	recv := r.(*k8seventsReceiver)
+
+	k8sEvent := getEvent("Normal")
+	k8sEvent.EventTime = v1.MicroTime{}
+	k8sEvent.LastTimestamp = v1.Time{}
+	k8sEvent.FirstTimestamp = v1.Time{}
+
+	shouldAllowEvent := recv.allowEvent(k8sEvent)
+	assert.False(t, shouldAllowEvent)
+}
+
+// TestReceiverStorageInitialization tests that storage client is initialized when storage is configured
+func TestReceiverStorageInitialization(t *testing.T) {
+	tests := []struct {
+		name                string
+		storageID           *component.ID
+		expectStorageClient bool
+	}{
+		{
+			name:                "storage configured",
+			storageID:           new(storagetest.NewStorageID("file_storage")),
+			expectStorageClient: true,
+		},
+		{
+			name:                "no storage configured",
+			storageID:           nil,
+			expectStorageClient: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = corev1.AddToScheme(scheme)
+
+			rCfg := createDefaultConfig().(*Config)
+			rCfg.Storage = tt.storageID
+			rCfg.makeClient = func(k8sconfig.APIConfig) (k8s.Interface, error) {
+				return fake.NewClientset(), nil
+			}
+			rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+				return dynamicfake.NewSimpleDynamicClient(scheme), nil
+			}
+
+			r, err := newReceiver(
+				receivertest.NewNopSettings(metadata.Type),
+				rCfg,
+				consumertest.NewNop(),
+			)
+			require.NoError(t, err)
+			require.NotNil(t, r)
+
+			host := componenttest.NewNopHost()
+			if tt.storageID != nil {
+				host = storagetest.NewStorageHost().WithInMemoryStorageExtension("file_storage")
+			}
+
+			err = r.Start(t.Context(), host)
+			require.NoError(t, err)
+
+			recv := r.(*k8seventsReceiver)
+			if tt.expectStorageClient {
+				assert.NotNil(t, recv.storageClient, "storage client should be initialized")
+			} else {
+				assert.Nil(t, recv.storageClient, "storage client should be nil when not configured")
+			}
+
+			require.NoError(t, r.Shutdown(t.Context()))
+		})
+	}
+}
+
+// TestStartWithStorageExtensionNotFound tests that Start returns an error when the storage extension is not found
+func TestStartWithStorageExtensionNotFound(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+
+	storageID := new(storagetest.NewStorageID("file_storage"))
+
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.Storage = storageID
+	rCfg.makeClient = func(k8sconfig.APIConfig) (k8s.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
+	}
+
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		rCfg,
+		consumertest.NewNop(),
+	)
+	require.NoError(t, err)
+
+	// Use a host without the storage extension
+	err = r.Start(t.Context(), componenttest.NewNopHost())
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to get storage client")
+}
+
+// TestStartWatchersMultipleNamespaces tests watching multiple namespaces
+func TestStartWatchersMultipleNamespaces(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+
+	fakeClient := dynamicfake.NewSimpleDynamicClient(scheme)
+
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.Namespaces = []string{"default", "kube-system"}
+	rCfg.makeClient = func(k8sconfig.APIConfig) (k8s.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return fakeClient, nil
+	}
+
+	r, err := newReceiver(
+		receivertest.NewNopSettings(metadata.Type),
+		rCfg,
+		consumertest.NewNop(),
+	)
+	require.NoError(t, err)
+
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+
+	recv := r.(*k8seventsReceiver)
+	recv.mu.Lock()
+	watcherCount := len(recv.stopperChanList)
+	recv.mu.Unlock()
+
+	// Should have at least 1 watcher started
+	assert.GreaterOrEqual(t, watcherCount, 1)
+	require.NoError(t, r.Shutdown(t.Context()))
+}
+
+func TestDedupIntervalZeroEmitsAllModified(t *testing.T) {
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.DedupInterval = 0
+	sink := new(consumertest.LogsSink)
+	r, err := newReceiver(receivertest.NewNopSettings(metadata.Type), rCfg, sink)
+	require.NoError(t, err)
+	recv := r.(*k8seventsReceiver)
+	recv.ctx = t.Context()
+
+	ev := getEvent("Warning")
+	recv.handleEvent(ev, apiWatch.Added)
+	recv.handleEvent(ev, apiWatch.Modified)
+	recv.handleEvent(ev, apiWatch.Modified)
+
+	assert.Equal(t, 3, sink.LogRecordCount())
+}
+
+func TestDedupIntervalNegativeDropsAllModified(t *testing.T) {
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.DedupInterval = -1 * time.Second
+	sink := new(consumertest.LogsSink)
+	r, err := newReceiver(receivertest.NewNopSettings(metadata.Type), rCfg, sink)
+	require.NoError(t, err)
+	recv := r.(*k8seventsReceiver)
+	recv.ctx = t.Context()
+
+	ev := getEvent("Warning")
+	recv.handleEvent(ev, apiWatch.Added)
+	recv.handleEvent(ev, apiWatch.Modified)
+	recv.handleEvent(ev, apiWatch.Modified)
+
+	assert.Equal(t, 1, sink.LogRecordCount(), "only ADDED should be emitted")
+}
+
+func TestDedupIntervalPositiveThrottlesModified(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.DedupInterval = 100 * time.Millisecond
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
+	}
+	sink := new(consumertest.LogsSink)
+	r, err := newReceiver(receivertest.NewNopSettings(metadata.Type), rCfg, sink)
+	require.NoError(t, err)
+
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, r.Shutdown(t.Context())) }()
+
+	recv := r.(*k8seventsReceiver)
+
+	ev := getEvent("Warning")
+	recv.handleEvent(ev, apiWatch.Added)
+	assert.Equal(t, 1, sink.LogRecordCount(), "ADDED always emitted")
+
+	recv.handleEvent(ev, apiWatch.Modified)
+	assert.Equal(t, 2, sink.LogRecordCount(), "first MODIFIED emitted (seeds cache)")
+
+	recv.handleEvent(ev, apiWatch.Modified)
+	assert.Equal(t, 2, sink.LogRecordCount(), "next MODIFIED dropped within interval")
+
+	time.Sleep(150 * time.Millisecond)
+	recv.handleEvent(ev, apiWatch.Modified)
+	assert.Equal(t, 3, sink.LogRecordCount(), "MODIFIED emitted after interval elapsed")
+
+	recv.handleEvent(ev, apiWatch.Modified)
+	assert.Equal(t, 3, sink.LogRecordCount(), "next MODIFIED dropped again")
+}
+
+// TestDedupCacheRecreatedAfterShutdown covers the leader-election regain path
+// (Shutdown nils the cache, the next startWatchers must rebuild it).
+func TestDedupCacheRecreatedAfterShutdown(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.DedupInterval = 5 * time.Minute
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
+	}
+
+	r, err := newReceiver(receivertest.NewNopSettings(metadata.Type), rCfg, consumertest.NewNop())
+	require.NoError(t, err)
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+
+	recv := r.(*k8seventsReceiver)
+	require.NotNil(t, recv.dedupCache, "Start should seed the cache when dedup_interval > 0")
+
+	require.NoError(t, r.Shutdown(t.Context()))
+	require.Nil(t, recv.dedupCache, "Shutdown should release the cache")
+
+	// The leader-regain callback calls startWatchers, not Start.
+	recv.ctx = t.Context()
+	recv.startWatchers()
+	require.NotNil(t, recv.dedupCache, "startWatchers should rebuild the cache after Shutdown")
+
+	ev := getEvent("Warning")
+	assert.True(t, recv.shouldEmitModified(ev), "first MODIFIED on rebuilt cache should emit without panicking")
+
+	require.NoError(t, r.Shutdown(t.Context()))
+}
+
+// TestDedupFilteredCounter verifies the otelcol.k8s.events.modified.filtered
+// counter is incremented only when MODIFIED events are dropped by dedup_interval.
+func TestDedupFilteredCounter(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+
+	rCfg := createDefaultConfig().(*Config)
+	rCfg.DedupInterval = 1 * time.Hour
+	rCfg.makeDynamicClient = func(k8sconfig.APIConfig) (dynamic.Interface, error) {
+		return dynamicfake.NewSimpleDynamicClient(scheme), nil
+	}
+
+	tt := componenttest.NewTelemetry()
+	defer func() { require.NoError(t, tt.Shutdown(t.Context())) }()
+
+	set := receivertest.NewNopSettings(metadata.Type)
+	set.TelemetrySettings = tt.NewTelemetrySettings()
+
+	sink := new(consumertest.LogsSink)
+	r, err := newReceiver(set, rCfg, sink)
+	require.NoError(t, err)
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+	defer func() { require.NoError(t, r.Shutdown(t.Context())) }()
+
+	recv := r.(*k8seventsReceiver)
+
+	ev := getEvent("Warning")
+	recv.handleEvent(ev, apiWatch.Added)
+	recv.handleEvent(ev, apiWatch.Modified)
+	recv.handleEvent(ev, apiWatch.Modified)
+	recv.handleEvent(ev, apiWatch.Modified)
+
+	require.Equal(t, 2, sink.LogRecordCount(), "ADDED + first MODIFIED emit; the next 2 MODIFIED are dropped")
+	metadatatest.AssertEqualK8sEventsModifiedFiltered(t, tt,
+		[]metricdata.DataPoint[int64]{{Value: 2}},
+		metricdatatest.IgnoreTimestamp())
 }

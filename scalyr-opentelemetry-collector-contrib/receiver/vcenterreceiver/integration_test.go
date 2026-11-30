@@ -12,9 +12,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/find"
-	"github.com/vmware/govmomi/session"
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/types"
@@ -43,7 +41,7 @@ func TestIntegration(t *testing.T) {
 		require.NoError(t, err)
 		for i, host := range hosts {
 			newName := fmt.Sprintf("H%d", i)
-			simulator.Map.Get(host.Reference()).(*simulator.HostSystem).Name = newName
+			simulator.Map(ctx).Get(host.Reference()).(*simulator.HostSystem).Name = newName
 		}
 
 		vms, err := finder.VirtualMachineList(ctx, "/DC0/vm/*")
@@ -51,7 +49,7 @@ func TestIntegration(t *testing.T) {
 		for i, vm := range vms {
 			newName := fmt.Sprintf("VM%d", i)
 			newUUID := fmt.Sprintf("vm-uuid-%d", i)
-			simVM := simulator.Map.Get(vm.Reference()).(*simulator.VirtualMachine)
+			simVM := simulator.Map(ctx).Get(vm.Reference()).(*simulator.VirtualMachine)
 			simVM.Name = newName
 			simVM.Config.Uuid = newUUID
 
@@ -77,17 +75,12 @@ func TestIntegration(t *testing.T) {
 		pw, set := simulator.DefaultLogin.Password()
 		require.True(t, set)
 
-		s := session.NewManager(c)
 		newVcenterClient = func(l *zap.Logger, cfg *Config) *vcenterClient {
 			client := &vcenterClient{
 				logger: l,
 				cfg:    cfg,
-				moClient: &govmomi.Client{
-					Client:         c,
-					SessionManager: s,
-				},
 			}
-			require.NoError(t, client.EnsureConnection(context.Background()))
+			require.NoError(t, client.EnsureConnection(t.Context()))
 			client.vimDriver = c
 			client.finder = find.NewFinder(c)
 			// Performance/vSAN metrics rely on time based publishing so this is inherently flaky for an
@@ -105,14 +98,15 @@ func TestIntegration(t *testing.T) {
 			scraperinttest.WithCustomConfig(
 				func(_ *testing.T, cfg component.Config, _ *scraperinttest.ContainerInfo) {
 					rCfg := cfg.(*Config)
-					rCfg.CollectionInterval = 2 * time.Second
+					rCfg.ControllerConfig.CollectionInterval = 2 * time.Second
 					rCfg.Endpoint = fmt.Sprintf("%s://%s", c.URL().Scheme, c.URL().Host)
 					rCfg.Username = simulator.DefaultLogin.Username()
 					rCfg.Password = configopaque.String(pw)
 					rCfg.ClientConfig = configtls.ClientConfig{
 						Insecure: true,
 					}
-				}),
+				},
+			),
 			scraperinttest.WithCompareOptions(
 				pmetrictest.IgnoreTimestamp(),
 				pmetrictest.IgnoreResourceMetricsOrder(),

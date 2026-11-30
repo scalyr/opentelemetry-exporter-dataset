@@ -8,19 +8,22 @@ package cadvisor // import "github.com/open-telemetry/opentelemetry-collector-co
 import (
 	"encoding/json"
 	"errors"
-	"net/http"
 	"os"
 	"time"
 
-	"github.com/google/cadvisor/cache/memory"
-	cadvisormetrics "github.com/google/cadvisor/container"
-	"github.com/google/cadvisor/container/containerd"
-	"github.com/google/cadvisor/container/crio"
 	"github.com/google/cadvisor/container/docker"
-	"github.com/google/cadvisor/container/systemd"
 	cInfo "github.com/google/cadvisor/info/v1"
-	"github.com/google/cadvisor/manager"
-	"github.com/google/cadvisor/utils/sysfs"
+	"github.com/google/cadvisor/lib/cache/memory"
+	cadvisormetrics "github.com/google/cadvisor/lib/container"
+	"github.com/google/cadvisor/lib/container/containerd"
+	"github.com/google/cadvisor/lib/container/crio"
+	"github.com/google/cadvisor/lib/container/systemd"
+	// Register filesystem plugins via init() functions
+	_ "github.com/google/cadvisor/lib/fs/overlay/install"
+	_ "github.com/google/cadvisor/lib/fs/tmpfs/install"
+	_ "github.com/google/cadvisor/lib/fs/vfs/install"
+	"github.com/google/cadvisor/lib/manager"
+	"github.com/google/cadvisor/lib/utils/sysfs"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.uber.org/zap"
 
@@ -51,7 +54,7 @@ type cadvisorManager interface {
 }
 
 // define a function type for creating a cadvisor manager
-type createCadvisorManager func(*memory.InMemoryCache, sysfs.SysFs, manager.HousekeepingConfig, cadvisormetrics.MetricSet, *http.Client,
+type createCadvisorManager func(*memory.InMemoryCache, sysfs.SysFs, manager.HousekeepingConfig, cadvisormetrics.MetricSet,
 	[]string, string) (cadvisorManager, error)
 
 // this is the default function that are used in production code to create a cadvisor manager
@@ -61,9 +64,10 @@ type createCadvisorManager func(*memory.InMemoryCache, sysfs.SysFs, manager.Hous
 // to unit test the code in `initManager(...)`. For now, I will leave code as it is. Hopefully we can find
 // a better way to mock the cadvisor related part in the future.
 var defaultCreateManager = func(memoryCache *memory.InMemoryCache, sysfs sysfs.SysFs, housekeepingConfig manager.HousekeepingConfig,
-	includedMetricsSet cadvisormetrics.MetricSet, collectorHTTPClient *http.Client, rawContainerCgroupPathPrefixWhiteList []string,
-	perfEventsFile string) (cadvisorManager, error) {
-	return manager.New(memoryCache, sysfs, housekeepingConfig, includedMetricsSet, collectorHTTPClient, rawContainerCgroupPathPrefixWhiteList, []string{}, perfEventsFile, 0)
+	includedMetricsSet cadvisormetrics.MetricSet, rawContainerCgroupPathPrefixWhiteList []string,
+	perfEventsFile string,
+) (cadvisorManager, error) {
+	return manager.New(memoryCache, sysfs, housekeepingConfig, includedMetricsSet, rawContainerCgroupPathPrefixWhiteList, []string{}, perfEventsFile, 0)
 }
 
 // Option is a function that can be used to configure Cadvisor struct
@@ -122,6 +126,7 @@ type Cadvisor struct {
 	k8sDecorator          Decorator
 	ecsInfo               EcsInfo
 	containerOrchestrator string
+	metricsExtractors     []extractors.MetricExtractor
 }
 
 func init() {
@@ -158,15 +163,13 @@ func New(containerOrchestrator string, hostInfo hostInfo, logger *zap.Logger, op
 	return c, nil
 }
 
-var metricsExtractors = []extractors.MetricExtractor{}
-
-func GetMetricsExtractors() []extractors.MetricExtractor {
-	return metricsExtractors
+func (c *Cadvisor) GetMetricsExtractors() []extractors.MetricExtractor {
+	return c.metricsExtractors
 }
 
 func (c *Cadvisor) Shutdown() error {
 	var errs error
-	for _, ext := range metricsExtractors {
+	for _, ext := range c.metricsExtractors {
 		errs = errors.Join(errs, ext.Shutdown())
 	}
 
@@ -176,7 +179,7 @@ func (c *Cadvisor) Shutdown() error {
 	return errs
 }
 
-func (c *Cadvisor) addEbsVolumeInfo(tags map[string]string, ebsVolumeIDsUsedAsPV map[string]string) {
+func (c *Cadvisor) addEbsVolumeInfo(tags, ebsVolumeIDsUsedAsPV map[string]string) {
 	deviceName, ok := tags[ci.DiskDev]
 	if !ok {
 		return
@@ -197,35 +200,35 @@ func (c *Cadvisor) addEbsVolumeInfo(tags map[string]string, ebsVolumeIDsUsedAsPV
 }
 
 func (c *Cadvisor) addECSMetrics(cadvisormetrics []*extractors.CAdvisorMetric) {
-
 	if len(cadvisormetrics) == 0 {
 		c.logger.Warn("cadvisor can't collect any metrics!")
 	}
 
 	for _, cadvisormetric := range cadvisormetrics {
-		if cadvisormetric.GetMetricType() == ci.TypeInstance {
-			metricMap := cadvisormetric.GetFields()
-			cpuReserved := c.ecsInfo.GetCPUReserved()
-			memReserved := c.ecsInfo.GetMemReserved()
-			if cpuReserved == 0 && memReserved == 0 {
-				c.logger.Warn("Can't get mem or cpu reserved!")
-			}
-			cpuLimits, cpuExist := metricMap[ci.MetricName(ci.TypeInstance, ci.CPULimit)]
-			memLimits, memExist := metricMap[ci.MetricName(ci.TypeInstance, ci.MemLimit)]
+		if cadvisormetric.GetMetricType() != ci.TypeInstance {
+			continue
+		}
+		metricMap := cadvisormetric.GetFields()
+		cpuReserved := c.ecsInfo.GetCPUReserved()
+		memReserved := c.ecsInfo.GetMemReserved()
+		if cpuReserved == 0 && memReserved == 0 {
+			c.logger.Warn("Can't get mem or cpu reserved!")
+		}
+		cpuLimits, cpuExist := metricMap[ci.MetricName(ci.TypeInstance, ci.CPULimit)]
+		memLimits, memExist := metricMap[ci.MetricName(ci.TypeInstance, ci.MemLimit)]
 
-			if !cpuExist && !memExist {
-				c.logger.Warn("Can't get mem or cpu limit")
-			} else {
-				// cgroup standard cpulimits should be cadvisor standard * 1.024
-				metricMap[ci.MetricName(ci.TypeInstance, ci.CPUReservedCapacity)] = float64(cpuReserved) / (float64(cpuLimits.(int64)) * 1.024) * 100
-				metricMap[ci.MetricName(ci.TypeInstance, ci.MemReservedCapacity)] = float64(memReserved) / float64(memLimits.(int64)) * 100
-			}
+		if !cpuExist && !memExist {
+			c.logger.Warn("Can't get mem or cpu limit")
+		} else {
+			// cgroup standard cpulimits should be cadvisor standard * 1.024
+			metricMap[ci.MetricName(ci.TypeInstance, ci.CPUReservedCapacity)] = float64(cpuReserved) / (float64(cpuLimits.(int64)) * 1.024) * 100
+			metricMap[ci.MetricName(ci.TypeInstance, ci.MemReservedCapacity)] = float64(memReserved) / float64(memLimits.(int64)) * 100
+		}
 
-			if c.ecsInfo.GetRunningTaskCount() == 0 {
-				c.logger.Warn("Can't get running task number")
-			} else {
-				metricMap[ci.MetricName(ci.TypeInstance, ci.RunningTaskCount)] = c.ecsInfo.GetRunningTaskCount()
-			}
+		if c.ecsInfo.GetRunningTaskCount() == 0 {
+			c.logger.Warn("Can't get running task number")
+		} else {
+			metricMap[ci.MetricName(ci.TypeInstance, ci.RunningTaskCount)] = c.ecsInfo.GetRunningTaskCount()
 		}
 	}
 }
@@ -301,7 +304,6 @@ func (c *Cadvisor) decorateMetrics(cadvisormetrics []*extractors.CAdvisorMetric)
 
 		// add tags for EKS
 		if c.containerOrchestrator == ci.EKS {
-
 			tags[ci.ClusterNameKey] = c.hostInfo.GetClusterName()
 
 			out := c.k8sDecorator.Decorate(m)
@@ -309,7 +311,6 @@ func (c *Cadvisor) decorateMetrics(cadvisormetrics []*extractors.CAdvisorMetric)
 				result = append(result, out)
 			}
 		}
-
 	}
 
 	return result
@@ -341,7 +342,7 @@ func (c *Cadvisor) GetMetrics() []pmetric.Metrics {
 		return result
 	}
 
-	out := processContainers(containerinfos, c.hostInfo, c.containerOrchestrator, c.logger)
+	out := processContainers(containerinfos, c.hostInfo, c.containerOrchestrator, c.logger, c.GetMetricsExtractors())
 	results := c.decorateMetrics(out)
 
 	if c.containerOrchestrator == ci.ECS {
@@ -378,7 +379,7 @@ func (c *Cadvisor) initManager(createManager createCadvisorManager) error {
 		AllowDynamic: &allowDynamicHousekeeping,
 	}
 	// Create and start the cAdvisor container manager.
-	m, err := createManager(memory.New(statsCacheDuration, nil), sysFs, houseKeepingConfig, includedMetrics, http.DefaultClient, cgroupRoots, "")
+	m, err := createManager(memory.New(statsCacheDuration, nil), sysFs, houseKeepingConfig, includedMetrics, cgroupRoots, "")
 	if err != nil {
 		c.logger.Error("cadvisor manager allocate failed, ", zap.Error(err))
 		return err
@@ -394,12 +395,13 @@ func (c *Cadvisor) initManager(createManager createCadvisorManager) error {
 		return err
 	}
 
-	metricsExtractors = []extractors.MetricExtractor{}
-	metricsExtractors = append(metricsExtractors, extractors.NewCPUMetricExtractor(c.logger))
-	metricsExtractors = append(metricsExtractors, extractors.NewMemMetricExtractor(c.logger))
-	metricsExtractors = append(metricsExtractors, extractors.NewDiskIOMetricExtractor(c.logger))
-	metricsExtractors = append(metricsExtractors, extractors.NewNetMetricExtractor(c.logger))
-	metricsExtractors = append(metricsExtractors, extractors.NewFileSystemMetricExtractor(c.logger))
+	c.metricsExtractors = make([]extractors.MetricExtractor, 0, 5)
+	c.metricsExtractors = append(c.metricsExtractors,
+		extractors.NewCPUMetricExtractor(c.logger),
+		extractors.NewMemMetricExtractor(c.logger),
+		extractors.NewDiskIOMetricExtractor(c.logger),
+		extractors.NewNetMetricExtractor(c.logger),
+		extractors.NewFileSystemMetricExtractor(c.logger))
 
 	return nil
 }

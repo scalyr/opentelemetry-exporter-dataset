@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver"
-	"go.opentelemetry.io/collector/receiver/scrapererror"
+	"go.opentelemetry.io/collector/scraper/scrapererror"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/vcenterreceiver/internal/metadata"
@@ -39,9 +39,9 @@ type vcenterScrapeData struct {
 	hostPerfMetricsByRef     map[string]*performance.EntityMetric
 	vmsByRef                 map[string]*mo.VirtualMachine
 	vmPerfMetricsByRef       map[string]*performance.EntityMetric
-	vmVSANMetricsByUUID      map[string]*VSANMetricResults
-	hostVSANMetricsByUUID    map[string]*VSANMetricResults
-	clusterVSANMetricsByUUID map[string]*VSANMetricResults
+	vmVSANMetricsByUUID      map[string]*vSANMetricResults
+	hostVSANMetricsByUUID    map[string]*vSANMetricResults
+	clusterVSANMetricsByUUID map[string]*vSANMetricResults
 }
 
 type vcenterMetricScraper struct {
@@ -82,23 +82,55 @@ func newVcenterScrapeData() *vcenterScrapeData {
 		rPoolsByRef:              make(map[string]*mo.ResourcePool),
 		vmsByRef:                 make(map[string]*mo.VirtualMachine),
 		vmPerfMetricsByRef:       make(map[string]*performance.EntityMetric),
-		vmVSANMetricsByUUID:      make(map[string]*VSANMetricResults),
-		hostVSANMetricsByUUID:    make(map[string]*VSANMetricResults),
-		clusterVSANMetricsByUUID: make(map[string]*VSANMetricResults),
+		vmVSANMetricsByUUID:      make(map[string]*vSANMetricResults),
+		hostVSANMetricsByUUID:    make(map[string]*vSANMetricResults),
+		clusterVSANMetricsByUUID: make(map[string]*vSANMetricResults),
 	}
+}
+
+func (v *vcenterMetricScraper) hasEnabledVSANMetrics() bool {
+	metrics := v.config.MetricsBuilderConfig.Metrics
+
+	// Check cluster vSAN metrics
+	if metrics.VcenterClusterVsanCongestions.Enabled ||
+		metrics.VcenterClusterVsanLatencyAvg.Enabled ||
+		metrics.VcenterClusterVsanOperations.Enabled ||
+		metrics.VcenterClusterVsanThroughput.Enabled {
+		return true
+	}
+
+	// Check host vSAN metrics
+	if metrics.VcenterHostVsanCacheHitRate.Enabled ||
+		metrics.VcenterHostVsanCongestions.Enabled ||
+		metrics.VcenterHostVsanLatencyAvg.Enabled ||
+		metrics.VcenterHostVsanOperations.Enabled ||
+		metrics.VcenterHostVsanThroughput.Enabled {
+		return true
+	}
+
+	// Check VM vSAN metrics
+	if metrics.VcenterVMVsanLatencyAvg.Enabled ||
+		metrics.VcenterVMVsanOperations.Enabled ||
+		metrics.VcenterVMVsanThroughput.Enabled {
+		return true
+	}
+
+	return false
 }
 
 func (v *vcenterMetricScraper) Start(ctx context.Context, _ component.Host) error {
 	connectErr := v.client.EnsureConnection(ctx)
 	// don't fail to start if we cannot establish connection, just log an error
 	if connectErr != nil {
-		v.logger.Error(fmt.Sprintf("unable to establish a connection to the vSphere SDK %s", connectErr.Error()))
+		v.logger.Error("unable to establish a connection to the vSphere SDK " + connectErr.Error())
 	}
 	return nil
 }
+
 func (v *vcenterMetricScraper) Shutdown(ctx context.Context) error {
 	return v.client.Disconnect(ctx)
 }
+
 func (v *vcenterMetricScraper) scrape(ctx context.Context) (pmetric.Metrics, error) {
 	if v.client == nil {
 		v.client = newVcenterClient(v.logger, v.config)
@@ -244,13 +276,15 @@ func (v *vcenterMetricScraper) scrapeComputes(ctx context.Context, dc *mo.Datace
 		}
 	}
 
-	// Get all Cluster vSAN metrics and store for later retrieval
-	vSANMetrics, err := v.client.VSANClusters(ctx, v.scrapeData.clusterRefs)
-	if err != nil {
-		errs.AddPartial(1, fmt.Errorf("failed to retrieve vSAN metrics for Clusters: %w", err))
-		return
+	if v.hasEnabledVSANMetrics() {
+		// Get all Cluster vSAN metrics and store for later retrieval (only if vSAN metrics are enabled)
+		vSANMetrics, err := v.client.VSANClusters(ctx, v.scrapeData.clusterRefs)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("failed to retrieve vSAN metrics for Clusters: %w", err))
+			return
+		}
+		v.scrapeData.clusterVSANMetricsByUUID = vSANMetrics.MetricResultsByUUID
 	}
-	v.scrapeData.clusterVSANMetricsByUUID = vSANMetrics.MetricResultsByUUID
 }
 
 // scrapeHosts scrapes and stores all relevant metric/property data for a Datacenter's HostSystems
@@ -270,7 +304,7 @@ func (v *vcenterMetricScraper) scrapeHosts(ctx context.Context, dc *mo.Datacente
 	}
 
 	spec := types.PerfQuerySpec{
-		MaxSample: 5,
+		MaxSample: 1,
 		Format:    string(types.PerfFormatNormal),
 		// Just grabbing real time performance metrics of the current
 		// supported metrics by this receiver. If more are added we may need
@@ -285,12 +319,15 @@ func (v *vcenterMetricScraper) scrapeHosts(ctx context.Context, dc *mo.Datacente
 		v.scrapeData.hostPerfMetricsByRef = results.resultsByRef
 	}
 
-	vSANMetrics, err := v.client.VSANHosts(ctx, v.scrapeData.clusterRefs)
-	if err != nil {
-		errs.AddPartial(1, fmt.Errorf("failed to retrieve vSAN metrics for Hosts: %w", err))
-		return
+	if v.hasEnabledVSANMetrics() {
+		// Get all Host vSAN metrics and store for later retrieval
+		vSANMetrics, err := v.client.VSANHosts(ctx, v.scrapeData.clusterRefs)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("failed to retrieve vSAN metrics for Hosts: %w", err))
+			return
+		}
+		v.scrapeData.hostVSANMetricsByUUID = vSANMetrics.MetricResultsByUUID
 	}
-	v.scrapeData.hostVSANMetricsByUUID = vSANMetrics.MetricResultsByUUID
 }
 
 // scrapeResourcePools scrapes and stores all relevant property data for a Datacenter's ResourcePools/vApps
@@ -341,12 +378,13 @@ func (v *vcenterMetricScraper) scrapeVirtualMachines(ctx context.Context, dc *mo
 		v.scrapeData.vmPerfMetricsByRef = results.resultsByRef
 	}
 
-	// Get all VirtualMachine vSAN metrics and store for later retrieval
-	vSANMetrics, err := v.client.VSANVirtualMachines(ctx, v.scrapeData.clusterRefs)
-	if err != nil {
-		errs.AddPartial(1, fmt.Errorf("failed to retrieve vSAN metrics for VirtualMachines: %w", err))
-		return
+	if v.hasEnabledVSANMetrics() {
+		// Get all VirtualMachine vSAN metrics and store for later retrieval
+		vSANMetrics, err := v.client.VSANVirtualMachines(ctx, v.scrapeData.clusterRefs)
+		if err != nil {
+			errs.AddPartial(1, fmt.Errorf("failed to retrieve vSAN metrics for VirtualMachines: %w", err))
+			return
+		}
+		v.scrapeData.vmVSANMetricsByUUID = vSANMetrics.MetricResultsByUUID
 	}
-
-	v.scrapeData.vmVSANMetricsByUUID = vSANMetrics.MetricResultsByUUID
 }

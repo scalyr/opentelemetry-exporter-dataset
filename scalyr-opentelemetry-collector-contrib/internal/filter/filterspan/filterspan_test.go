@@ -4,23 +4,20 @@
 package filterspan
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/featuregate"
-	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/testdata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/traceutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterconfig"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterottl"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterset"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlspan"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/ottltest"
 )
 
 func createConfig(matchType filterset.MatchType) *filterset.Config {
@@ -38,14 +35,14 @@ func TestSpan_validateMatchesConfiguration_InvalidConfig(t *testing.T) {
 		{
 			name:        "empty_property",
 			property:    &filterconfig.MatchProperties{},
-			errorString: filterconfig.ErrMissingRequiredField.Error(),
+			errorString: filterconfig.ErrMissingRequiredSpanField.Error(),
 		},
 		{
 			name: "empty_service_span_names_and_attributes",
 			property: &filterconfig.MatchProperties{
 				Services: []string{},
 			},
-			errorString: filterconfig.ErrMissingRequiredField.Error(),
+			errorString: filterconfig.ErrMissingRequiredSpanField.Error(),
 		},
 		{
 			name: "log_properties",
@@ -170,8 +167,6 @@ func TestSpan_Matching_False(t *testing.T) {
 
 	span := ptrace.NewSpan()
 	span.SetName("spanName")
-	library := pcommon.NewInstrumentationScope()
-	resource := pcommon.NewResource()
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,7 +174,10 @@ func TestSpan_Matching_False(t *testing.T) {
 			require.NoError(t, err)
 			assert.NotNil(t, expr)
 
-			val, err := expr.Eval(context.Background(), ottlspan.NewTransformContext(span, library, resource, ptrace.NewScopeSpans(), ptrace.NewResourceSpans()))
+			tCtx := ottlspan.NewTransformContext(ptrace.NewResourceSpans(), ptrace.NewScopeSpans(), span)
+			defer tCtx.Close()
+
+			val, err := expr.Eval(t.Context(), tCtx)
 			require.NoError(t, err)
 			assert.False(t, val)
 		})
@@ -197,7 +195,9 @@ func TestSpan_MissingServiceName(t *testing.T) {
 	assert.NotNil(t, mp)
 
 	emptySpan := ptrace.NewSpan()
-	val, err := mp.Eval(context.Background(), ottlspan.NewTransformContext(emptySpan, pcommon.NewInstrumentationScope(), pcommon.NewResource(), ptrace.NewScopeSpans(), ptrace.NewResourceSpans()))
+	tCtx := ottlspan.NewTransformContext(ptrace.NewResourceSpans(), ptrace.NewScopeSpans(), emptySpan)
+	defer tCtx.Close()
+	val, err := mp.Eval(t.Context(), tCtx)
 	require.NoError(t, err)
 	assert.False(t, val)
 }
@@ -266,7 +266,9 @@ func TestSpan_Matching_True(t *testing.T) {
 		},
 	}
 
-	span := ptrace.NewSpan()
+	rs := ptrace.NewResourceSpans()
+	rs.Resource().Attributes().PutStr("service.name", "svcA")
+	span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 	span.SetName("spanName")
 
 	span.Attributes().PutStr("keyString", "arithmetic")
@@ -277,18 +279,15 @@ func TestSpan_Matching_True(t *testing.T) {
 	span.SetKind(ptrace.SpanKindClient)
 	assert.NotNil(t, span)
 
-	resource := pcommon.NewResource()
-	resource.Attributes().PutStr(conventions.AttributeServiceName, "svcA")
-
-	library := pcommon.NewInstrumentationScope()
-
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			mp, err := newExpr(tc.properties)
 			require.NoError(t, err)
 			assert.NotNil(t, mp)
 
-			val, err := mp.Eval(context.Background(), ottlspan.NewTransformContext(span, library, resource, ptrace.NewScopeSpans(), ptrace.NewResourceSpans()))
+			tCtx := ottlspan.NewTransformContext(rs, rs.ScopeSpans().At(0), span)
+			defer tCtx.Close()
+			val, err := mp.Eval(t.Context(), tCtx)
 			require.NoError(t, err)
 			assert.True(t, val)
 		})
@@ -298,13 +297,12 @@ func TestSpan_Matching_True(t *testing.T) {
 func TestServiceNameForResource(t *testing.T) {
 	td := testdata.GenerateTracesOneSpanNoResource()
 	name := serviceNameForResource(td.ResourceSpans().At(0).Resource())
-	require.Equal(t, name, "<nil-service-name>")
+	require.Equal(t, "<nil-service-name>", name)
 
 	td = testdata.GenerateTracesOneSpan()
 	resource := td.ResourceSpans().At(0).Resource()
 	name = serviceNameForResource(resource)
-	require.Equal(t, name, "<nil-service-name>")
-
+	require.Equal(t, "<nil-service-name>", name)
 }
 
 func Test_NewSkipExpr_With_Bridge(t *testing.T) {
@@ -727,7 +725,7 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("0.1.0"),
+							Version: new("0.1.0"),
 						},
 					},
 				},
@@ -743,11 +741,11 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("2.0.0"),
+							Version: new("2.0.0"),
 						},
 						{
 							Name:    "scope",
-							Version: ottltest.Strp(`1.1.0`),
+							Version: new(`1.1.0`),
 						},
 					},
 				},
@@ -763,7 +761,7 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("0.*"),
+							Version: new("0.*"),
 						},
 					},
 				},
@@ -779,11 +777,11 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("2.*"),
+							Version: new("2.*"),
 						},
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("^1\\\\.1.*"),
+							Version: new("^1\\\\.1.*"),
 						},
 					},
 				},
@@ -799,7 +797,7 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("0.1.0"),
+							Version: new("0.1.0"),
 						},
 					},
 				},
@@ -815,11 +813,11 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("2.0.0"),
+							Version: new("2.0.0"),
 						},
 						{
 							Name:    "scope",
-							Version: ottltest.Strp(`1.1.0`),
+							Version: new(`1.1.0`),
 						},
 					},
 				},
@@ -835,7 +833,7 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("0.*"),
+							Version: new("0.*"),
 						},
 					},
 				},
@@ -851,11 +849,11 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("2.*"),
+							Version: new("2.*"),
 						},
 						{
 							Name:    "scope",
-							Version: ottltest.Strp(`1\\.1.*`),
+							Version: new(`1\\.1.*`),
 						},
 					},
 				},
@@ -1170,7 +1168,7 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 					Libraries: []filterconfig.InstrumentationLibrary{
 						{
 							Name:    "scope",
-							Version: ottltest.Strp("0.1.0"),
+							Version: new("0.1.0"),
 						},
 					},
 					Resources: []filterconfig.Attribute{
@@ -1199,28 +1197,28 @@ func Test_NewSkipExpr_With_Bridge(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			span := ptrace.NewSpan()
+			rs := ptrace.NewResourceSpans()
+			rs.Resource().Attributes().PutStr("service.name", "svcA")
+			span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 			span.SetName("spanName")
 			span.Attributes().PutStr("attr1", "val1")
 			span.SetKind(ptrace.SpanKindClient)
 
-			resource := pcommon.NewResource()
-			resource.Attributes().PutStr("service.name", "svcA")
-
-			scope := pcommon.NewInstrumentationScope()
+			scope := rs.ScopeSpans().At(0).Scope()
 			scope.SetName("scope")
 			scope.SetVersion("0.1.0")
 
-			tCtx := ottlspan.NewTransformContext(span, scope, resource, ptrace.NewScopeSpans(), ptrace.NewResourceSpans())
+			tCtx := ottlspan.NewTransformContext(rs, rs.ScopeSpans().At(0), span)
+			defer tCtx.Close()
 
 			boolExpr, err := NewSkipExpr(tt.condition)
 			require.NoError(t, err)
-			expectedResult, err := boolExpr.Eval(context.Background(), tCtx)
+			expectedResult, err := boolExpr.Eval(t.Context(), tCtx)
 			assert.NoError(t, err)
 
 			ottlBoolExpr, err := filterottl.NewSpanSkipExprBridge(tt.condition)
 			assert.NoError(t, err)
-			ottlResult, err := ottlBoolExpr.Eval(context.Background(), tCtx)
+			ottlResult, err := ottlBoolExpr.Eval(t.Context(), tCtx)
 			assert.NoError(t, err)
 
 			assert.Equal(t, expectedResult, ottlResult)
@@ -1257,16 +1255,17 @@ func BenchmarkFilterspan_NewSkipExpr(b *testing.B) {
 	}
 
 	for _, tt := range testCases {
-		origVal := useOTTLBridge.IsEnabled()
-		err := featuregate.GlobalRegistry().Set("filter.filterspan.useOTTLBridge", true)
+		origVal := metadata.FilterFilterspanUseOTTLBridgeFeatureGate.IsEnabled()
+		err := featuregate.GlobalRegistry().Set(metadata.FilterFilterspanUseOTTLBridgeFeatureGate.ID(), true)
 		assert.NoError(b, err)
 
 		skipExpr, err := NewSkipExpr(tt.mc)
 		assert.NoError(b, err)
 
-		span := ptrace.NewSpan()
+		rs := ptrace.NewResourceSpans()
+		rs.Resource().Attributes().PutStr("service.name", "svcA")
+		span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 		span.SetName("spanName")
-
 		span.Attributes().PutStr("keyString", "arithmetic")
 		span.Attributes().PutInt("keyInt", 123)
 		span.Attributes().PutDouble("keyDouble", 3245.6)
@@ -1274,23 +1273,19 @@ func BenchmarkFilterspan_NewSkipExpr(b *testing.B) {
 		span.Attributes().PutStr("keyExists", "present")
 		span.SetKind(ptrace.SpanKindClient)
 
-		resource := pcommon.NewResource()
-		resource.Attributes().PutStr(conventions.AttributeServiceName, "svcA")
-
-		scope := pcommon.NewInstrumentationScope()
-
-		tCtx := ottlspan.NewTransformContext(span, scope, resource, ptrace.NewScopeSpans(), ptrace.NewResourceSpans())
+		tCtx := ottlspan.NewTransformContext(rs, rs.ScopeSpans().At(0), span)
+		defer tCtx.Close()
 
 		b.Run(tt.name, func(b *testing.B) {
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				var skip bool
-				skip, err = skipExpr.Eval(context.Background(), tCtx)
+				skip, err = skipExpr.Eval(b.Context(), tCtx)
 				assert.NoError(b, err)
 				assert.Equal(b, tt.skip, skip)
 			}
 		})
 
-		err = featuregate.GlobalRegistry().Set("filter.filterspan.useOTTLBridge", origVal)
+		err = featuregate.GlobalRegistry().Set(metadata.FilterFilterspanUseOTTLBridgeFeatureGate.ID(), origVal)
 		assert.NoError(b, err)
 	}
 }

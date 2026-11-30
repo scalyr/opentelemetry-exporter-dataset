@@ -25,16 +25,19 @@ func TestMain(m *testing.M) {
 func TestTracingGoldenData(t *testing.T) {
 	tests, err := correctnesstests.LoadPictOutputPipelineDefs("testdata/generated_pict_pairs_traces_pipeline.txt")
 	require.NoError(t, err)
-	processors := map[string]string{
-		"batch": `
+	processors := []correctnesstests.ProcessorNameAndConfigBody{
+		{
+			Name: "batch",
+			Body: `
   batch:
     send_batch_size: 1024
 `,
+		},
 	}
 	for _, test := range tests {
 		test.TestName = fmt.Sprintf("%s-%s", test.Receiver, test.Exporter)
-		test.DataSender = correctnesstests.ConstructTraceSender(t, test.Receiver)
-		test.DataReceiver = correctnesstests.ConstructReceiver(t, test.Exporter)
+		test.DataSender = constructTraceSender(t, test.Receiver)
+		test.DataReceiver = constructReceiver(t, test.Exporter)
 		t.Run(test.TestName, func(t *testing.T) {
 			testWithTracingGoldenDataset(t, test.DataSender, test.DataReceiver, test.ResourceSpec, processors)
 		})
@@ -46,21 +49,17 @@ func testWithTracingGoldenDataset(
 	sender testbed.DataSender,
 	receiver testbed.DataReceiver,
 	resourceSpec testbed.ResourceSpec,
-	processors map[string]string,
+	processors []correctnesstests.ProcessorNameAndConfigBody,
 ) {
 	dataProvider := testbed.NewGoldenDataProvider(
 		"../../../internal/coreinternal/goldendataset/testdata/generated_pict_pairs_traces.txt",
 		"../../../internal/coreinternal/goldendataset/testdata/generated_pict_pairs_spans.txt",
-		"")
-	factories, err := testbed.Components()
+		"",
+	)
+	f, err := factories()
 	require.NoError(t, err, "default components resulted in: %v", err)
-	runner := testbed.NewInProcessCollector(factories)
+	runner := testbed.NewInProcessCollector(f)
 	validator := testbed.NewCorrectTestValidator(sender.ProtocolName(), receiver.ProtocolName(), dataProvider)
-	config := correctnesstests.CreateConfigYaml(t, sender, receiver, nil, processors)
-	log.Println(config)
-	configCleanup, cfgErr := runner.PrepareConfig(config)
-	require.NoError(t, cfgErr, "collector configuration resulted in: %v", cfgErr)
-	defer configCleanup()
 	tc := testbed.NewTestCase(
 		t,
 		dataProvider,
@@ -73,8 +72,17 @@ func testWithTracingGoldenDataset(
 	)
 	defer tc.Stop()
 
-	tc.EnableRecording()
 	tc.StartBackend()
+
+	// CreateConfigYaml must be called after StartBackend to ensure the receiver port is bound.
+	// This prevents CreateConfigYaml from picking the same port for Prometheus telemetry.
+	config := correctnesstests.CreateConfigYaml(t, sender, receiver, nil, processors)
+	log.Println(config)
+	configCleanup, cfgErr := runner.PrepareConfig(t, config)
+	require.NoError(t, cfgErr, "collector configuration resulted in: %v", cfgErr)
+	defer configCleanup()
+
+	tc.EnableRecording()
 	tc.StartAgent()
 
 	tc.StartLoad(testbed.LoadOptions{
@@ -106,14 +114,15 @@ func TestSporadicGoldenDataset(t *testing.T) {
 		},
 	}
 	for _, tt := range testCases {
-		factories, err := testbed.Components()
+		f, err := factories()
 		require.NoError(t, err, "default components resulted in: %v", err)
-		runner := testbed.NewInProcessCollector(factories)
+		runner := testbed.NewInProcessCollector(f)
 		options := testbed.LoadOptions{DataItemsPerSecond: 10000, ItemsPerBatch: 10}
 		dataProvider := testbed.NewGoldenDataProvider(
 			"../../../internal/coreinternal/goldendataset/testdata/generated_pict_pairs_traces.txt",
 			"../../../internal/coreinternal/goldendataset/testdata/generated_pict_pairs_spans.txt",
-			"")
+			"",
+		)
 		sender := testbed.NewOTLPTraceDataSender(testbed.DefaultHost, testutil.GetAvailablePort(t))
 		receiver := testbed.NewOTLPDataReceiver(testutil.GetAvailablePort(t))
 		receiver.WithRetry(`
@@ -124,7 +133,7 @@ func TestSporadicGoldenDataset(t *testing.T) {
     sending_queue:
       enabled: false
 `)
-		_, err = runner.PrepareConfig(correctnesstests.CreateConfigYaml(t, sender, receiver, nil, nil))
+		_, err = runner.PrepareConfig(t, correctnesstests.CreateConfigYaml(t, sender, receiver, nil, nil))
 		require.NoError(t, err, "collector configuration resulted in: %v", err)
 		validator := testbed.NewCorrectTestValidator(sender.ProtocolName(), receiver.ProtocolName(), dataProvider)
 		tc := testbed.NewTestCase(

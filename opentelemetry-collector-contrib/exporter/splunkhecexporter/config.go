@@ -12,11 +12,11 @@ import (
 
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
-	"go.opentelemetry.io/collector/exporter/exporterbatcher"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/splunk"
+	translator "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/splunk"
 )
 
 const (
@@ -31,14 +31,6 @@ const (
 	maxContentLengthTracesLimit      = 800 * 1024 * 1024
 	maxMaxEventSize                  = 800 * 1024 * 1024
 )
-
-// OtelToHecFields defines the mapping of attributes to HEC fields
-type OtelToHecFields struct {
-	// SeverityText informs the exporter to map the severity text field to a specific HEC field.
-	SeverityText string `mapstructure:"severity_text"`
-	// SeverityNumber informs the exporter to map the severity number field to a specific HEC field.
-	SeverityNumber string `mapstructure:"severity_number"`
-}
 
 // HecHeartbeat defines the heartbeat information for the exporter
 type HecHeartbeat struct {
@@ -65,13 +57,9 @@ type HecTelemetry struct {
 
 // Config defines configuration for Splunk exporter.
 type Config struct {
-	confighttp.ClientConfig      `mapstructure:",squash"`
-	exporterhelper.QueueSettings `mapstructure:"sending_queue"`
-	configretry.BackOffConfig    `mapstructure:"retry_on_failure"`
-
-	// Experimental: This configuration is at the early stage of development and may change without backward compatibility
-	// until https://github.com/open-telemetry/opentelemetry-collector/issues/8122 is resolved.
-	BatcherConfig exporterbatcher.Config `mapstructure:"batcher"`
+	ClientConfig  confighttp.ClientConfig                                  `mapstructure:",squash"`
+	QueueSettings configoptional.Optional[exporterhelper.QueueBatchConfig] `mapstructure:"sending_queue"`
+	BackOffConfig configretry.BackOffConfig                                `mapstructure:"retry_on_failure"`
 
 	// LogDataEnabled can be used to disable sending logs by the exporter.
 	LogDataEnabled bool `mapstructure:"log_data_enabled"`
@@ -116,10 +104,12 @@ type Config struct {
 
 	// App version is used to track telemetry information for Splunk App's using HEC by App version. Defaults to the current OpenTelemetry Collector Contrib build version.
 	SplunkAppVersion string `mapstructure:"splunk_app_version"`
-	// HecToOtelAttrs creates a mapping from attributes to HEC specific metadata: source, sourcetype, index and host.
-	HecToOtelAttrs splunk.HecToOtelAttrs `mapstructure:"hec_metadata_to_otel_attrs"`
+
+	// OtelAttrsToHec creates a mapping from attributes to HEC specific metadata: source, sourcetype, index and host.
+	OtelAttrsToHec translator.HecToOtelAttrs `mapstructure:"otel_attrs_to_hec_metadata"`
+
 	// HecFields creates a mapping from attributes to HEC fields.
-	HecFields OtelToHecFields `mapstructure:"otel_to_hec_fields"`
+	HecFields translator.OtelToHecFields `mapstructure:"otel_to_hec_fields"`
 
 	// HealthPath for health API, default is '/services/collector/health'
 	HealthPath string `mapstructure:"health_path"`
@@ -141,7 +131,6 @@ type Config struct {
 }
 
 func (cfg *Config) getURL() (out *url.URL, err error) {
-
 	out, err = url.Parse(cfg.ClientConfig.Endpoint)
 	if err != nil {
 		return out, err
@@ -150,7 +139,7 @@ func (cfg *Config) getURL() (out *url.URL, err error) {
 		out.Path = path.Join(out.Path, hecPath)
 	}
 
-	return
+	return out, err
 }
 
 // Validate checks if the exporter configuration is valid.

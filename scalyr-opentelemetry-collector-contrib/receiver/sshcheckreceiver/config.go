@@ -8,7 +8,7 @@ import (
 	"net"
 	"strings"
 
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 	"go.uber.org/multierr"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/sshcheckreceiver/internal/configssh"
@@ -26,8 +26,8 @@ var (
 )
 
 type Config struct {
-	scraperhelper.ControllerConfig `mapstructure:",squash"`
-	configssh.SSHClientSettings    `mapstructure:",squash"`
+	ControllerConfig  scraperhelper.ControllerConfig `mapstructure:",squash"`
+	SSHClientSettings configssh.SSHClientSettings    `mapstructure:",squash"`
 
 	CheckSFTP            bool                          `mapstructure:"check_sftp"`
 	MetricsBuilderConfig metadata.MetricsBuilderConfig `mapstructure:",squash"`
@@ -51,9 +51,9 @@ func (c Config) Validate() (err error) {
 		err = multierr.Append(err, errMissingUsername)
 	}
 
-	if c.SSHClientSettings.Password == "" && c.KeyFile == "" {
+	if c.SSHClientSettings.Password == "" && c.SSHClientSettings.KeyFile == "" {
 		err = multierr.Append(err, errMissingPasswordAndKeyFile)
 	}
 
-	return
+	return err
 }

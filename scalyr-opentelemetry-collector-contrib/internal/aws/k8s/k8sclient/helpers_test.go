@@ -7,14 +7,13 @@ import (
 	"os"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-type mockReflectorSyncChecker struct {
-}
+type mockReflectorSyncChecker struct{}
 
-func (m *mockReflectorSyncChecker) Check(_ cacheReflector, _ string) {
-
+func (*mockReflectorSyncChecker) Check(cacheReflector, string) {
 }
 
 var kubeConfigPath string
@@ -50,15 +49,17 @@ users:
       command: foo-command
       provideClusterInfo: true
 `
-	tmpfile, err := os.CreateTemp("", "kubeconfig")
-	if err != nil {
-		t.Error(err)
-	}
-	if err := os.WriteFile(tmpfile.Name(), []byte(content), 0600); err != nil {
-		t.Error(err)
-	}
+	tmpfile, err := os.CreateTemp(t.TempDir(), "kubeconfig")
+	require.NoError(t, err)
+	// os.CreateTemp returns an open file handle, but we only need the path.
+	// Grab the name and close the handle right away: on Windows an open handle
+	// prevents the file from being removed, which makes t.TempDir cleanup fail
+	// with "being used by another process".
+	configPath := tmpfile.Name()
+	require.NoError(t, tmpfile.Close())
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0o600))
 	// overwrite the default kube config path
-	kubeConfigPath = tmpfile.Name()
+	kubeConfigPath = configPath
 	return kubeConfigPath
 }
 

@@ -1,67 +1,84 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:generate mdatagen metadata.yaml
+//go:generate make mdatagen
 
 package coralogixexporter // import "github.com/open-telemetry/opentelemetry-collector-contrib/exporter/coralogixexporter"
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configgrpc"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper"
+	"go.opentelemetry.io/collector/exporter/xexporter"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/coralogixexporter/internal/metadata"
 )
 
 // NewFactory by Coralogix
 func NewFactory() exporter.Factory {
-	return exporter.NewFactory(
+	return xexporter.NewFactory(
 		metadata.Type,
 		createDefaultConfig,
-		exporter.WithTraces(createTraceExporter, metadata.TracesStability),
-		exporter.WithMetrics(createMetricsExporter, metadata.MetricsStability),
-		exporter.WithLogs(createLogsExporter, metadata.LogsStability),
+		xexporter.WithTraces(createTraceExporter, metadata.TracesStability),
+		xexporter.WithMetrics(createMetricsExporter, metadata.MetricsStability),
+		xexporter.WithLogs(createLogsExporter, metadata.LogsStability),
+		xexporter.WithProfiles(createProfilesExporter, metadata.ProfilesStability),
 	)
 }
 
 func createDefaultConfig() component.Config {
-	return &Config{
-		QueueSettings:   exporterhelper.NewDefaultQueueSettings(),
+	cfg := &Config{
+		QueueSettings:   configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
 		BackOffConfig:   configretry.NewDefaultBackOffConfig(),
-		TimeoutSettings: exporterhelper.NewDefaultTimeoutSettings(),
-		DomainSettings: configgrpc.ClientConfig{
-			Compression: configcompression.TypeGzip,
-		},
-		ClientConfig: configgrpc.ClientConfig{
-			Endpoint: "https://",
-		},
+		TimeoutSettings: exporterhelper.NewDefaultTimeoutConfig(),
+		DomainSettings:  TransportConfig{},
 		// Traces GRPC client
-		Traces: configgrpc.ClientConfig{
-			Endpoint:    "https://",
-			Compression: configcompression.TypeGzip,
+		Traces: TransportConfig{
+			ClientConfig: configgrpc.ClientConfig{
+				Endpoint: "https://",
+			},
 		},
-		Metrics: configgrpc.ClientConfig{
-			Endpoint: "https://",
-			// Default to gzip compression
-			Compression:     configcompression.TypeGzip,
-			WriteBufferSize: 512 * 1024,
+		Metrics: TransportConfig{
+			ClientConfig: configgrpc.ClientConfig{
+				Endpoint:        "https://",
+				WriteBufferSize: 512 * 1024,
+			},
 		},
-		Logs: configgrpc.ClientConfig{
-			Endpoint:    "https://",
-			Compression: configcompression.TypeGzip,
+		Logs: TransportConfig{
+			ClientConfig: configgrpc.ClientConfig{
+				Endpoint: "https://",
+			},
 		},
 		PrivateKey: "",
 		AppName:    "",
+		RateLimiter: RateLimiterConfig{
+			Enabled:   true,
+			Threshold: 10,
+			Duration:  time.Minute,
+		},
+		Protocol: grpcProtocol,
 	}
+	applyTransportDefaults(&cfg.DomainSettings)
+	applyTransportDefaults(&cfg.Traces)
+	applyTransportDefaults(&cfg.Metrics)
+	applyTransportDefaults(&cfg.Logs)
+	return cfg
 }
 
-func createTraceExporter(ctx context.Context, set exporter.Settings, config component.Config) (exporter.Traces, error) {
+func createTraceExporter(
+	ctx context.Context,
+	set exporter.Settings,
+	config component.Config,
+) (exporter.Traces, error) {
 	cfg := config.(*Config)
 
 	exporter, err := newTracesExporter(cfg, set)
@@ -69,7 +86,7 @@ func createTraceExporter(ctx context.Context, set exporter.Settings, config comp
 		return nil, err
 	}
 
-	return exporterhelper.NewTracesExporter(
+	return exporterhelper.NewTraces(
 		ctx,
 		set,
 		config,
@@ -86,22 +103,24 @@ func createTraceExporter(ctx context.Context, set exporter.Settings, config comp
 func createMetricsExporter(
 	ctx context.Context,
 	set exporter.Settings,
-	cfg component.Config,
+	config component.Config,
 ) (exporter.Metrics, error) {
+	cfg := config.(*Config)
+
 	oce, err := newMetricsExporter(cfg, set)
 	if err != nil {
 		return nil, err
 	}
-	oCfg := cfg.(*Config)
-	return exporterhelper.NewMetricsExporter(
+
+	return exporterhelper.NewMetrics(
 		ctx,
 		set,
 		cfg,
 		oce.pushMetrics,
 		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
-		exporterhelper.WithTimeout(oCfg.TimeoutSettings),
-		exporterhelper.WithRetry(oCfg.BackOffConfig),
-		exporterhelper.WithQueue(oCfg.QueueSettings),
+		exporterhelper.WithTimeout(cfg.TimeoutSettings),
+		exporterhelper.WithRetry(cfg.BackOffConfig),
+		exporterhelper.WithQueue(cfg.QueueSettings),
 		exporterhelper.WithStart(oce.start),
 		exporterhelper.WithShutdown(oce.shutdown),
 	)
@@ -110,22 +129,55 @@ func createMetricsExporter(
 func createLogsExporter(
 	ctx context.Context,
 	set exporter.Settings,
-	cfg component.Config,
+	config component.Config,
 ) (exporter.Logs, error) {
+	cfg := config.(*Config)
+
 	oce, err := newLogsExporter(cfg, set)
 	if err != nil {
 		return nil, err
 	}
-	oCfg := cfg.(*Config)
-	return exporterhelper.NewLogsExporter(
+
+	return exporterhelper.NewLogs(
 		ctx,
 		set,
 		cfg,
 		oce.pushLogs,
 		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
-		exporterhelper.WithTimeout(oCfg.TimeoutSettings),
-		exporterhelper.WithRetry(oCfg.BackOffConfig),
-		exporterhelper.WithQueue(oCfg.QueueSettings),
+		exporterhelper.WithTimeout(cfg.TimeoutSettings),
+		exporterhelper.WithRetry(cfg.BackOffConfig),
+		exporterhelper.WithQueue(cfg.QueueSettings),
+		exporterhelper.WithStart(oce.start),
+		exporterhelper.WithShutdown(oce.shutdown),
+	)
+}
+
+func createProfilesExporter(
+	ctx context.Context,
+	set exporter.Settings,
+	config component.Config,
+) (xexporter.Profiles, error) {
+	cfg := config.(*Config)
+
+	// Validate that HTTP protocol is not used with profiles
+	if cfg.Protocol == "http" {
+		return nil, errors.New("profiles signal is not supported with HTTP protocol, use gRPC protocol (default) instead")
+	}
+
+	oce, err := newProfilesExporter(cfg, set)
+	if err != nil {
+		return nil, err
+	}
+
+	return xexporterhelper.NewProfiles(
+		ctx,
+		set,
+		cfg,
+		oce.pushProfiles,
+		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
+		exporterhelper.WithTimeout(cfg.TimeoutSettings),
+		exporterhelper.WithRetry(cfg.BackOffConfig),
+		exporterhelper.WithQueue(cfg.QueueSettings),
 		exporterhelper.WithStart(oce.start),
 		exporterhelper.WithShutdown(oce.shutdown),
 	)

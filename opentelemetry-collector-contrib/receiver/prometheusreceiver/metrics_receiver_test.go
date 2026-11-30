@@ -12,17 +12,23 @@ import (
 	"testing"
 	"time"
 
-	gokitlog "github.com/go-kit/log"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 	promConfig "github.com/prometheus/prometheus/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver/internal/metadata"
 )
+
+var tsZero = pcommon.Timestamp(0)
 
 // Test data and validation functions for all four core metrics for Prometheus Receiver.
 // Make sure every page has a gauge, we are relying on it to figure out the start time if needed
@@ -126,10 +132,11 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metrics1 := m1.ScopeMetrics().At(0).Metrics()
 	ts1 := getTS(metrics1)
-	e1 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e1 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -137,14 +144,17 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(19),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts1),
 						compareDoubleValue(100),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -152,37 +162,45 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts1),
 						compareDoubleValue(5),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts1),
 						compareHistogram(2500, 5000, []float64{0.05, 0.5, 1}, []uint64{1000, 500, 500, 500}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts1),
 						compareSummary(1000, 5000, [][]float64{{0.01, 1}, {0.9, 5}, {0.99, 8}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape1", wantAttributes, m1, e1)
 
@@ -192,10 +210,11 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metricsScrape2 := m2.ScopeMetrics().At(0).Metrics()
 	ts2 := getTS(metricsScrape2)
-	e2 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e2 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -203,14 +222,17 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(18),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts2),
 						compareDoubleValue(199),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -218,39 +240,47 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts2),
 						compareDoubleValue(12),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
 						// TODO: Prometheus Receiver Issue- start_timestamp are incorrect for Summary and Histogram metrics after a failed scrape (issue not yet posted on collector-contrib repo)
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts2),
 						compareHistogram(2600, 5050, []float64{0.05, 0.5, 1}, []uint64{1100, 500, 500, 500}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
 						// TODO: Prometheus Receiver Issue- start_timestamp are incorrect for Summary and Histogram metrics after a failed scrape (issue not yet posted on collector-contrib repo)
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts2),
 						compareSummary(1001, 5002, [][]float64{{0.01, 1}, {0.9, 6}, {0.99, 8}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape2", wantAttributes, m2, e2)
 
@@ -259,10 +289,11 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 	assert.Equal(t, 9, metricsCount(m3))
 	metricsScrape3 := m3.ScopeMetrics().At(0).Metrics()
 	ts3 := getTS(metricsScrape3)
-	e3 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e3 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -270,15 +301,18 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(16),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
 						// TODO: #6360 Prometheus Receiver Issue- start_timestamp should reset if the prior scrape had higher value
-						compareStartTimestamp(ts3),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts3),
 						compareDoubleValue(99),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -287,39 +321,47 @@ func verifyTarget1(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				{
 					numberPointComparator: []numberPointComparator{
 						// TODO: #6360 Prometheus Receiver Issue- start_timestamp should reset if the prior scrape had higher value
-						compareStartTimestamp(ts3),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts3),
 						compareDoubleValue(3),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
 						// TODO: #6360 Prometheus Receiver Issue- start_timestamp should reset if the prior scrape had higher value
-						compareHistogramStartTimestamp(ts3),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts3),
 						compareHistogram(2400, 4900, []float64{0.05, 0.5, 1}, []uint64{900, 500, 500, 500}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
 						// TODO: #6360 Prometheus Receiver Issue- start_timestamp should reset if the prior scrape had higher value
-						compareSummaryStartTimestamp(ts3),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts3),
 						compareSummary(900, 4900, [][]float64{{0.01, 1}, {0.9, 4}, {0.99, 6}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape3", wantAttributes, m3, e3)
 }
@@ -524,10 +566,11 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metrics1 := m1.ScopeMetrics().At(0).Metrics()
 	ts1 := getTS(metrics1)
-	e1 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e1 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -535,14 +578,17 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(18),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts1),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "200"}),
 						compareHistogram(10, 7, []float64{1}, []uint64{8, 2}),
@@ -550,20 +596,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts1),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "400"}),
 						compareHistogram(50, 25, []float64{1}, []uint64{30, 20}),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts1),
 						compareDoubleValue(10),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -571,20 +620,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts1),
 						compareDoubleValue(50),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts1),
 						compareSummaryAttributes(map[string]string{"code": "0"}),
 						compareSummary(50, 100, [][]float64{{0.5, 47}}),
@@ -592,13 +644,15 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts1),
 						compareSummaryAttributes(map[string]string{"code": "5"}),
 						compareSummary(400, 180, [][]float64{{0.5, 35}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape1", wantAttributes, m1, e1)
 
@@ -608,10 +662,11 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metricsScrape2 := m2.ScopeMetrics().At(0).Metrics()
 	ts2 := getTS(metricsScrape2)
-	e2 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e2 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -619,14 +674,17 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(16),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts2),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "200"}),
 						compareHistogram(50, 43, []float64{1}, []uint64{40, 10}),
@@ -634,7 +692,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts2),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts2),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "300"}),
 						compareHistogram(3, 2, []float64{1}, []uint64{3, 0}),
@@ -642,20 +700,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts2),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "400"}),
 						compareHistogram(60, 30, []float64{1}, []uint64{35, 25}),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts2),
 						compareDoubleValue(50),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -663,7 +724,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts2),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts2),
 						compareDoubleValue(3),
 						compareAttributes(map[string]string{"method": "post", "code": "300"}),
@@ -671,20 +732,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts2),
 						compareDoubleValue(60),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts2),
 						compareSummaryAttributes(map[string]string{"code": "0"}),
 						compareSummary(60, 110, [][]float64{{0.5, 57}}),
@@ -692,7 +756,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts2),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts2),
 						compareSummaryAttributes(map[string]string{"code": "3"}),
 						compareSummary(30, 50, [][]float64{{0.5, 42}}),
@@ -700,13 +764,15 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts2),
 						compareSummaryAttributes(map[string]string{"code": "5"}),
 						compareSummary(410, 190, [][]float64{{0.5, 45}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape2", wantAttributes, m2, e2)
 
@@ -716,10 +782,11 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metricsScrape3 := m3.ScopeMetrics().At(0).Metrics()
 	ts3 := getTS(metricsScrape3)
-	e3 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e3 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -727,14 +794,17 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(16),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts3),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "200"}),
 						compareHistogram(50, 43, []float64{1}, []uint64{40, 10}),
@@ -742,7 +812,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts2),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts3),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "300"}),
 						compareHistogram(5, 7, []float64{1}, []uint64{3, 2}),
@@ -750,20 +820,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts3),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "400"}),
 						compareHistogram(60, 30, []float64{1}, []uint64{35, 25}),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts3),
 						compareDoubleValue(50),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -771,7 +844,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts2),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts3),
 						compareDoubleValue(5),
 						compareAttributes(map[string]string{"method": "post", "code": "300"}),
@@ -779,20 +852,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts1),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts3),
 						compareDoubleValue(60),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts3),
 						compareSummaryAttributes(map[string]string{"code": "0"}),
 						compareSummary(70, 120, [][]float64{{0.5, 67}}),
@@ -800,7 +876,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts2),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts3),
 						compareSummaryAttributes(map[string]string{"code": "3"}),
 						compareSummary(40, 60, [][]float64{{0.5, 52}}),
@@ -808,13 +884,15 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts3),
 						compareSummaryAttributes(map[string]string{"code": "5"}),
 						compareSummary(420, 200, [][]float64{{0.5, 55}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape3", wantAttributes, m3, e3)
 
@@ -824,10 +902,11 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metricsScrape4 := m4.ScopeMetrics().At(0).Metrics()
 	ts4 := getTS(metricsScrape4)
-	e4 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e4 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -835,14 +914,17 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(16),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts4),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts4),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "200"}),
 						compareHistogram(49, 42, []float64{1}, []uint64{40, 9}),
@@ -850,7 +932,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts4),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts4),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "300"}),
 						compareHistogram(3, 4, []float64{1}, []uint64{2, 1}),
@@ -858,20 +940,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts4),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts4),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "400"}),
 						compareHistogram(59, 29, []float64{1}, []uint64{34, 25}),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts4),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts4),
 						compareDoubleValue(49),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -879,7 +964,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts4),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts4),
 						compareDoubleValue(3),
 						compareAttributes(map[string]string{"method": "post", "code": "300"}),
@@ -887,20 +972,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts4),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts4),
 						compareDoubleValue(59),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts4),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts4),
 						compareSummaryAttributes(map[string]string{"code": "0"}),
 						compareSummary(69, 119, [][]float64{{0.5, 66}}),
@@ -908,7 +996,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts4),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts4),
 						compareSummaryAttributes(map[string]string{"code": "3"}),
 						compareSummary(39, 59, [][]float64{{0.5, 51}}),
@@ -916,13 +1004,15 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts4),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts4),
 						compareSummaryAttributes(map[string]string{"code": "5"}),
 						compareSummary(419, 199, [][]float64{{0.5, 54}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape4", wantAttributes, m4, e4)
 
@@ -932,10 +1022,11 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metricsScrape5 := m5.ScopeMetrics().At(0).Metrics()
 	ts5 := getTS(metricsScrape5)
-	e5 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e5 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -943,14 +1034,17 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(16),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts4),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts5),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "200"}),
 						compareHistogram(50, 43, []float64{1}, []uint64{41, 9}),
@@ -958,7 +1052,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts4),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts5),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "300"}),
 						compareHistogram(5, 4, []float64{1}, []uint64{4, 1}),
@@ -966,20 +1060,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts4),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts5),
 						compareHistogramAttributes(map[string]string{"method": "post", "code": "400"}),
 						compareHistogram(59, 29, []float64{1}, []uint64{34, 25}),
 					},
 				},
-			}),
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeSum),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_requests_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts4),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts5),
 						compareDoubleValue(50),
 						compareAttributes(map[string]string{"method": "post", "code": "200"}),
@@ -987,7 +1084,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts4),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts5),
 						compareDoubleValue(5),
 						compareAttributes(map[string]string{"method": "post", "code": "300"}),
@@ -995,20 +1092,23 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					numberPointComparator: []numberPointComparator{
-						compareStartTimestamp(ts4),
+						compareStartTimestamp(tsZero),
 						compareTimestamp(ts5),
 						compareDoubleValue(59),
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts4),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts5),
 						compareSummaryAttributes(map[string]string{"code": "0"}),
 						compareSummary(79, 129, [][]float64{{0.5, 76}}),
@@ -1016,7 +1116,7 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts4),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts5),
 						compareSummaryAttributes(map[string]string{"code": "3"}),
 						compareSummary(49, 69, [][]float64{{0.5, 61}}),
@@ -1024,13 +1124,15 @@ func verifyTarget2(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts4),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts5),
 						compareSummaryAttributes(map[string]string{"code": "5"}),
 						compareSummary(429, 209, [][]float64{{0.5, 64}}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape5", wantAttributes, m5, e5)
 }
@@ -1126,10 +1228,11 @@ func verifyTarget3(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metrics1 := m1.ScopeMetrics().At(0).Metrics()
 	ts1 := getTS(metrics1)
-	e1 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e1 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -1137,38 +1240,47 @@ func verifyTarget3(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(18),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts1),
 						compareHistogram(13003, 50000, []float64{0.2, 0.5, 1}, []uint64{10000, 1000, 1001, 1002}),
 					},
 				},
-			}),
-		assertMetricPresent("corrupted_hist",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"corrupted_hist",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts1),
 						compareHistogram(10, 100, nil, []uint64{10}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts1),
 						compareSummaryAttributes(map[string]string{"foo": "bar"}),
 						compareSummary(900, 8000, [][]float64{{0.01, 31}, {0.05, 35}, {0.5, 47}, {0.9, 70}, {0.99, 76}}),
@@ -1176,13 +1288,15 @@ func verifyTarget3(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts1),
 						compareSummaryAttributes(map[string]string{"foo": "no_quantile"}),
 						compareSummary(50, 100, [][]float64{}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape1", wantAttributes, m1, e1)
 
@@ -1192,10 +1306,11 @@ func verifyTarget3(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metricsScrape2 := m2.ScopeMetrics().At(0).Metrics()
 	ts2 := getTS(metricsScrape2)
-	e2 := []testExpectation{
-		assertMetricPresent("go_threads",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e2 := []metricExpectation{
+		{
+			"go_threads",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -1203,38 +1318,47 @@ func verifyTarget3(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(16),
 					},
 				},
-			}),
-		assertMetricPresent("http_request_duration_seconds",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"http_request_duration_seconds",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts2),
 						compareHistogram(14003, 50100, []float64{0.2, 0.5, 1}, []uint64{11000, 1000, 1001, 1002}),
 					},
 				},
-			}),
-		assertMetricPresent("corrupted_hist",
-			compareMetricType(pmetric.MetricTypeHistogram),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"corrupted_hist",
+			pmetric.MetricTypeHistogram,
+			"",
 			[]dataPointExpectation{
 				{
 					histogramPointComparator: []histogramPointComparator{
-						compareHistogramStartTimestamp(ts1),
+						compareHistogramStartTimestamp(tsZero),
 						compareHistogramTimestamp(ts2),
 						compareHistogram(15, 101, nil, []uint64{15}),
 					},
 				},
-			}),
-		assertMetricPresent("rpc_duration_seconds",
-			compareMetricType(pmetric.MetricTypeSummary),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"rpc_duration_seconds",
+			pmetric.MetricTypeSummary,
+			"",
 			[]dataPointExpectation{
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts2),
 						compareSummaryAttributes(map[string]string{"foo": "bar"}),
 						compareSummary(950, 8100, [][]float64{{0.01, 32}, {0.05, 35}, {0.5, 47}, {0.9, 70}, {0.99, 77}}),
@@ -1242,13 +1366,15 @@ func verifyTarget3(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 				},
 				{
 					summaryPointComparator: []summaryPointComparator{
-						compareSummaryStartTimestamp(ts1),
+						compareSummaryStartTimestamp(tsZero),
 						compareSummaryTimestamp(ts2),
 						compareSummaryAttributes(map[string]string{"foo": "no_quantile"}),
 						compareSummary(55, 101, [][]float64{}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape2", wantAttributes, m2, e2)
 }
@@ -1264,10 +1390,11 @@ func verifyTarget4(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 
 	metrics1 := m1.ScopeMetrics().At(0).Metrics()
 	ts1 := getTS(metrics1)
-	e1 := []testExpectation{
-		assertMetricPresent("foo",
-			compareMetricIsMonotonic(true),
-			compareMetricUnit(""),
+	e1 := []metricExpectation{
+		{
+			"foo",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -1275,10 +1402,13 @@ func verifyTarget4(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(0),
 					},
 				},
-			}),
-		assertMetricPresent("foo_total",
+			},
 			compareMetricIsMonotonic(true),
-			compareMetricUnit(""),
+		},
+		{
+			"foo_total",
+			pmetric.MetricTypeSum,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -1286,7 +1416,9 @@ func verifyTarget4(t *testing.T, td *testData, resourceMetrics []pmetric.Resourc
 						compareDoubleValue(1.0),
 					},
 				},
-			}),
+			},
+			compareMetricIsMonotonic(true),
+		},
 	}
 	doCompare(t, "scrape-infostatesetmetrics-1", wantAttributes, m1, e1)
 }
@@ -1333,150 +1465,110 @@ func TestCoreMetricsEndToEnd(t *testing.T) {
 				{code: 200, data: target4Page1, useOpenMetrics: false},
 			},
 			validateFunc:    verifyTarget4,
-			validateScrapes: true,
+			validateScrapes: false,
 		},
 	}
 	testComponent(t, targets, nil)
 }
 
-var startTimeMetricPage = `
-# HELP go_threads Number of OS threads created
-# TYPE go_threads gauge
-go_threads 19
-# HELP http_requests_total The total number of HTTP requests.
-# TYPE http_requests_total counter
-http_requests_total{method="post",code="200"} 100
-http_requests_total{method="post",code="400"} 5
-# HELP http_request_duration_seconds A histogram of the request duration.
-# TYPE http_request_duration_seconds histogram
-http_request_duration_seconds_bucket{le="0.05"} 1000
-http_request_duration_seconds_bucket{le="0.5"} 1500
-http_request_duration_seconds_bucket{le="1"} 2000
-http_request_duration_seconds_bucket{le="+Inf"} 2500
-http_request_duration_seconds_sum 5000
-http_request_duration_seconds_count 2500
-# HELP rpc_duration_seconds A summary of the RPC duration in seconds.
-# TYPE rpc_duration_seconds summary
-rpc_duration_seconds{quantile="0.01"} 1
-rpc_duration_seconds{quantile="0.9"} 5
-rpc_duration_seconds{quantile="0.99"} 8
-rpc_duration_seconds_sum 5000
-rpc_duration_seconds_count 1000
-# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.
-# TYPE process_start_time_seconds gauge
-process_start_time_seconds 400.8
-`
+func TestBucketlessHistogramNHCBConversion(t *testing.T) {
+	tests := []struct {
+		name                   string
+		alwaysScrapeClassic    bool
+		expectedHistogramCount int
+	}{
+		{
+			name:                   "classic histogram not retained",
+			alwaysScrapeClassic:    false,
+			expectedHistogramCount: 1,
+		},
+		{
+			name:                   "classic histogram retained",
+			alwaysScrapeClassic:    true,
+			expectedHistogramCount: 2,
+		},
+	}
 
-var startTimeMetricPageStartTimestamp = &timestamppb.Timestamp{Seconds: 400, Nanos: 800000000}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			targets := []*testData{
+				{
+					name: "bucketless-histogram",
+					pages: []mockPrometheusResponse{
+						{
+							code: 200,
+							data: `
+# HELP demo_seconds A histogram without explicit buckets.
+# TYPE demo_seconds histogram
+demo_seconds_sum 123.5
+demo_seconds_count 42
+`,
+						},
+					},
+					validateFunc: func(t *testing.T, td *testData, resourceMetrics []pmetric.ResourceMetrics) {
+						verifyNumValidScrapeResults(t, td, resourceMetrics)
+						require.NotEmpty(t, resourceMetrics)
+						require.Equal(t, expectedScrapeMetricCount+tt.expectedHistogramCount, metricsCount(resourceMetrics[0]))
 
-// 6 metrics + 5 internal metrics
-const numStartTimeMetricPageTimeseries = 11
-
-func verifyStartTimeMetricPage(t *testing.T, td *testData, result []pmetric.ResourceMetrics) {
-	verifyNumValidScrapeResults(t, td, result)
-	numTimeseries := 0
-	for _, rm := range result {
-		metrics := getMetrics(rm)
-		for i := 0; i < len(metrics); i++ {
-			timestamp := startTimeMetricPageStartTimestamp
-			switch metrics[i].Type() {
-			case pmetric.MetricTypeGauge:
-				timestamp = nil
-				for j := 0; j < metrics[i].Gauge().DataPoints().Len(); j++ {
-					time := metrics[i].Gauge().DataPoints().At(j).StartTimestamp()
-					assert.Equal(t, timestamp.AsTime(), time.AsTime())
-					numTimeseries++
-				}
-
-			case pmetric.MetricTypeSum:
-				for j := 0; j < metrics[i].Sum().DataPoints().Len(); j++ {
-					assert.Equal(t, timestamp.AsTime(), metrics[i].Sum().DataPoints().At(j).StartTimestamp().AsTime())
-					numTimeseries++
-				}
-
-			case pmetric.MetricTypeHistogram:
-				for j := 0; j < metrics[i].Histogram().DataPoints().Len(); j++ {
-					assert.Equal(t, timestamp.AsTime(), metrics[i].Histogram().DataPoints().At(j).StartTimestamp().AsTime())
-					numTimeseries++
-				}
-
-			case pmetric.MetricTypeSummary:
-				for j := 0; j < metrics[i].Summary().DataPoints().Len(); j++ {
-					assert.Equal(t, timestamp.AsTime(), metrics[i].Summary().DataPoints().At(j).StartTimestamp().AsTime())
-					numTimeseries++
-				}
-			case pmetric.MetricTypeEmpty, pmetric.MetricTypeExponentialHistogram:
+						histogramCount := 0
+						for _, metric := range getMetrics(resourceMetrics[0]) {
+							if metric.Name() != "demo_seconds" {
+								continue
+							}
+							require.Equal(t, pmetric.MetricTypeHistogram, metric.Type())
+							require.Equal(t, 1, metric.Histogram().DataPoints().Len())
+							compareHistogram(42, 123.5, nil, []uint64{42})(t, metric.Histogram().DataPoints().At(0))
+							histogramCount++
+						}
+						require.Equal(t, tt.expectedHistogramCount, histogramCount)
+					},
+				},
 			}
+
+			testComponent(t, targets, nil, func(cfg *PromConfig) {
+				enabled := true
+				alwaysScrapeClassic := tt.alwaysScrapeClassic
+				for _, scrapeConfig := range cfg.ScrapeConfigs {
+					scrapeConfig.ConvertClassicHistogramsToNHCB = &enabled
+					scrapeConfig.AlwaysScrapeClassicHistograms = &alwaysScrapeClassic
+				}
+			})
+		})
+	}
+}
+
+func TestSumOnlyHistogramNHCBConversion(t *testing.T) {
+	targets := []*testData{
+		{
+			name: "sum-only-histogram",
+			pages: []mockPrometheusResponse{
+				{
+					code: 200,
+					data: `
+# HELP demo_seconds A histogram without a count.
+# TYPE demo_seconds histogram
+demo_seconds_sum 123.5
+`,
+				},
+			},
+			validateFunc: func(t *testing.T, td *testData, resourceMetrics []pmetric.ResourceMetrics) {
+				verifyNumValidScrapeResults(t, td, resourceMetrics)
+				require.NotEmpty(t, resourceMetrics)
+				require.Equal(t, expectedScrapeMetricCount, metricsCount(resourceMetrics[0]))
+				for _, metric := range getMetrics(resourceMetrics[0]) {
+					require.NotEqual(t, "demo_seconds", metric.Name())
+				}
+			},
+		},
+	}
+
+	testComponent(t, targets, nil, func(cfg *PromConfig) {
+		enabled := true
+		alwaysScrapeClassic := false
+		for _, scrapeConfig := range cfg.ScrapeConfigs {
+			scrapeConfig.ConvertClassicHistogramsToNHCB = &enabled
+			scrapeConfig.AlwaysScrapeClassicHistograms = &alwaysScrapeClassic
 		}
-		assert.Equal(t, numStartTimeMetricPageTimeseries, numTimeseries)
-	}
-}
-
-// TestStartTimeMetric validates that timeseries have start time set to 'process_start_time_seconds'
-func TestStartTimeMetric(t *testing.T) {
-	targets := []*testData{
-		{
-			name: "target1",
-			pages: []mockPrometheusResponse{
-				{code: 200, data: startTimeMetricPage},
-			},
-			validateFunc: verifyStartTimeMetricPage,
-		},
-	}
-	testComponent(t, targets, func(c *Config) {
-		c.UseStartTimeMetric = true
-	})
-}
-
-var startTimeMetricRegexPage = `
-# HELP go_threads Number of OS threads created
-# TYPE go_threads gauge
-go_threads 19
-# HELP http_requests_total The total number of HTTP requests.
-# TYPE http_requests_total counter
-http_requests_total{method="post",code="200"} 100
-http_requests_total{method="post",code="400"} 5
-# HELP http_request_duration_seconds A histogram of the request duration.
-# TYPE http_request_duration_seconds histogram
-http_request_duration_seconds_bucket{le="0.05"} 1000
-http_request_duration_seconds_bucket{le="0.5"} 1500
-http_request_duration_seconds_bucket{le="1"} 2000
-http_request_duration_seconds_bucket{le="+Inf"} 2500
-http_request_duration_seconds_sum 5000
-http_request_duration_seconds_count 2500
-# HELP rpc_duration_seconds A summary of the RPC duration in seconds.
-# TYPE rpc_duration_seconds summary
-rpc_duration_seconds{quantile="0.01"} 1
-rpc_duration_seconds{quantile="0.9"} 5
-rpc_duration_seconds{quantile="0.99"} 8
-rpc_duration_seconds_sum 5000
-rpc_duration_seconds_count 1000
-# HELP example_process_start_time_seconds Start time of the process since unix epoch in seconds.
-# TYPE example_process_start_time_seconds gauge
-example_process_start_time_seconds 400.8
-`
-
-// TestStartTimeMetricRegex validates that timeseries have start time regex set to 'process_start_time_seconds'
-func TestStartTimeMetricRegex(t *testing.T) {
-	targets := []*testData{
-		{
-			name: "target1",
-			pages: []mockPrometheusResponse{
-				{code: 200, data: startTimeMetricRegexPage},
-			},
-			validateFunc: verifyStartTimeMetricPage,
-		},
-		{
-			name: "target2",
-			pages: []mockPrometheusResponse{
-				{code: 200, data: startTimeMetricPage},
-			},
-			validateFunc: verifyStartTimeMetricPage,
-		},
-	}
-	testComponent(t, targets, func(c *Config) {
-		c.StartTimeMetricRegex = "^(.+_)*process_start_time_seconds$"
-		c.UseStartTimeMetric = true
 	})
 }
 
@@ -1520,10 +1612,11 @@ func verifyUntypedMetrics(t *testing.T, td *testData, resourceMetrics []pmetric.
 
 	metrics1 := m1.ScopeMetrics().At(0).Metrics()
 	ts1 := getTS(metrics1)
-	e1 := []testExpectation{
-		assertMetricPresent("http_requests_total",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+	e1 := []metricExpectation{
+		{
+			"http_requests_total",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -1539,10 +1632,13 @@ func verifyUntypedMetrics(t *testing.T, td *testData, resourceMetrics []pmetric.
 						compareAttributes(map[string]string{"method": "post", "code": "400"}),
 					},
 				},
-			}),
-		assertMetricPresent("redis_connected_clients",
-			compareMetricType(pmetric.MetricTypeGauge),
-			compareMetricUnit(""),
+			},
+			nil,
+		},
+		{
+			"redis_connected_clients",
+			pmetric.MetricTypeGauge,
+			"",
 			[]dataPointExpectation{
 				{
 					numberPointComparator: []numberPointComparator{
@@ -1558,7 +1654,9 @@ func verifyUntypedMetrics(t *testing.T, td *testData, resourceMetrics []pmetric.
 						compareAttributes(map[string]string{"name": "rough-snowflake-web", "port": "6381"}),
 					},
 				},
-			}),
+			},
+			nil,
+		},
 	}
 	doCompare(t, "scrape-untypedMetric-1", wantAttributes, m1, e1)
 }
@@ -1621,22 +1719,41 @@ scrape_configs:
   static_configs:
     - targets:
       - %s
-        `, strings.TrimPrefix(svr.URL, "http://")), false, gokitlog.NewNopLogger())
+        `, strings.TrimPrefix(svr.URL, "http://")), promslog.NewNopLogger())
 	require.NoError(t, err)
-	set := receivertest.NewNopSettings()
-	receiver := newPrometheusReceiver(set, &Config{
-		PrometheusConfig: (*PromConfig)(cfg),
-	}, new(consumertest.MetricsSink))
 
-	ctx := context.Background()
-
-	require.NoError(t, receiver.Start(ctx, componenttest.NewNopHost()))
-	t.Cleanup(func() {
-		require.NoError(t, receiver.Shutdown(ctx))
-	})
+	set := receivertest.NewNopSettings(metadata.Type)
+	_, _ = newTestReceiverSettings(t, &Config{PrometheusConfig: (*PromConfig)(cfg)}, set)
 
 	gotUA := <-uaCh
-
 	require.Contains(t, gotUA, set.BuildInfo.Command)
 	require.Contains(t, gotUA, set.BuildInfo.Version)
+}
+
+func newTestReceiver(t *testing.T, cfg *Config) (*pReceiver, *consumertest.MetricsSink) {
+	set := receivertest.NewNopSettings(metadata.Type)
+	return newTestReceiverSettings(t, cfg, set)
+}
+
+func newTestReceiverSettings(t *testing.T, cfg *Config, set receiver.Settings) (*pReceiver, *consumertest.MetricsSink) {
+	sink := new(consumertest.MetricsSink)
+	return newTestReceiverSettingsConsumer(t, cfg, set, sink), sink
+}
+
+func newTestReceiverSettingsConsumer(t *testing.T, cfg *Config, set receiver.Settings, next consumer.Metrics) *pReceiver {
+	receiver, err := newPrometheusReceiver(set, cfg, next)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	require.NoError(t, receiver.start(ctx, componenttest.NewNopHost(),
+		prometheusComponentTestOptions{
+			discovery: prometheusDiscoveryTestOptions{updatert: 50 * time.Millisecond},
+			scrape:    prometheusScrapeTestOptions{discoveryReloadInterval: 50 * time.Millisecond},
+		},
+	))
+	t.Cleanup(func() {
+		require.NoError(t, receiver.Shutdown(context.WithoutCancel(ctx)))
+		assert.Empty(t, flattenTargets(receiver.scrapeManager.TargetsAll()))
+	})
+	return receiver
 }

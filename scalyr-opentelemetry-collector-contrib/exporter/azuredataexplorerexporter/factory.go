@@ -8,8 +8,10 @@ import (
 	"errors"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"go.opentelemetry.io/collector/exporter/xexporter"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuredataexplorerexporter/internal/metadata"
@@ -30,23 +32,29 @@ const (
 
 // Creates a factory for the ADX Exporter
 func NewFactory() exporter.Factory {
-	return exporter.NewFactory(
+	return xexporter.NewFactory(
 		metadata.Type,
 		createDefaultConfig,
-		exporter.WithTraces(createTracesExporter, metadata.TracesStability),
-		exporter.WithMetrics(createMetricsExporter, metadata.MetricsStability),
-		exporter.WithLogs(createLogsExporter, metadata.LogsStability),
+		xexporter.WithTraces(createTracesExporter, metadata.TracesStability),
+		xexporter.WithMetrics(createMetricsExporter, metadata.MetricsStability),
+		xexporter.WithLogs(createLogsExporter, metadata.LogsStability),
+		xexporter.WithDeprecatedTypeAlias(metadata.DeprecatedType),
 	)
 }
 
 // Create default configurations
 func createDefaultConfig() component.Config {
+	queueSettings := exporterhelper.NewDefaultQueueConfig()
+	batchCfg := *queueSettings.Batch.GetOrInsertDefault()
+	queueSettings.Batch = configoptional.Default(batchCfg)
+
 	return &Config{
 		Database:      otelDb,
 		MetricTable:   defaultMetricTable,
 		LogTable:      defaultLogTable,
 		TraceTable:    defaultTraceTable,
 		IngestionType: queuedIngestTest,
+		QueueSettings: configoptional.Default(queueSettings),
 	}
 }
 
@@ -64,12 +72,11 @@ func createMetricsExporter(
 	// call the common exporter function in baseexporter. This ensures that the client and the ingest
 	// are initialized and the metrics struct are available for operations
 	adp, err := newExporter(adxCfg, set.Logger, metricsType, version)
-
 	if err != nil {
 		return nil, err
 	}
 
-	exporter, err := exporterhelper.NewMetricsExporter(
+	exporter, err := exporterhelper.NewMetrics(
 		ctx,
 		set,
 		adxCfg,
@@ -77,8 +84,8 @@ func createMetricsExporter(
 		exporterhelper.WithTimeout(adxCfg.TimeoutSettings),
 		exporterhelper.WithRetry(adxCfg.BackOffConfig),
 		exporterhelper.WithQueue(adxCfg.QueueSettings),
-		exporterhelper.WithShutdown(adp.Close))
-
+		exporterhelper.WithShutdown(adp.Close),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -96,12 +103,11 @@ func createTracesExporter(
 	// call the common exporter function in baseexporter. This ensures that the client and the ingest
 	// are initialized and the metrics struct are available for operations
 	adp, err := newExporter(adxCfg, set.Logger, tracesType, version)
-
 	if err != nil {
 		return nil, err
 	}
 
-	exporter, err := exporterhelper.NewTracesExporter(
+	exporter, err := exporterhelper.NewTraces(
 		ctx,
 		set,
 		adxCfg,
@@ -109,8 +115,8 @@ func createTracesExporter(
 		exporterhelper.WithTimeout(adxCfg.TimeoutSettings),
 		exporterhelper.WithRetry(adxCfg.BackOffConfig),
 		exporterhelper.WithQueue(adxCfg.QueueSettings),
-		exporterhelper.WithShutdown(adp.Close))
-
+		exporterhelper.WithShutdown(adp.Close),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -128,12 +134,11 @@ func createLogsExporter(
 	// call the common exporter function in baseexporter. This ensures that the client and the ingest
 	// are initialized and the metrics struct are available for operations
 	adp, err := newExporter(adxCfg, set.Logger, logsType, version)
-
 	if err != nil {
 		return nil, err
 	}
 
-	exporter, err := exporterhelper.NewLogsExporter(
+	exporter, err := exporterhelper.NewLogs(
 		ctx,
 		set,
 		adxCfg,
@@ -141,8 +146,8 @@ func createLogsExporter(
 		exporterhelper.WithTimeout(adxCfg.TimeoutSettings),
 		exporterhelper.WithRetry(adxCfg.BackOffConfig),
 		exporterhelper.WithQueue(adxCfg.QueueSettings),
-		exporterhelper.WithShutdown(adp.Close))
-
+		exporterhelper.WithShutdown(adp.Close),
+	)
 	if err != nil {
 		return nil, err
 	}

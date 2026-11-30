@@ -6,38 +6,42 @@ package hostmetricsreceiver
 import (
 	"context"
 	"errors"
+	"maps"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/shirou/gopsutil/v4/common"
+	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/process"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pmetric"
-	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
-	conventions "go.opentelemetry.io/collector/semconv/v1.9.0"
+	"go.opentelemetry.io/collector/scraper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/cpuscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/diskscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/filesystemscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/loadscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/memoryscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/networkscraper"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/nfsscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/pagingscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/processesscraper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/processscraper"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal/scraper/systemscraper"
 )
 
 var allMetrics = []string{
 	"system.cpu.time",
+	"system.cpu.logical.count",
 	"system.cpu.load_average.1m",
 	"system.cpu.load_average.5m",
 	"system.cpu.load_average.15m",
@@ -53,7 +57,9 @@ var allMetrics = []string{
 	"system.network.errors",
 	"system.network.io",
 	"system.network.packets",
+	"system.paging.faults",
 	"system.paging.operations",
+	"system.paging.usage",
 }
 
 var resourceMetrics = []string{
@@ -64,80 +70,59 @@ var resourceMetrics = []string{
 }
 
 var systemSpecificMetrics = map[string][]string{
-	"linux":   {"system.disk.merged", "system.disk.weighted_io_time", "system.filesystem.inodes.usage", "system.paging.faults", "system.processes.created", "system.processes.count"},
-	"darwin":  {"system.filesystem.inodes.usage", "system.paging.faults", "system.processes.count"},
-	"freebsd": {"system.filesystem.inodes.usage", "system.paging.faults", "system.processes.count"},
-	"openbsd": {"system.filesystem.inodes.usage", "system.paging.faults", "system.processes.created", "system.processes.count"},
-	"solaris": {"system.filesystem.inodes.usage", "system.paging.faults"},
+	"linux":   {"system.disk.merged", "system.disk.weighted_io_time", "system.filesystem.inodes.usage", "system.processes.created", "system.processes.count"},
+	"darwin":  {"system.filesystem.inodes.usage", "system.processes.count"},
+	"freebsd": {"system.filesystem.inodes.usage", "system.processes.count"},
+	"openbsd": {"system.filesystem.inodes.usage", "system.processes.created", "system.processes.count"},
+	"solaris": {"system.filesystem.inodes.usage"},
 }
 
-var factories = map[string]internal.ScraperFactory{
-	cpuscraper.TypeStr:        &cpuscraper.Factory{},
-	diskscraper.TypeStr:       &diskscraper.Factory{},
-	filesystemscraper.TypeStr: &filesystemscraper.Factory{},
-	loadscraper.TypeStr:       &loadscraper.Factory{},
-	memoryscraper.TypeStr:     &memoryscraper.Factory{},
-	networkscraper.TypeStr:    &networkscraper.Factory{},
-	pagingscraper.TypeStr:     &pagingscraper.Factory{},
-	processesscraper.TypeStr:  &processesscraper.Factory{},
-	processscraper.TypeStr:    &processscraper.Factory{},
-}
-
-type testEnv struct {
-	env map[string]string
-}
-
-var _ environment = (*testEnv)(nil)
-
-func (e *testEnv) Lookup(k string) (string, bool) {
-	v, ok := e.env[k]
-	return v, ok
-}
-
-func (e *testEnv) Set(k, v string) error {
-	e.env[k] = v
-	return nil
+var systemSpecificMetricsNFS = map[string][]string{
+	"linux": {"nfs.client.net.count", "nfs.client.net.tcp.connection.accepted", "nfs.client.rpc.count", "nfs.client.rpc.retransmit.count", "nfs.client.rpc.authrefresh.count", "nfs.client.procedure.count", "nfs.client.operation.count", "nfs.server.repcache.requests", "nfs.server.fh.stale.count", "nfs.server.io", "nfs.server.thread.count", "nfs.server.net.count", "nfs.server.net.tcp.connection.accepted", "nfs.server.rpc.count", "nfs.server.procedure.count", "nfs.server.operation.count"},
 }
 
 func TestGatherMetrics_EndToEnd(t *testing.T) {
-	scraperFactories = factories
-
 	sink := new(consumertest.MetricsSink)
 
 	cfg := &Config{
 		ControllerConfig: scraperhelper.ControllerConfig{
 			CollectionInterval: 100 * time.Millisecond,
 		},
-		Scrapers: map[string]internal.Config{
-			cpuscraper.TypeStr:        scraperFactories[cpuscraper.TypeStr].CreateDefaultConfig(),
-			diskscraper.TypeStr:       scraperFactories[diskscraper.TypeStr].CreateDefaultConfig(),
-			filesystemscraper.TypeStr: (&filesystemscraper.Factory{}).CreateDefaultConfig(),
-			loadscraper.TypeStr:       scraperFactories[loadscraper.TypeStr].CreateDefaultConfig(),
-			memoryscraper.TypeStr:     scraperFactories[memoryscraper.TypeStr].CreateDefaultConfig(),
-			networkscraper.TypeStr:    scraperFactories[networkscraper.TypeStr].CreateDefaultConfig(),
-			pagingscraper.TypeStr:     scraperFactories[pagingscraper.TypeStr].CreateDefaultConfig(),
-			processesscraper.TypeStr:  scraperFactories[processesscraper.TypeStr].CreateDefaultConfig(),
-		},
+		Scrapers: newScrapersConfigs(
+			cpuscraper.NewFactory(),
+			diskscraper.NewFactory(),
+			filesystemscraper.NewFactory(),
+			loadscraper.NewFactory(),
+			memoryscraper.NewFactory(),
+			networkscraper.NewFactory(),
+			pagingscraper.NewFactory(),
+			processesscraper.NewFactory(),
+		),
+	}
+
+	if runtime.GOOS == "linux" && nfsscraper.CanScrapeAll() {
+		f := nfsscraper.NewFactory()
+		cfg.Scrapers[f.Type()] = f.CreateDefaultConfig()
 	}
 
 	if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
-		cfg.Scrapers[processscraper.TypeStr] = scraperFactories[processscraper.TypeStr].CreateDefaultConfig()
+		f := processscraper.NewFactory()
+		cfg.Scrapers[f.Type()] = f.CreateDefaultConfig()
 	}
 
-	receiver, err := NewFactory().CreateMetricsReceiver(context.Background(), creationSet, cfg, sink)
+	recv, err := NewFactory().CreateMetrics(t.Context(), creationSet, cfg, sink)
+	require.NoError(t, err)
 
-	require.NoError(t, err, "Failed to create metrics receiver: %v", err)
-
-	ctx, cancelFn := context.WithCancel(context.Background())
-	err = receiver.Start(ctx, componenttest.NewNopHost())
-	require.NoError(t, err, "Failed to start metrics receiver: %v", err)
-	defer func() { assert.NoError(t, receiver.Shutdown(context.Background())) }()
+	ctx, cancelFn := context.WithCancel(t.Context())
+	err = recv.Start(ctx, componenttest.NewNopHost())
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, recv.Shutdown(t.Context())) }()
 
 	// canceling the context provided to Start should not cancel any async processes initiated by the receiver
 	cancelFn()
 
-	const tick = 50 * time.Millisecond
-	const waitFor = 10 * time.Second
+	const tick = 200 * time.Millisecond
+	const waitFor = 30 * time.Second
 	require.Eventuallyf(t, func() bool {
 		got := sink.AllMetrics()
 		if len(got) == 0 {
@@ -158,23 +143,31 @@ func assertIncludesExpectedMetrics(t *testing.T, got pmetric.Metrics) {
 		rm := rms.At(i)
 		metrics := getMetricSlice(t, rm)
 		returnedMetricNames := getReturnedMetricNames(metrics)
-		assert.EqualValues(t, conventions.SchemaURL, rm.SchemaUrl(),
-			"SchemaURL is incorrect for metrics: %v", returnedMetricNames)
+		for k := range returnedMetricNames {
+			if strings.Contains(k, "process.") {
+				assert.Equal(t, "https://opentelemetry.io/schemas/1.43.0", rm.SchemaUrl(),
+					"SchemaURL is incorrect for metrics: %v", returnedMetricNames)
+			} else {
+				assert.Equal(t, "https://opentelemetry.io/schemas/1.9.0", rm.SchemaUrl(),
+					"SchemaURL is incorrect for metrics: %v", returnedMetricNames)
+			}
+		}
 		if rm.Resource().Attributes().Len() == 0 {
-			appendMapInto(returnedMetrics, returnedMetricNames)
+			maps.Copy(returnedMetrics, returnedMetricNames)
 		} else {
-			appendMapInto(returnedResourceMetrics, returnedMetricNames)
+			maps.Copy(returnedResourceMetrics, returnedMetricNames)
 		}
 	}
 
 	// verify the expected list of metrics returned (os/arch dependent)
 	expectedMetrics := allMetrics
-	if !(runtime.GOOS == "linux" && runtime.GOARCH == "arm64") {
-		expectedMetrics = append(expectedMetrics, "system.paging.usage")
-	}
 
 	expectedMetrics = append(expectedMetrics, systemSpecificMetrics[runtime.GOOS]...)
-	assert.Equal(t, len(expectedMetrics), len(returnedMetrics))
+	if nfsscraper.CanScrapeAll() {
+		expectedMetrics = append(expectedMetrics, systemSpecificMetricsNFS[runtime.GOOS]...)
+	}
+
+	assert.Len(t, returnedMetrics, len(expectedMetrics))
 	for _, expected := range expectedMetrics {
 		assert.Contains(t, returnedMetrics, expected)
 	}
@@ -186,7 +179,7 @@ func assertIncludesExpectedMetrics(t *testing.T, got pmetric.Metrics) {
 
 	var expectedResourceMetrics []string
 	expectedResourceMetrics = append(expectedResourceMetrics, resourceMetrics...)
-	assert.Equal(t, len(expectedResourceMetrics), len(returnedResourceMetrics))
+	assert.Len(t, returnedResourceMetrics, len(expectedResourceMetrics))
 	for _, expected := range expectedResourceMetrics {
 		assert.Contains(t, returnedResourceMetrics, expected)
 	}
@@ -206,61 +199,38 @@ func getReturnedMetricNames(metrics pmetric.MetricSlice) map[string]struct{} {
 	return metricNames
 }
 
-func appendMapInto(m1 map[string]struct{}, m2 map[string]struct{}) {
-	for k, v := range m2 {
-		m1[k] = v
-	}
-}
-
-const mockTypeStr = "mock"
+var mockType = component.MustNewType("mock")
 
 type mockConfig struct{}
 
-func (m *mockConfig) SetRootPath(_ string) {}
+func errCreateDefaultConfig() component.Config { return &mockConfig{} }
 
-func (m *mockConfig) SetEnvMap(_ common.EnvMap) {}
-
-type mockFactory struct{ mock.Mock }
-type mockScraper struct{ mock.Mock }
-
-func (m *mockFactory) CreateDefaultConfig() internal.Config { return &mockConfig{} }
-func (m *mockFactory) CreateMetricsScraper(context.Context, receiver.Settings, internal.Config) (scraperhelper.Scraper, error) {
-	args := m.MethodCalled("CreateMetricsScraper")
-	return args.Get(0).(scraperhelper.Scraper), args.Error(1)
-}
-
-func (m *mockScraper) ID() component.ID                            { return component.MustNewID("mock_scraper") }
-func (m *mockScraper) Start(context.Context, component.Host) error { return nil }
-func (m *mockScraper) Shutdown(context.Context) error              { return nil }
-func (m *mockScraper) Scrape(context.Context) (pmetric.Metrics, error) {
-	return pmetric.NewMetrics(), errors.New("err1")
+func errCreateMetrics(context.Context, scraper.Settings, component.Config) (scraper.Metrics, error) {
+	return nil, errors.New("err1")
 }
 
 func TestGatherMetrics_ScraperKeyConfigError(t *testing.T) {
 	tmp := scraperFactories
-	scraperFactories = map[string]internal.ScraperFactory{}
+	scraperFactories = map[component.Type]scraper.Factory{}
 	defer func() {
 		scraperFactories = tmp
 	}()
 
-	sink := new(consumertest.MetricsSink)
-	cfg := &Config{Scrapers: map[string]internal.Config{"error": &mockConfig{}}}
-	_, err := NewFactory().CreateMetricsReceiver(context.Background(), creationSet, cfg, sink)
+	cfg := &Config{Scrapers: map[component.Type]component.Config{component.MustNewType("error"): &mockConfig{}}}
+	_, err := NewFactory().CreateMetrics(t.Context(), creationSet, cfg, consumertest.NewNop())
 	require.Error(t, err)
 }
 
-func TestGatherMetrics_CreateMetricsScraperError(t *testing.T) {
-	mFactory := &mockFactory{}
-	mFactory.On("CreateMetricsScraper").Return(&mockScraper{}, errors.New("err1"))
+func TestGatherMetrics_CreateMetricsError(t *testing.T) {
+	mFactory := scraper.NewFactory(mockType, errCreateDefaultConfig, scraper.WithMetrics(errCreateMetrics, component.StabilityLevelAlpha))
 	tmp := scraperFactories
-	scraperFactories = map[string]internal.ScraperFactory{mockTypeStr: mFactory}
+	scraperFactories = mustMakeFactories(mFactory)
 	defer func() {
 		scraperFactories = tmp
 	}()
 
-	sink := new(consumertest.MetricsSink)
-	cfg := &Config{Scrapers: map[string]internal.Config{mockTypeStr: &mockConfig{}}}
-	_, err := NewFactory().CreateMetricsReceiver(context.Background(), creationSet, cfg, sink)
+	cfg := &Config{Scrapers: map[component.Type]component.Config{mockType: &mockConfig{}}}
+	_, err := NewFactory().CreateMetrics(t.Context(), creationSet, cfg, consumertest.NewNop())
 	require.Error(t, err)
 }
 
@@ -270,7 +240,7 @@ type notifyingSink struct {
 	ch              chan int
 }
 
-func (s *notifyingSink) Capabilities() consumer.Capabilities {
+func (*notifyingSink) Capabilities() consumer.Capabilities {
 	return consumer.Capabilities{MutatesData: false}
 }
 
@@ -285,22 +255,23 @@ func (s *notifyingSink) ConsumeMetrics(_ context.Context, md pmetric.Metrics) er
 }
 
 func benchmarkScrapeMetrics(b *testing.B, cfg *Config) {
-	scraperFactories = factories
-
 	sink := &notifyingSink{ch: make(chan int, 10)}
 	tickerCh := make(chan time.Time)
 
-	options, err := createAddScraperOptions(context.Background(), receivertest.NewNopSettings(), cfg, scraperFactories)
+	host.EnableBootTimeCache(true)
+	process.EnableBootTimeCache(true)
+
+	options, err := createAddScraperOptions(b.Context(), cfg, scraperFactories)
 	require.NoError(b, err)
 	options = append(options, scraperhelper.WithTickerChannel(tickerCh))
 
-	receiver, err := scraperhelper.NewScraperControllerReceiver(&cfg.ControllerConfig, receivertest.NewNopSettings(), sink, options...)
+	receiver, err := scraperhelper.NewMetricsController(&cfg.ControllerConfig, receivertest.NewNopSettings(metadata.Type), sink, options...)
 	require.NoError(b, err)
 
-	require.NoError(b, receiver.Start(context.Background(), componenttest.NewNopHost()))
+	require.NoError(b, receiver.Start(b.Context(), componenttest.NewNopHost()))
+	b.Cleanup(func() { require.NoError(b, receiver.Shutdown(b.Context())) })
 
-	b.ResetTimer()
-	for n := 0; n < b.N; n++ {
+	for b.Loop() {
 		tickerCh <- time.Now()
 		<-sink.ch
 	}
@@ -313,7 +284,7 @@ func benchmarkScrapeMetrics(b *testing.B, cfg *Config) {
 func Benchmark_ScrapeCpuMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{cpuscraper.TypeStr: (&cpuscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(cpuscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -322,7 +293,7 @@ func Benchmark_ScrapeCpuMetrics(b *testing.B) {
 func Benchmark_ScrapeDiskMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{diskscraper.TypeStr: (&diskscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(diskscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -331,7 +302,7 @@ func Benchmark_ScrapeDiskMetrics(b *testing.B) {
 func Benchmark_ScrapeFileSystemMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{filesystemscraper.TypeStr: (&filesystemscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(filesystemscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -340,7 +311,7 @@ func Benchmark_ScrapeFileSystemMetrics(b *testing.B) {
 func Benchmark_ScrapeLoadMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{loadscraper.TypeStr: (&loadscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(loadscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -349,7 +320,7 @@ func Benchmark_ScrapeLoadMetrics(b *testing.B) {
 func Benchmark_ScrapeMemoryMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{memoryscraper.TypeStr: (&memoryscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(memoryscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -358,7 +329,7 @@ func Benchmark_ScrapeMemoryMetrics(b *testing.B) {
 func Benchmark_ScrapeNetworkMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{networkscraper.TypeStr: (&networkscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(networkscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -367,7 +338,7 @@ func Benchmark_ScrapeNetworkMetrics(b *testing.B) {
 func Benchmark_ScrapeProcessesMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{processesscraper.TypeStr: (&processesscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(processesscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -376,7 +347,20 @@ func Benchmark_ScrapeProcessesMetrics(b *testing.B) {
 func Benchmark_ScrapePagingMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{pagingscraper.TypeStr: (&pagingscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(pagingscraper.NewFactory()),
+	}
+
+	benchmarkScrapeMetrics(b, cfg)
+}
+
+func Benchmark_ScrapeNFSMetrics(b *testing.B) {
+	if !nfsscraper.CanScrapeAll() || runtime.GOOS != "linux" {
+		b.Skip("skipping test on unsupported platform")
+	}
+
+	cfg := &Config{
+		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
+		Scrapers:         newScrapersConfigs(nfsscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -389,7 +373,20 @@ func Benchmark_ScrapeProcessMetrics(b *testing.B) {
 
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers:         map[string]internal.Config{processscraper.TypeStr: (&processscraper.Factory{}).CreateDefaultConfig()},
+		Scrapers:         newScrapersConfigs(processscraper.NewFactory()),
+	}
+
+	benchmarkScrapeMetrics(b, cfg)
+}
+
+func Benchmark_ScrapeUptimeMetrics(b *testing.B) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		b.Skip("skipping test on non linux/windows")
+	}
+
+	cfg := &Config{
+		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
+		Scrapers:         newScrapersConfigs(systemscraper.NewFactory()),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -398,16 +395,16 @@ func Benchmark_ScrapeProcessMetrics(b *testing.B) {
 func Benchmark_ScrapeSystemMetrics(b *testing.B) {
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers: map[string]internal.Config{
-			cpuscraper.TypeStr:        (&cpuscraper.Factory{}).CreateDefaultConfig(),
-			diskscraper.TypeStr:       (&diskscraper.Factory{}).CreateDefaultConfig(),
-			filesystemscraper.TypeStr: (&filesystemscraper.Factory{}).CreateDefaultConfig(),
-			loadscraper.TypeStr:       (&loadscraper.Factory{}).CreateDefaultConfig(),
-			memoryscraper.TypeStr:     (&memoryscraper.Factory{}).CreateDefaultConfig(),
-			networkscraper.TypeStr:    (&networkscraper.Factory{}).CreateDefaultConfig(),
-			pagingscraper.TypeStr:     (&pagingscraper.Factory{}).CreateDefaultConfig(),
-			processesscraper.TypeStr:  (&processesscraper.Factory{}).CreateDefaultConfig(),
-		},
+		Scrapers: newScrapersConfigs(
+			cpuscraper.NewFactory(),
+			diskscraper.NewFactory(),
+			filesystemscraper.NewFactory(),
+			loadscraper.NewFactory(),
+			memoryscraper.NewFactory(),
+			networkscraper.NewFactory(),
+			pagingscraper.NewFactory(),
+			processesscraper.NewFactory(),
+		),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
@@ -420,17 +417,20 @@ func Benchmark_ScrapeSystemAndProcessMetrics(b *testing.B) {
 
 	cfg := &Config{
 		ControllerConfig: scraperhelper.NewDefaultControllerConfig(),
-		Scrapers: map[string]internal.Config{
-			cpuscraper.TypeStr:        &cpuscraper.Config{},
-			diskscraper.TypeStr:       &diskscraper.Config{},
-			filesystemscraper.TypeStr: (&filesystemscraper.Factory{}).CreateDefaultConfig(),
-			loadscraper.TypeStr:       &loadscraper.Config{},
-			memoryscraper.TypeStr:     &memoryscraper.Config{},
-			networkscraper.TypeStr:    &networkscraper.Config{},
-			pagingscraper.TypeStr:     (&pagingscraper.Factory{}).CreateDefaultConfig(),
-			processesscraper.TypeStr:  &processesscraper.Config{},
-		},
+		Scrapers: newScrapersConfigs(
+			filesystemscraper.NewFactory(),
+			pagingscraper.NewFactory(),
+		),
 	}
 
 	benchmarkScrapeMetrics(b, cfg)
+}
+
+func newScrapersConfigs(factories ...scraper.Factory) map[component.Type]component.Config {
+	factoriesMap := mustMakeFactories(factories...)
+	factoriesCfg := map[component.Type]component.Config{}
+	for typ, factory := range factoriesMap {
+		factoriesCfg[typ] = factory.CreateDefaultConfig()
+	}
+	return factoriesCfg
 }

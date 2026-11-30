@@ -6,23 +6,28 @@ package groupbyattrsprocessor
 import (
 	"context"
 	"fmt"
-	"math/rand"
-	"sort"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor/processortest"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/groupbyattrsprocessor/internal/metadata"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/groupbyattrsprocessor/internal/metadatatest"
 )
 
-var (
-	attrMap = prepareAttributeMap()
-)
+var attrMap = prepareAttributeMap()
 
 func prepareAttributeMap() pcommon.Map {
 	am := pcommon.NewMap()
@@ -56,16 +61,16 @@ func filterAttributeMap(attrMap pcommon.Map, selectedKeys []string) pcommon.Map 
 	return filteredAttrMap
 }
 
-func someComplexLogs(withResourceAttrIndex bool, rlCount int, illCount int) plog.Logs {
+func someComplexLogs(withResourceAttrIndex bool, rlCount, illCount int) plog.Logs {
 	logs := plog.NewLogs()
 
-	for i := 0; i < rlCount; i++ {
+	for i := range rlCount {
 		rl := logs.ResourceLogs().AppendEmpty()
 		if withResourceAttrIndex {
 			rl.Resource().Attributes().PutInt("resourceAttrIndex", int64(i))
 		}
 
-		for j := 0; j < illCount; j++ {
+		for range illCount {
 			log := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 			log.Attributes().PutStr("commonGroupedAttr", "abc")
 			log.Attributes().PutStr("commonNonGroupedAttr", "xyz")
@@ -75,16 +80,16 @@ func someComplexLogs(withResourceAttrIndex bool, rlCount int, illCount int) plog
 	return logs
 }
 
-func someComplexTraces(withResourceAttrIndex bool, rsCount int, ilsCount int) ptrace.Traces {
+func someComplexTraces(withResourceAttrIndex bool, rsCount, ilsCount int) ptrace.Traces {
 	traces := ptrace.NewTraces()
 
-	for i := 0; i < rsCount; i++ {
+	for i := range rsCount {
 		rs := traces.ResourceSpans().AppendEmpty()
 		if withResourceAttrIndex {
 			rs.Resource().Attributes().PutInt("resourceAttrIndex", int64(i))
 		}
 
-		for j := 0; j < ilsCount; j++ {
+		for j := range ilsCount {
 			span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 			span.SetName(fmt.Sprintf("foo-%d-%d", i, j))
 			span.Attributes().PutStr("commonGroupedAttr", "abc")
@@ -95,21 +100,21 @@ func someComplexTraces(withResourceAttrIndex bool, rsCount int, ilsCount int) pt
 	return traces
 }
 
-func someComplexMetrics(withResourceAttrIndex bool, rmCount int, ilmCount int, dataPointCount int) pmetric.Metrics {
+func someComplexMetrics(withResourceAttrIndex bool, rmCount, ilmCount, dataPointCount int) pmetric.Metrics {
 	metrics := pmetric.NewMetrics()
 
-	for i := 0; i < rmCount; i++ {
+	for i := range rmCount {
 		rm := metrics.ResourceMetrics().AppendEmpty()
 		if withResourceAttrIndex {
 			rm.Resource().Attributes().PutInt("resourceAttrIndex", int64(i))
 		}
 
-		for j := 0; j < ilmCount; j++ {
+		for j := range ilmCount {
 			metric := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 			metric.SetName(fmt.Sprintf("foo-%d-%d", i, j))
 			dps := metric.SetEmptyGauge().DataPoints()
 
-			for k := 0; k < dataPointCount; k++ {
+			for k := range dataPointCount {
 				dataPoint := dps.AppendEmpty()
 				dataPoint.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
 				dataPoint.SetIntValue(int64(k))
@@ -122,25 +127,25 @@ func someComplexMetrics(withResourceAttrIndex bool, rmCount int, ilmCount int, d
 	return metrics
 }
 
-func someComplexHistogramMetrics(withResourceAttrIndex bool, rmCount int, ilmCount int, dataPointCount int, histogramSize int) pmetric.Metrics {
+func someComplexHistogramMetrics(withResourceAttrIndex bool, rmCount, ilmCount, dataPointCount, histogramSize int) pmetric.Metrics {
 	metrics := pmetric.NewMetrics()
 
-	for i := 0; i < rmCount; i++ {
+	for i := range rmCount {
 		rm := metrics.ResourceMetrics().AppendEmpty()
 		if withResourceAttrIndex {
 			rm.Resource().Attributes().PutInt("resourceAttrIndex", int64(i))
 		}
 
-		for j := 0; j < ilmCount; j++ {
+		for j := range ilmCount {
 			metric := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 			metric.SetName(fmt.Sprintf("foo-%d-%d", i, j))
 			metric.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 
-			for k := 0; k < dataPointCount; k++ {
+			for range dataPointCount {
 				dataPoint := metric.Histogram().DataPoints().AppendEmpty()
 				dataPoint.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
 				buckets := randUIntArr(histogramSize)
-				sort.Slice(buckets, func(i, j int) bool { return buckets[i] < buckets[j] })
+				slices.Sort(buckets)
 				dataPoint.BucketCounts().FromRaw(buckets)
 				dataPoint.ExplicitBounds().FromRaw(randFloat64Arr(histogramSize))
 				dataPoint.SetCount(sum(buckets))
@@ -155,7 +160,7 @@ func someComplexHistogramMetrics(withResourceAttrIndex bool, rmCount int, ilmCou
 
 func randUIntArr(size int) []uint64 {
 	arr := make([]uint64, size)
-	for i := 0; i < size; i++ {
+	for i := range size {
 		arr[i] = rand.Uint64()
 	}
 	return arr
@@ -171,19 +176,18 @@ func sum(arr []uint64) uint64 {
 
 func randFloat64Arr(size int) []float64 {
 	arr := make([]float64, size)
-	for i := 0; i < size; i++ {
+	for i := range size {
 		arr[i] = rand.Float64()
 	}
 	return arr
 }
 
 func assertResourceContainsAttributes(t *testing.T, resource pcommon.Resource, attributeMap pcommon.Map) {
-	attributeMap.Range(func(k string, v pcommon.Value) bool {
+	for k, v := range attributeMap.All() {
 		rv, found := resource.Attributes().Get(k)
 		assert.True(t, found)
 		assert.Equal(t, v, rv)
-		return true
-	})
+	}
 }
 
 // The "complex" use case has following input data:
@@ -270,20 +274,22 @@ func TestComplexAttributeGrouping(t *testing.T) {
 			inputMetrics := someComplexMetrics(tt.withResourceAttrIndex, tt.inputResourceCount, tt.inputInstrumentationLibraryCount, 2)
 			inputHistogramMetrics := someComplexHistogramMetrics(tt.withResourceAttrIndex, tt.inputResourceCount, tt.inputInstrumentationLibraryCount, 2, 2)
 
-			tel := setupTelemetry()
-			gap, err := createGroupByAttrsProcessor(tel.NewProcessorCreateSettings(), tt.groupByKeys)
+			tel := componenttest.NewTelemetry()
+			t.Cleanup(func() { require.NoError(t, tel.Shutdown(context.Background())) }) //nolint:usetesting
+
+			gap, err := createGroupByAttrsProcessor(metadatatest.NewSettings(tel), tt.groupByKeys)
 			require.NoError(t, err)
 
-			processedLogs, err := gap.processLogs(context.Background(), inputLogs)
+			processedLogs, err := gap.processLogs(t.Context(), inputLogs)
 			assert.NoError(t, err)
 
-			processedSpans, err := gap.processTraces(context.Background(), inputTraces)
+			processedSpans, err := gap.processTraces(t.Context(), inputTraces)
 			assert.NoError(t, err)
 
-			processedMetrics, err := gap.processMetrics(context.Background(), inputMetrics)
+			processedMetrics, err := gap.processMetrics(t.Context(), inputMetrics)
 			assert.NoError(t, err)
 
-			processedHistogramMetrics, err := gap.processMetrics(context.Background(), inputHistogramMetrics)
+			processedHistogramMetrics, err := gap.processMetrics(t.Context(), inputHistogramMetrics)
 			assert.NoError(t, err)
 
 			// Following are record-level attributes that should be preserved after processing
@@ -309,7 +315,7 @@ func TestComplexAttributeGrouping(t *testing.T) {
 				for j := 0; j < rl.ScopeLogs().Len(); j++ {
 					logs := rl.ScopeLogs().At(j).LogRecords()
 					for k := 0; k < logs.Len(); k++ {
-						assert.EqualValues(t, outputRecordAttrs, logs.At(k).Attributes())
+						assert.Equal(t, outputRecordAttrs, logs.At(k).Attributes())
 					}
 				}
 			}
@@ -326,7 +332,7 @@ func TestComplexAttributeGrouping(t *testing.T) {
 				for j := 0; j < rs.ScopeSpans().Len(); j++ {
 					spans := rs.ScopeSpans().At(j).Spans()
 					for k := 0; k < spans.Len(); k++ {
-						assert.EqualValues(t, outputRecordAttrs, spans.At(k).Attributes())
+						assert.Equal(t, outputRecordAttrs, spans.At(k).Attributes())
 					}
 				}
 			}
@@ -345,7 +351,7 @@ func TestComplexAttributeGrouping(t *testing.T) {
 					for k := 0; k < metrics.Len(); k++ {
 						metric := metrics.At(k)
 						for l := 0; l < metric.Gauge().DataPoints().Len(); l++ {
-							assert.EqualValues(t, outputRecordAttrs, metric.Gauge().DataPoints().At(l).Attributes())
+							assert.Equal(t, outputRecordAttrs, metric.Gauge().DataPoints().At(l).Attributes())
 						}
 					}
 				}
@@ -364,30 +370,112 @@ func TestComplexAttributeGrouping(t *testing.T) {
 					metrics := rm.ScopeMetrics().At(j).Metrics()
 					for k := 0; k < metrics.Len(); k++ {
 						metric := metrics.At(k)
-						assert.Equal(t, metric.Histogram().AggregationTemporality(), pmetric.AggregationTemporalityCumulative)
+						assert.Equal(t, pmetric.AggregationTemporalityCumulative, metric.Histogram().AggregationTemporality())
 						for l := 0; l < metric.Histogram().DataPoints().Len(); l++ {
-							assert.EqualValues(t, outputRecordAttrs, metric.Histogram().DataPoints().At(l).Attributes())
+							assert.Equal(t, outputRecordAttrs, metric.Histogram().DataPoints().At(l).Attributes())
 						}
 					}
 				}
 			}
-
-			expected := expectedMetrics{}
 			if tt.shouldMoveCommonGroupedAttr {
-				expected.mDistLogGroups = int64(tt.outputResourceCount)
-				expected.mNumGroupedLogs = int64(tt.outputTotalRecordsCount)
-
-				expected.mDistMetricGroups = int64(tt.outputResourceCount)
-				expected.mNumGroupedMetrics = 4 * int64(tt.outputTotalRecordsCount)
-
-				expected.mDistSpanGroups = int64(tt.outputResourceCount)
-				expected.mNumGroupedSpans = int64(tt.outputTotalRecordsCount)
+				metadatatest.AssertEqualProcessorGroupbyattrsNumGroupedLogs(t, tel, []metricdata.DataPoint[int64]{
+					{
+						Value: int64(tt.outputTotalRecordsCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsNumGroupedMetrics(t, tel, []metricdata.DataPoint[int64]{
+					{
+						Value: 4 * int64(tt.outputTotalRecordsCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsNumGroupedSpans(t, tel, []metricdata.DataPoint[int64]{
+					{
+						Value: int64(tt.outputTotalRecordsCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsLogGroups(t, tel, []metricdata.HistogramDataPoint[int64]{
+					{
+						Attributes:   *attribute.EmptySet(),
+						Bounds:       []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000},
+						BucketCounts: []uint64{0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+						Count:        1,
+						Min:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Max:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Sum:          int64(tt.outputResourceCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsMetricGroups(t, tel, []metricdata.HistogramDataPoint[int64]{
+					{
+						Attributes:   *attribute.EmptySet(),
+						Bounds:       []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000},
+						BucketCounts: []uint64{0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+						Count:        2,
+						Min:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Max:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Sum:          2 * int64(tt.outputResourceCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsSpanGroups(t, tel, []metricdata.HistogramDataPoint[int64]{
+					{
+						Attributes:   *attribute.EmptySet(),
+						Bounds:       []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000},
+						BucketCounts: []uint64{0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+						Count:        1,
+						Min:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Max:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Sum:          int64(tt.outputResourceCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
 			} else {
-				expected.mNumNonGroupedLogs = int64(tt.outputTotalRecordsCount)
-				expected.mNumNonGroupedMetrics = 4 * int64(tt.outputTotalRecordsCount)
-				expected.mNumNonGroupedSpans = int64(tt.outputTotalRecordsCount)
+				metadatatest.AssertEqualProcessorGroupbyattrsNumNonGroupedLogs(t, tel, []metricdata.DataPoint[int64]{
+					{
+						Value: int64(tt.outputTotalRecordsCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsNumNonGroupedMetrics(t, tel, []metricdata.DataPoint[int64]{
+					{
+						Value: 4 * int64(tt.outputTotalRecordsCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsNumNonGroupedSpans(t, tel, []metricdata.DataPoint[int64]{
+					{
+						Value: int64(tt.outputTotalRecordsCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsLogGroups(t, tel, []metricdata.HistogramDataPoint[int64]{
+					{
+						Attributes:   *attribute.EmptySet(),
+						Bounds:       []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000},
+						BucketCounts: []uint64{0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+						Count:        1,
+						Min:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Max:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Sum:          int64(tt.outputResourceCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsMetricGroups(t, tel, []metricdata.HistogramDataPoint[int64]{
+					{
+						Attributes:   *attribute.EmptySet(),
+						Bounds:       []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000},
+						BucketCounts: []uint64{0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+						Count:        2,
+						Min:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Max:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Sum:          2 * int64(tt.outputResourceCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
+				metadatatest.AssertEqualProcessorGroupbyattrsSpanGroups(t, tel, []metricdata.HistogramDataPoint[int64]{
+					{
+						Attributes:   *attribute.EmptySet(),
+						Bounds:       []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000},
+						BucketCounts: []uint64{0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+						Count:        1,
+						Min:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Max:          metricdata.NewExtrema(int64(tt.outputResourceCount)),
+						Sum:          int64(tt.outputResourceCount),
+					},
+				}, metricdatatest.IgnoreTimestamp())
 			}
-			tel.assertMetrics(t, expected)
 		})
 	}
 }
@@ -435,31 +523,31 @@ func TestAttributeGrouping(t *testing.T) {
 			histogramMetrics := someHistogramMetrics(attrMap, 1, tt.count)
 			exponentialHistogramMetrics := someExponentialHistogramMetrics(attrMap, 1, tt.count)
 
-			gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(), tt.groupByKeys)
+			gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(metadata.Type), tt.groupByKeys)
 			require.NoError(t, err)
 
 			expectedResource := prepareResource(attrMap, tt.groupByKeys)
 			expectedAttributes := filterAttributeMap(attrMap, tt.nonGroupedKeys)
 
-			processedLogs, err := gap.processLogs(context.Background(), logs)
+			processedLogs, err := gap.processLogs(t.Context(), logs)
 			assert.NoError(t, err)
 
-			processedSpans, err := gap.processTraces(context.Background(), spans)
+			processedSpans, err := gap.processTraces(t.Context(), spans)
 			assert.NoError(t, err)
 
-			processedGaugeMetrics, err := gap.processMetrics(context.Background(), gaugeMetrics)
+			processedGaugeMetrics, err := gap.processMetrics(t.Context(), gaugeMetrics)
 			assert.NoError(t, err)
 
-			processedSumMetrics, err := gap.processMetrics(context.Background(), sumMetrics)
+			processedSumMetrics, err := gap.processMetrics(t.Context(), sumMetrics)
 			assert.NoError(t, err)
 
-			processedSummaryMetrics, err := gap.processMetrics(context.Background(), summaryMetrics)
+			processedSummaryMetrics, err := gap.processMetrics(t.Context(), summaryMetrics)
 			assert.NoError(t, err)
 
-			processedHistogramMetrics, err := gap.processMetrics(context.Background(), histogramMetrics)
+			processedHistogramMetrics, err := gap.processMetrics(t.Context(), histogramMetrics)
 			assert.NoError(t, err)
 
-			processedExponentialHistogramMetrics, err := gap.processMetrics(context.Background(), exponentialHistogramMetrics)
+			processedExponentialHistogramMetrics, err := gap.processMetrics(t.Context(), exponentialHistogramMetrics)
 			assert.NoError(t, err)
 
 			assert.Equal(t, 1, processedLogs.ResourceLogs().Len())
@@ -536,12 +624,12 @@ func TestAttributeGrouping(t *testing.T) {
 	}
 }
 
-func someSpans(attrs pcommon.Map, instrumentationLibraryCount int, spanCount int) ptrace.Traces {
+func someSpans(attrs pcommon.Map, instrumentationLibraryCount, spanCount int) ptrace.Traces {
 	traces := ptrace.NewTraces()
-	for i := 0; i < instrumentationLibraryCount; i++ {
+	for i := range instrumentationLibraryCount {
 		ilName := fmt.Sprint("ils-", i)
 
-		for j := 0; j < spanCount; j++ {
+		for j := range spanCount {
 			ils := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
 			ils.Scope().SetName(ilName)
 			span := ils.Spans().AppendEmpty()
@@ -552,12 +640,12 @@ func someSpans(attrs pcommon.Map, instrumentationLibraryCount int, spanCount int
 	return traces
 }
 
-func someLogs(attrs pcommon.Map, instrumentationLibraryCount int, logCount int) plog.Logs {
+func someLogs(attrs pcommon.Map, instrumentationLibraryCount, logCount int) plog.Logs {
 	logs := plog.NewLogs()
-	for i := 0; i < instrumentationLibraryCount; i++ {
+	for i := range instrumentationLibraryCount {
 		ilName := fmt.Sprint("ils-", i)
 
-		for j := 0; j < logCount; j++ {
+		for range logCount {
 			sl := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
 			sl.Scope().SetName(ilName)
 			log := sl.LogRecords().AppendEmpty()
@@ -567,12 +655,12 @@ func someLogs(attrs pcommon.Map, instrumentationLibraryCount int, logCount int) 
 	return logs
 }
 
-func someGaugeMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metricCount int) pmetric.Metrics {
+func someGaugeMetrics(attrs pcommon.Map, instrumentationLibraryCount, metricCount int) pmetric.Metrics {
 	metrics := pmetric.NewMetrics()
-	for i := 0; i < instrumentationLibraryCount; i++ {
+	for i := range instrumentationLibraryCount {
 		ilName := fmt.Sprint("ils-", i)
 
-		for j := 0; j < metricCount; j++ {
+		for j := range metricCount {
 			ilm := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 			ilm.Scope().SetName(ilName)
 			metric := ilm.Metrics().AppendEmpty()
@@ -584,12 +672,12 @@ func someGaugeMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metric
 	return metrics
 }
 
-func someSumMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metricCount int) pmetric.Metrics {
+func someSumMetrics(attrs pcommon.Map, instrumentationLibraryCount, metricCount int) pmetric.Metrics {
 	metrics := pmetric.NewMetrics()
-	for i := 0; i < instrumentationLibraryCount; i++ {
+	for i := range instrumentationLibraryCount {
 		ilName := fmt.Sprint("ils-", i)
 
-		for j := 0; j < metricCount; j++ {
+		for j := range metricCount {
 			ilm := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 			ilm.Scope().SetName(ilName)
 			metric := ilm.Metrics().AppendEmpty()
@@ -601,12 +689,12 @@ func someSumMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metricCo
 	return metrics
 }
 
-func someSummaryMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metricCount int) pmetric.Metrics {
+func someSummaryMetrics(attrs pcommon.Map, instrumentationLibraryCount, metricCount int) pmetric.Metrics {
 	metrics := pmetric.NewMetrics()
-	for i := 0; i < instrumentationLibraryCount; i++ {
+	for i := range instrumentationLibraryCount {
 		ilName := fmt.Sprint("ils-", i)
 
-		for j := 0; j < metricCount; j++ {
+		for j := range metricCount {
 			ilm := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 			ilm.Scope().SetName(ilName)
 			metric := ilm.Metrics().AppendEmpty()
@@ -618,12 +706,12 @@ func someSummaryMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metr
 	return metrics
 }
 
-func someHistogramMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metricCount int) pmetric.Metrics {
+func someHistogramMetrics(attrs pcommon.Map, instrumentationLibraryCount, metricCount int) pmetric.Metrics {
 	metrics := pmetric.NewMetrics()
-	for i := 0; i < instrumentationLibraryCount; i++ {
+	for i := range instrumentationLibraryCount {
 		ilName := fmt.Sprint("ils-", i)
 
-		for j := 0; j < metricCount; j++ {
+		for j := range metricCount {
 			ilm := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 			ilm.Scope().SetName(ilName)
 			metric := ilm.Metrics().AppendEmpty()
@@ -635,12 +723,12 @@ func someHistogramMetrics(attrs pcommon.Map, instrumentationLibraryCount int, me
 	return metrics
 }
 
-func someExponentialHistogramMetrics(attrs pcommon.Map, instrumentationLibraryCount int, metricCount int) pmetric.Metrics {
+func someExponentialHistogramMetrics(attrs pcommon.Map, instrumentationLibraryCount, metricCount int) pmetric.Metrics {
 	metrics := pmetric.NewMetrics()
-	for i := 0; i < instrumentationLibraryCount; i++ {
+	for i := range instrumentationLibraryCount {
 		ilName := fmt.Sprint("ils-", i)
 
-		for j := 0; j < metricCount; j++ {
+		for j := range metricCount {
 			ilm := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 			ilm.Scope().SetName(ilName)
 			metric := ilm.Metrics().AppendEmpty()
@@ -653,7 +741,6 @@ func someExponentialHistogramMetrics(attrs pcommon.Map, instrumentationLibraryCo
 }
 
 func TestMetricAdvancedGrouping(t *testing.T) {
-
 	// Input:
 	//
 	// Resource {host.name="localhost"}
@@ -747,10 +834,10 @@ func TestMetricAdvancedGrouping(t *testing.T) {
 	datapoint.Attributes().PutStr("id", "eth0")
 
 	// Perform the test
-	gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(), []string{"host.name"})
+	gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(metadata.Type), []string{"host.name"})
 	require.NoError(t, err)
 
-	processedMetrics, err := gap.processMetrics(context.Background(), metrics)
+	processedMetrics, err := gap.processMetrics(t.Context(), metrics)
 	assert.NoError(t, err)
 
 	// We must have 3 resulting resources
@@ -832,14 +919,14 @@ func TestCompacting(t *testing.T) {
 	assert.Equal(t, 100, logs.ResourceLogs().Len())
 	assert.Equal(t, 100, metrics.ResourceMetrics().Len())
 
-	gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(), []string{})
+	gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(metadata.Type), []string{})
 	require.NoError(t, err)
 
-	processedSpans, err := gap.processTraces(context.Background(), spans)
+	processedSpans, err := gap.processTraces(t.Context(), spans)
 	assert.NoError(t, err)
-	processedLogs, err := gap.processLogs(context.Background(), logs)
+	processedLogs, err := gap.processLogs(t.Context(), logs)
 	assert.NoError(t, err)
-	processedMetrics, err := gap.processMetrics(context.Background(), metrics)
+	processedMetrics, err := gap.processMetrics(t.Context(), metrics)
 	assert.NoError(t, err)
 
 	assert.Equal(t, 1, processedSpans.ResourceSpans().Len())
@@ -858,7 +945,7 @@ func TestCompacting(t *testing.T) {
 	assert.Equal(t, 10, rls.ScopeLogs().Len())
 	assert.Equal(t, 10, rlm.ScopeMetrics().Len())
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		ils := rss.ScopeSpans().At(i)
 		sl := rls.ScopeLogs().At(i)
 		ilm := rlm.ScopeMetrics().At(i)
@@ -917,7 +1004,7 @@ func Test_GetMetricInInstrumentationLibrary(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, getMetricInInstrumentationLibrary(tt.ilm, tt.searched), tt.want)
+			require.Equal(t, tt.want, getMetricInInstrumentationLibrary(tt.ilm, tt.searched))
 		})
 	}
 }
@@ -944,12 +1031,12 @@ func BenchmarkCompacting(bb *testing.B) {
 	for _, run := range runs {
 		bb.Run(fmt.Sprintf("instrumentation_library_count=%d, spans_per_library_count=%d", run.ilCount, run.spanCount), func(b *testing.B) {
 			spans := someSpans(attrMap, run.ilCount, run.spanCount)
-			gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(), []string{})
+			gap, err := createGroupByAttrsProcessor(processortest.NewNopSettings(metadata.Type), []string{})
 			require.NoError(b, err)
 
 			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				_, err := gap.processTraces(context.Background(), spans)
+			for b.Loop() {
+				_, err := gap.processTraces(bb.Context(), spans)
 				if err != nil {
 					return
 				}

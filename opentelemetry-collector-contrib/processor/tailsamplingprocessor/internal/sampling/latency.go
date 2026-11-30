@@ -5,11 +5,14 @@ package sampling // import "github.com/open-telemetry/opentelemetry-collector-co
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/tailsamplingprocessor/pkg/samplingpolicy"
 )
 
 type latency struct {
@@ -18,10 +21,10 @@ type latency struct {
 	upperThresholdMs int64
 }
 
-var _ PolicyEvaluator = (*latency)(nil)
+var _ samplingpolicy.Evaluator = (*latency)(nil)
 
-// NewLatency creates a policy evaluator sampling traces with a duration higher than a configured threshold
-func NewLatency(settings component.TelemetrySettings, thresholdMs int64, upperThresholdMs int64) PolicyEvaluator {
+// NewLatency creates a policy evaluator sampling traces with a duration greater than a configured threshold
+func NewLatency(settings component.TelemetrySettings, thresholdMs, upperThresholdMs int64) samplingpolicy.Evaluator {
 	return &latency{
 		logger:           settings.Logger,
 		thresholdMs:      thresholdMs,
@@ -30,11 +33,9 @@ func NewLatency(settings component.TelemetrySettings, thresholdMs int64, upperTh
 }
 
 // Evaluate looks at the trace data and returns a corresponding SamplingDecision.
-func (l *latency) Evaluate(_ context.Context, _ pcommon.TraceID, traceData *TraceData) (Decision, error) {
+func (l *latency) Evaluate(_ context.Context, _ pcommon.TraceID, traceData *samplingpolicy.TraceData) (samplingpolicy.Decision, error) {
 	l.logger.Debug("Evaluating spans in latency filter")
 
-	traceData.Lock()
-	defer traceData.Unlock()
 	batches := traceData.ReceivedBatches
 
 	var minTime pcommon.Timestamp
@@ -48,10 +49,21 @@ func (l *latency) Evaluate(_ context.Context, _ pcommon.TraceID, traceData *Trac
 			maxTime = span.EndTimestamp()
 		}
 
-		duration := maxTime.AsTime().Sub(minTime.AsTime())
+		// Timestamps are already nanoseconds since epoch. Subtracting them
+		// and dividing by a millisecond is the same truncation as
+		// time.Duration.Milliseconds, without converting each value to time.Time.
+		ms := int64(maxTime-minTime) / int64(time.Millisecond)
 		if l.upperThresholdMs == 0 {
-			return duration.Milliseconds() >= l.thresholdMs
+			return ms > l.thresholdMs
 		}
-		return (l.thresholdMs < duration.Milliseconds() && duration.Milliseconds() <= l.upperThresholdMs)
+		return l.thresholdMs < ms && ms <= l.upperThresholdMs
 	}), nil
+}
+
+// IsStateful determines if an evaluator can be used for ingest time decisions.
+// In the case of a latency evaluator that is only possible if no upper
+// threshold is set as a trace can always get longer in duration and become
+// NotSampled.
+func (l *latency) IsStateful() bool {
+	return l.upperThresholdMs > 0
 }

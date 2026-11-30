@@ -6,8 +6,8 @@ package logs // import "github.com/open-telemetry/opentelemetry-collector-contri
 import (
 	"context"
 
-	"github.com/DataDog/datadog-agent/comp/core/hostname/hostnameinterface"
-	"github.com/DataDog/opentelemetry-mapping-go/pkg/otlp/attributes/source"
+	hostnameinterface "github.com/DataDog/datadog-agent/comp/core/hostname/hostnameinterface/def"
+	"github.com/DataDog/datadog-agent/pkg/opentelemetry-mapping-go/otlp/attributes/source"
 )
 
 type service struct {
@@ -25,7 +25,7 @@ func (hs *service) Get(ctx context.Context) (string, error) {
 
 	hostname := ""
 	if src.Kind == source.HostnameKind {
-		hostname = src.Identifier
+		hostname = src.SourceIdentifier.Primary
 	}
 
 	return hostname, nil

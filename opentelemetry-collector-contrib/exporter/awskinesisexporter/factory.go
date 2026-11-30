@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:generate mdatagen metadata.yaml
+//go:generate make mdatagen
 
 package awskinesisexporter // import "github.com/open-telemetry/opentelemetry-collector-contrib/exporter/awskinesisexporter"
 
@@ -9,6 +9,8 @@ import (
 	"context"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configcompression"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
@@ -35,18 +37,22 @@ func NewFactory() exporter.Factory {
 
 func createDefaultConfig() component.Config {
 	return &Config{
-		TimeoutSettings: exporterhelper.NewDefaultTimeoutSettings(),
+		TimeoutSettings: exporterhelper.NewDefaultTimeoutConfig(),
 		BackOffConfig:   configretry.NewDefaultBackOffConfig(),
-		QueueSettings:   exporterhelper.NewDefaultQueueSettings(),
+		QueueSettings:   configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
 		Encoding: Encoding{
 			Name:        defaultEncoding,
 			Compression: defaultCompression,
+			CompressionParams: configcompression.CompressionParams{
+				Level: configcompression.DefaultCompressionLevel,
+			},
 		},
 		AWS: AWSConfig{
 			Region: "us-west-2",
 		},
 		MaxRecordsPerBatch: batch.MaxBatchedRecords,
 		MaxRecordSize:      batch.MaxRecordSize,
+		IdleConnTimeout:    defaultIdleConnTimeout,
 	}
 }
 
@@ -56,7 +62,7 @@ func newTracesExporter(ctx context.Context, params exporter.Settings, conf compo
 		return nil, err
 	}
 	c := conf.(*Config)
-	return exporterhelper.NewTracesExporter(
+	return exporterhelper.NewTraces(
 		ctx,
 		params,
 		conf,
@@ -74,7 +80,7 @@ func newMetricsExporter(ctx context.Context, params exporter.Settings, conf comp
 		return nil, err
 	}
 	c := conf.(*Config)
-	return exporterhelper.NewMetricsExporter(
+	return exporterhelper.NewMetrics(
 		ctx,
 		params,
 		c,
@@ -92,7 +98,7 @@ func newLogsExporter(ctx context.Context, params exporter.Settings, conf compone
 		return nil, err
 	}
 	c := conf.(*Config)
-	return exporterhelper.NewLogsExporter(
+	return exporterhelper.NewLogs(
 		ctx,
 		params,
 		c,

@@ -9,11 +9,12 @@ import (
 	"strings"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/entry"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/errors"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/stanzaerrors"
 )
 
 // SeverityParser is a helper that parses severity onto an entry.
 type SeverityParser struct {
+	DropFieldConfig
 	ParseFrom     entry.Field
 	Mapping       severityMap
 	overwriteText bool
@@ -23,7 +24,7 @@ type SeverityParser struct {
 func (p *SeverityParser) Parse(ent *entry.Entry) error {
 	value, ok := ent.Get(p.ParseFrom)
 	if !ok {
-		return errors.NewError(
+		return stanzaerrors.NewError(
 			"log entry does not have the expected parse_from field",
 			"ensure that all entries forwarded to this parser contain the parse_from field",
 			"parse_from", p.ParseFrom.String(),
@@ -32,7 +33,7 @@ func (p *SeverityParser) Parse(ent *entry.Entry) error {
 
 	severity, sevText, err := p.Mapping.find(value)
 	if err != nil {
-		return errors.Wrap(err, "parse")
+		return fmt.Errorf("parse: %w", err)
 	}
 	if p.overwriteText && severity != entry.Default {
 		sevText = severity.String()
@@ -40,6 +41,7 @@ func (p *SeverityParser) Parse(ent *entry.Entry) error {
 
 	ent.Severity = severity
 	ent.SeverityText = sevText
+	p.Drop(ent, p.ParseFrom)
 	return nil
 }
 
@@ -53,6 +55,12 @@ func (m severityMap) find(value any) (entry.Severity, string, error) {
 	switch v := value.(type) {
 	case int:
 		strV := strconv.Itoa(v)
+		if severity, ok := m[strV]; ok {
+			return severity, strV, nil
+		}
+		return entry.Default, strV, nil
+	case int64:
+		strV := strconv.FormatInt(v, 10)
 		if severity, ok := m[strV]; ok {
 			return severity, strV, nil
 		}

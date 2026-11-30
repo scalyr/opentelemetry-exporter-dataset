@@ -5,24 +5,48 @@ package elasticsearchexporter // import "github.com/open-telemetry/opentelemetry
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
-	"hash/fnv"
-	"math"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	semconv "go.opentelemetry.io/collector/semconv/v1.22.0"
+	conventionsv126 "go.opentelemetry.io/otel/semconv/v1.26.0"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/datapoints"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/elasticsearch"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/objmodel"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/serializer"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/serializer/ecsserializer"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/serializer/otelserializer"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/traceutil"
 )
+
+type conversionEntry struct {
+	to               string
+	preserveOriginal bool
+	skip             bool
+	skipIfExists     bool
+}
+
+// collectECSFields extracts all target ECS field paths from conversion maps
+// and returns them as a set (map) for efficient lookups.
+func collectECSFields(maps ...map[string]conversionEntry) map[string]struct{} {
+	fields := make(map[string]struct{})
+	for _, m := range maps {
+		for _, entry := range m {
+			if entry.to != "" && !entry.skip {
+				fields[entry.to] = struct{}{}
+			}
+		}
+	}
+	return fields
+}
 
 // resourceAttrsConversionMap contains conversions for resource-level attributes
 // from their Semantic Conventions (SemConv) names to equivalent Elastic Common
@@ -30,60 +54,216 @@ import (
 // If the ECS field name is specified as an empty string (""), the converter will
 // neither convert the SemConv key to the equivalent ECS name nor pass-through the
 // SemConv key as-is to become the ECS name.
-var resourceAttrsConversionMap = map[string]string{
-	semconv.AttributeServiceInstanceID:      "service.node.name",
-	semconv.AttributeDeploymentEnvironment:  "service.environment",
-	semconv.AttributeTelemetrySDKName:       "",
-	semconv.AttributeTelemetrySDKLanguage:   "",
-	semconv.AttributeTelemetrySDKVersion:    "",
-	semconv.AttributeTelemetryDistroName:    "",
-	semconv.AttributeTelemetryDistroVersion: "",
-	semconv.AttributeCloudPlatform:          "cloud.service.name",
-	semconv.AttributeContainerImageTags:     "container.image.tag",
-	semconv.AttributeHostName:               "host.hostname",
-	semconv.AttributeHostArch:               "host.architecture",
-	semconv.AttributeProcessExecutablePath:  "process.executable",
-	semconv.AttributeProcessRuntimeName:     "service.runtime.name",
-	semconv.AttributeProcessRuntimeVersion:  "service.runtime.version",
-	semconv.AttributeOSName:                 "host.os.name",
-	semconv.AttributeOSType:                 "host.os.platform",
-	semconv.AttributeOSDescription:          "host.os.full",
-	semconv.AttributeOSVersion:              "host.os.version",
-	semconv.AttributeK8SDeploymentName:      "kubernetes.deployment.name",
-	semconv.AttributeK8SNamespaceName:       "kubernetes.namespace",
-	semconv.AttributeK8SNodeName:            "kubernetes.node.name",
-	semconv.AttributeK8SPodName:             "kubernetes.pod.name",
-	semconv.AttributeK8SPodUID:              "kubernetes.pod.uid",
+var resourceAttrsConversionMap = map[string]conversionEntry{
+	string(conventions.ServiceInstanceIDKey):         {to: "service.node.name"},
+	string(conventionsv126.DeploymentEnvironmentKey): {to: "service.environment"},
+	string(conventions.DeploymentEnvironmentNameKey): {to: "service.environment"},
+	string(conventions.TelemetrySDKNameKey):          {skip: true},
+	string(conventions.TelemetrySDKLanguageKey):      {to: "service.language.name"},
+	string(conventions.TelemetrySDKVersionKey):       {to: "service.language.version"},
+	string(conventions.TelemetryDistroNameKey):       {skip: true},
+	string(conventions.TelemetryDistroVersionKey):    {skip: true},
+	string(conventions.CloudPlatformKey):             {to: "cloud.service.name"},
+	string(conventions.ContainerImageTagsKey):        {to: "container.image.tag"},
+	string(conventions.HostNameKey):                  {to: "host.hostname", preserveOriginal: true, skipIfExists: true},
+	string(conventions.HostArchKey):                  {to: "host.architecture"},
+	string(conventions.ProcessParentPIDKey):          {to: "process.parent.pid"},
+	string(conventions.ProcessExecutableNameKey):     {to: "process.title"},
+	string(conventions.ProcessExecutablePathKey):     {to: "process.executable"},
+	string(conventions.ProcessCommandLineKey):        {to: "process.args"},
+	string(conventions.ProcessRuntimeNameKey):        {to: "service.runtime.name"},
+	string(conventions.ProcessRuntimeVersionKey):     {to: "service.runtime.version"},
+	string(conventions.OSNameKey):                    {to: "host.os.name"},
+	string(conventions.OSTypeKey):                    {to: "host.os.platform"},
+	string(conventions.OSDescriptionKey):             {to: "host.os.full"},
+	string(conventions.OSVersionKey):                 {to: "host.os.version"},
+	string(conventions.ClientAddressKey):             {to: "client.ip"},
+	string(conventions.SourceAddressKey):             {to: "source.ip"},
+	string(conventions.K8SDeploymentNameKey):         {to: "kubernetes.deployment.name"},
+	string(conventions.K8SNamespaceNameKey):          {to: "kubernetes.namespace"},
+	string(conventions.K8SNodeNameKey):               {to: "kubernetes.node.name"},
+	string(conventions.K8SPodNameKey):                {to: "kubernetes.pod.name"},
+	string(conventions.K8SPodUIDKey):                 {to: "kubernetes.pod.uid"},
+	string(conventions.K8SJobNameKey):                {to: "kubernetes.job.name"},
+	string(conventions.K8SCronJobNameKey):            {to: "kubernetes.cronjob.name"},
+	string(conventions.K8SStatefulSetNameKey):        {to: "kubernetes.statefulset.name"},
+	string(conventions.K8SReplicaSetNameKey):         {to: "kubernetes.replicaset.name"},
+	string(conventions.K8SDaemonSetNameKey):          {to: "kubernetes.daemonset.name"},
+	string(conventions.K8SContainerNameKey):          {to: "kubernetes.container.name"},
+	string(conventions.K8SClusterNameKey):            {to: "orchestrator.cluster.name"},
+	string(conventions.FaaSInstanceKey):              {to: "faas.id"},
+	string(conventions.FaaSTriggerKey):               {to: "faas.trigger.type"},
 }
 
-// resourceAttrsToPreserve contains conventions that should be preserved in ECS mode.
-// This can happen when an attribute needs to be mapped to an ECS equivalent but
-// at the same time be preserved to its original form.
-var resourceAttrsToPreserve = map[string]bool{
-	semconv.AttributeHostName: true,
+var (
+	scopeAttrsConversionMap = map[string]conversionEntry{}
+
+	logRecordAttrsConversionMap = map[string]conversionEntry{
+		"event.name":                                {to: "event.action"},
+		string(conventions.ExceptionMessageKey):     {to: "error.message"},
+		string(conventions.ExceptionStacktraceKey):  {to: "error.stacktrace"},
+		string(conventions.ExceptionTypeKey):        {to: "error.type"},
+		string(conventionsv126.ExceptionEscapedKey): {to: "event.error.exception.handled"},
+		string(conventions.HTTPResponseBodySizeKey): {to: "http.response.encoded_body_size"},
+	}
+
+	spanAttrsConversionMap = map[string]conversionEntry{
+		string(conventionsv126.DBSystemKey):         {to: "span.db.type"},
+		string(conventions.DBNamespaceKey):          {to: "span.db.instance"},
+		string(conventions.DBQueryTextKey):          {to: "span.db.statement"},
+		string(conventions.HTTPResponseBodySizeKey): {to: "http.response.encoded_body_size"},
+	}
+
+	// ecsSpanEventAttrsConversionMap is used when encoding span events as separate
+	// ECS log documents. It maps OTel exception attributes to the correct nested ECS
+	// paths (distinct from logRecordAttrsConversionMap which uses flat error.* paths),
+	// and suppresses routing-only attributes that must not appear in the final document.
+	ecsSpanEventAttrsConversionMap = map[string]conversionEntry{
+		string(conventions.ExceptionTypeKey):        {to: "error.exception.type"},
+		string(conventions.ExceptionMessageKey):     {to: "error.exception.message"},
+		string(conventions.ExceptionStacktraceKey):  {to: "error.stack_trace"},
+		string(conventionsv126.ExceptionEscapedKey): {skip: true}, // processor writes error.exception.handled
+		elasticsearch.DataStreamType:                {skip: true}, // routing only, written by addDataStreamAttributes
+		elasticsearch.DataStreamDataset:             {skip: true},
+		elasticsearch.DataStreamNamespace:           {skip: true},
+		"error.grouping_name":                       {skip: true}, // scripted field in logs-apm.error; cannot be indexed directly
+	}
+
+	// Precomputed protected fields for performance
+	logProtectedFields = collectECSFields(
+		resourceAttrsConversionMap,
+		scopeAttrsConversionMap,
+		logRecordAttrsConversionMap,
+	)
+	spanProtectedFields = collectECSFields(
+		resourceAttrsConversionMap,
+		scopeAttrsConversionMap,
+		spanAttrsConversionMap,
+	)
+	spanEventProtectedFields = collectECSFields(
+		resourceAttrsConversionMap,
+		scopeAttrsConversionMap,
+		ecsSpanEventAttrsConversionMap,
+	)
+	metricsProtectedFields = collectECSFields(resourceAttrsConversionMap)
+)
+
+var ErrInvalidTypeForBodyMapMode = errors.New("invalid log record body type for 'bodymap' mapping mode")
+
+// documentEncoder is an interface for encoding signals to Elasticsearch documents.
+type documentEncoder interface {
+	encodeLog(encodingContext, plog.LogRecord, elasticsearch.Index, *bytes.Buffer) error
+	encodeSpan(encodingContext, ptrace.Span, elasticsearch.Index, *bytes.Buffer) error
+	// encodeSpanEvent encodes the span event into buf and returns the index the document
+	// should be written to. Encoders that do not produce a document return an empty buffer;
+	// encoders that need custom routing return a different index than the one passed in.
+	encodeSpanEvent(encodingContext, ptrace.Span, ptrace.SpanEvent, elasticsearch.Index, *bytes.Buffer) (elasticsearch.Index, error)
+	encodeMetrics(_ encodingContext, _ []datapoints.DataPoint, validationErrors *[]error, _ elasticsearch.Index, _ *bytes.Buffer) (map[string]string, error)
+	encodeExemplar(_ encodingContext, _ pmetric.Metric, _ string, _ pmetric.Exemplar, _ pcommon.Map, _ elasticsearch.Index, _ *bytes.Buffer) error
+	encodeProfile(_ encodingContext, _ pprofile.ProfilesDictionary, _ pprofile.Profile, _ func(*bytes.Buffer, string, string) error) error
 }
 
-type mappingModel interface {
-	encodeLog(pcommon.Resource, string, plog.LogRecord, pcommon.InstrumentationScope, string) ([]byte, error)
-	encodeSpan(pcommon.Resource, ptrace.Span, pcommon.InstrumentationScope) ([]byte, error)
-	upsertMetricDataPointValue(map[uint32]objmodel.Document, pcommon.Resource, pcommon.InstrumentationScope, pmetric.Metric, dataPoint, pcommon.Value) error
-	encodeDocument(objmodel.Document) ([]byte, error)
+type encodingContext struct {
+	resource          pcommon.Resource
+	resourceSchemaURL string
+	scope             pcommon.InstrumentationScope
+	scopeSchemaURL    string
+	// ecsDoc is reused across records in one Resource+Scope batch for MappingECS.
+	ecsDoc *objmodel.Document
 }
 
-// encodeModel tries to keep the event as close to the original open telemetry semantics as is.
-// No fields will be mapped by default.
-//
-// Field deduplication and dedotting of attributes is supported by the encodeModel.
-//
-// See: https://github.com/open-telemetry/oteps/blob/master/text/logs/0097-log-data-model.md
-type encodeModel struct {
-	dedot bool
-	mode  MappingMode
+func newECSDocument(mode MappingMode) *objmodel.Document {
+	if mode != MappingECS {
+		return nil
+	}
+	return &objmodel.Document{}
 }
 
-type dataPoint interface {
-	Timestamp() pcommon.Timestamp
-	Attributes() pcommon.Map
+func startECSDocument(ec encodingContext, recordAttrs pcommon.Map) *objmodel.Document {
+	var document *objmodel.Document
+	if ec.ecsDoc != nil {
+		ec.ecsDoc.Reset()
+		document = ec.ecsDoc
+	} else {
+		document = new(objmodel.Document)
+	}
+	// +10 covers fixed ECS fields (@timestamp, data_stream.*, trace.id, ...).
+	document.Grow(ec.resource.Attributes().Len() + ec.scope.Attributes().Len() + recordAttrs.Len() + 10)
+	// First, try to map resource-level attributes to ECS fields.
+	encodeAttributesECSMode(document, ec.resource.Attributes(), resourceAttrsConversionMap)
+	// Then, try to map scope-level attributes to ECS fields.
+	encodeAttributesECSMode(document, ec.scope.Attributes(), scopeAttrsConversionMap)
+	return document
+}
+
+func newEncoder(mode MappingMode) (documentEncoder, error) {
+	switch mode {
+	case MappingNone:
+		return legacyModeEncoder{
+			metricsUnsupportedEncoder:   metricsUnsupportedEncoder{mode: mode},
+			exemplarsUnsupportedEncoder: exemplarsUnsupportedEncoder{mode: mode},
+			profilesUnsupportedEncoder:  profilesUnsupportedEncoder{mode: mode},
+			nonOTelSpanEncoder: nonOTelSpanEncoder{
+				attributesPrefix: "Attributes",
+				eventsPrefix:     "Events",
+			},
+			attributesPrefix: "Attributes",
+		}, nil
+	case MappingRaw:
+		return legacyModeEncoder{
+			metricsUnsupportedEncoder:   metricsUnsupportedEncoder{mode: mode},
+			exemplarsUnsupportedEncoder: exemplarsUnsupportedEncoder{mode: mode},
+			profilesUnsupportedEncoder:  profilesUnsupportedEncoder{mode: mode},
+			nonOTelSpanEncoder: nonOTelSpanEncoder{
+				attributesPrefix: "",
+				eventsPrefix:     "",
+			},
+			attributesPrefix: "",
+		}, nil
+	case MappingECS:
+		ecsSer, err := ecsserializer.New()
+		if err != nil {
+			return nil, err
+		}
+		return ecsModeEncoder{serializer: ecsSer}, nil
+	case MappingBodyMap:
+		return bodymapModeEncoder{
+			metricsUnsupportedEncoder:   metricsUnsupportedEncoder{mode: mode},
+			exemplarsUnsupportedEncoder: exemplarsUnsupportedEncoder{mode: mode},
+			profilesUnsupportedEncoder:  profilesUnsupportedEncoder{mode: mode},
+		}, nil
+	case MappingOTel:
+		ser, err := otelserializer.New()
+		if err != nil {
+			return nil, err
+		}
+		return otelModeEncoder{serializer: ser}, nil
+	}
+	return nil, fmt.Errorf("unknown mapping mode %q (%d)", mode, int(mode))
+}
+
+type legacyModeEncoder struct {
+	nonOTelSpanEncoder
+	metricsUnsupportedEncoder
+	exemplarsUnsupportedEncoder
+	profilesUnsupportedEncoder
+	attributesPrefix string
+}
+
+type ecsModeEncoder struct {
+	ecsDataPointsEncoder
+	exemplarsUnsupportedEncoder
+	serializer *ecsserializer.Serializer
+}
+
+type bodymapModeEncoder struct {
+	metricsUnsupportedEncoder
+	exemplarsUnsupportedEncoder
+	profilesUnsupportedEncoder
+}
+
+type otelModeEncoder struct {
+	serializer *otelserializer.Serializer
 }
 
 const (
@@ -92,191 +272,42 @@ const (
 	attributeField = "attribute"
 )
 
-func (m *encodeModel) encodeLog(resource pcommon.Resource, resourceSchemaURL string, record plog.LogRecord, scope pcommon.InstrumentationScope, scopeSchemaURL string) ([]byte, error) {
-	var document objmodel.Document
-	switch m.mode {
-	case MappingECS:
-		document = m.encodeLogECSMode(resource, record, scope)
-	case MappingOTel:
-		document = m.encodeLogOTelMode(resource, resourceSchemaURL, record, scope, scopeSchemaURL)
-	default:
-		document = m.encodeLogDefaultMode(resource, record, scope)
-	}
-	document.Dedup()
-
-	var buf bytes.Buffer
-	err := document.Serialize(&buf, m.dedot, m.mode == MappingOTel)
-	return buf.Bytes(), err
-}
-
-func (m *encodeModel) encodeLogDefaultMode(resource pcommon.Resource, record plog.LogRecord, scope pcommon.InstrumentationScope) objmodel.Document {
+func (e legacyModeEncoder) encodeLog(ec encodingContext, record plog.LogRecord, idx elasticsearch.Index, buf *bytes.Buffer) error {
 	var document objmodel.Document
 
 	docTimeStamp := record.Timestamp()
 	if docTimeStamp.AsTime().UnixNano() == 0 {
 		docTimeStamp = record.ObservedTimestamp()
 	}
-	document.AddTimestamp("@timestamp", docTimeStamp) // We use @timestamp in order to ensure that we can index if the default data stream logs template is used.
+	// We use @timestamp in order to ensure that we can index if the default data stream logs template is used.
+	document.AddTimestamp("@timestamp", docTimeStamp)
 	document.AddTraceID("TraceId", record.TraceID())
 	document.AddSpanID("SpanId", record.SpanID())
 	document.AddInt("TraceFlags", int64(record.Flags()))
 	document.AddString("SeverityText", record.SeverityText())
 	document.AddInt("SeverityNumber", int64(record.SeverityNumber()))
 	document.AddAttribute("Body", record.Body())
-	m.encodeAttributes(&document, record.Attributes())
-	document.AddAttributes("Resource", resource.Attributes())
-	document.AddAttributes("Scope", scopeToAttributes(scope))
+	document.AddAttributes("Resource", ec.resource.Attributes())
+	document.AddAttributes("Scope", scopeToAttributes(ec.scope))
+	encodeAttributes(e.attributesPrefix, &document, record.Attributes(), idx)
 
-	return document
+	return document.Serialize(buf, false, nil)
 }
 
-var datastreamKeys = []string{dataStreamType, dataStreamDataset, dataStreamNamespace}
-
-func (m *encodeModel) encodeLogOTelMode(resource pcommon.Resource, resourceSchemaURL string, record plog.LogRecord, scope pcommon.InstrumentationScope, scopeSchemaURL string) objmodel.Document {
-	var document objmodel.Document
-
-	docTimeStamp := record.Timestamp()
-	if docTimeStamp.AsTime().UnixNano() == 0 {
-		docTimeStamp = record.ObservedTimestamp()
-	}
-
-	document.AddTimestamp("@timestamp", docTimeStamp)
-	document.AddTimestamp("observed_timestamp", record.ObservedTimestamp())
-
-	document.AddTraceID("trace_id", record.TraceID())
-	document.AddSpanID("span_id", record.SpanID())
-	document.AddInt("trace_flags", int64(record.Flags()))
-	document.AddString("severity_text", record.SeverityText())
-	document.AddInt("severity_number", int64(record.SeverityNumber()))
-	document.AddInt("dropped_attributes_count", int64(record.DroppedAttributesCount()))
-
-	// At this point the data_stream attributes are expected to be in the record attributes,
-	// updated by the router.
-	// Move them to the top of the document and remove them from the record
-	attributeMap := record.Attributes()
-
-	forEachDataStreamKey := func(fn func(key string)) {
-		for _, key := range datastreamKeys {
-			fn(key)
-		}
-	}
-
-	forEachDataStreamKey(func(key string) {
-		if value, exists := attributeMap.Get(key); exists {
-			document.AddAttribute(key, value)
-			attributeMap.Remove(key)
-		}
-	})
-
-	document.AddAttributes("attributes", attributeMap)
-
-	// Resource
-	resourceMapVal := pcommon.NewValueMap()
-	resourceMap := resourceMapVal.Map()
-	resourceMap.PutStr("schema_url", resourceSchemaURL)
-	resourceMap.PutInt("dropped_attributes_count", int64(resource.DroppedAttributesCount()))
-	resourceAttrMap := resourceMap.PutEmptyMap("attributes")
-
-	resource.Attributes().CopyTo(resourceAttrMap)
-
-	// Remove data_stream attributes from the resources attributes if present
-	forEachDataStreamKey(func(key string) {
-		resourceAttrMap.Remove(key)
-	})
-
-	document.Add("resource", objmodel.ValueFromAttribute(resourceMapVal))
-
-	// Scope
-	scopeMapVal := pcommon.NewValueMap()
-	scopeMap := scopeMapVal.Map()
-	if scope.Name() != "" {
-		scopeMap.PutStr("name", scope.Name())
-	}
-	if scope.Version() != "" {
-		scopeMap.PutStr("version", scope.Version())
-	}
-	if scopeSchemaURL != "" {
-		scopeMap.PutStr("schema_url", scopeSchemaURL)
-	}
-	if scope.DroppedAttributesCount() > 0 {
-		scopeMap.PutInt("dropped_attributes_count", int64(scope.DroppedAttributesCount()))
-	}
-	scopeAttributes := scope.Attributes()
-	if scopeAttributes.Len() > 0 {
-		scopeAttrMap := scopeMap.PutEmptyMap("attributes")
-		scopeAttributes.CopyTo(scopeAttrMap)
-
-		// Remove data_stream attributes from the scope attributes if present
-		forEachDataStreamKey(func(key string) {
-			scopeAttrMap.Remove(key)
-		})
-	}
-
-	if scopeMap.Len() > 0 {
-		document.Add("scope", objmodel.ValueFromAttribute(scopeMapVal))
-	}
-
-	// Body
-	setOTelLogBody(&document, record.Body())
-
-	return document
-}
-
-func setOTelLogBody(doc *objmodel.Document, body pcommon.Value) {
-	switch body.Type() {
-	case pcommon.ValueTypeMap:
-		doc.AddAttribute("body_structured", body)
-	case pcommon.ValueTypeSlice:
-		slice := body.Slice()
-		for i := 0; i < slice.Len(); i++ {
-			switch slice.At(i).Type() {
-			case pcommon.ValueTypeMap, pcommon.ValueTypeSlice:
-				doc.AddAttribute("body_structured", body)
-				return
-			}
-		}
-
-		bodyTextVal := pcommon.NewValueSlice()
-		bodyTextSlice := bodyTextVal.Slice()
-		bodyTextSlice.EnsureCapacity(slice.Len())
-
-		for i := 0; i < slice.Len(); i++ {
-			elem := slice.At(i)
-			bodyTextSlice.AppendEmpty().SetStr(elem.AsString())
-		}
-		doc.AddAttribute("body_text", bodyTextVal)
-	default:
-		doc.AddString("body_text", body.AsString())
-	}
-}
-
-func (m *encodeModel) encodeLogECSMode(resource pcommon.Resource, record plog.LogRecord, scope pcommon.InstrumentationScope) objmodel.Document {
-	var document objmodel.Document
-
-	// First, try to map resource-level attributes to ECS fields.
-	encodeAttributesECSMode(&document, resource.Attributes(), resourceAttrsConversionMap, resourceAttrsToPreserve)
-
-	// Then, try to map scope-level attributes to ECS fields.
-	scopeAttrsConversionMap := map[string]string{
-		// None at the moment
-	}
-	encodeAttributesECSMode(&document, scope.Attributes(), scopeAttrsConversionMap, resourceAttrsToPreserve)
+func (ecsModeEncoder) encodeLog(
+	ec encodingContext,
+	record plog.LogRecord,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) error {
+	document := startECSDocument(ec, record.Attributes())
 
 	// Finally, try to map record-level attributes to ECS fields.
-	recordAttrsConversionMap := map[string]string{
-		"event.name":                         "event.action",
-		semconv.AttributeExceptionMessage:    "error.message",
-		semconv.AttributeExceptionStacktrace: "error.stacktrace",
-		semconv.AttributeExceptionType:       "error.type",
-		semconv.AttributeExceptionEscaped:    "event.error.exception.handled",
-	}
-	encodeAttributesECSMode(&document, record.Attributes(), recordAttrsConversionMap, resourceAttrsToPreserve)
+	encodeAttributesECSMode(document, record.Attributes(), logRecordAttrsConversionMap)
+	addDataStreamAttributes(document, "", idx)
 
 	// Handle special cases.
-	encodeLogAgentNameECSMode(&document, resource)
-	encodeLogAgentVersionECSMode(&document, resource)
-	encodeLogHostOsTypeECSMode(&document, resource)
-	encodeLogTimestampECSMode(&document, record)
+	encodeLogTimestampECSMode(document, record)
 	document.AddTraceID("trace.id", record.TraceID())
 	document.AddSpanID("span.id", record.SpanID())
 	if n := record.SeverityNumber(); n != plog.SeverityNumberUnspecified {
@@ -289,103 +320,217 @@ func (m *encodeModel) encodeLogECSMode(resource pcommon.Resource, record plog.Lo
 		document.AddAttribute("message", record.Body())
 	}
 
-	return document
+	return document.Serialize(buf, true, logProtectedFields)
 }
 
-func (m *encodeModel) encodeDocument(document objmodel.Document) ([]byte, error) {
-	document.Dedup()
+func (ecsModeEncoder) encodeSpan(
+	ec encodingContext,
+	span ptrace.Span,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) error {
+	document := startECSDocument(ec, span.Attributes())
 
-	var buf bytes.Buffer
-	err := document.Serialize(&buf, m.dedot, m.mode == MappingOTel)
-	if err != nil {
-		return nil, err
+	// Finally, try to map span-level attributes to ECS fields.
+	encodeAttributesECSMode(document, span.Attributes(), spanAttrsConversionMap)
+	addDataStreamAttributes(document, "", idx)
+
+	document.AddTimestamp("@timestamp", span.StartTimestamp())
+	document.AddTraceID("trace.id", span.TraceID())
+	document.AddSpanID("span.id", span.SpanID())
+	document.AddString("span.name", span.Name())
+	document.AddSpanID("parent.id", span.ParentSpanID())
+	if span.Status().Code() == ptrace.StatusCodeOk {
+		document.AddString("event.outcome", "success")
+	} else if span.Status().Code() == ptrace.StatusCodeError {
+		document.AddString("event.outcome", "failure")
 	}
-	return buf.Bytes(), nil
+	document.AddLinks("span.links", span.Links())
+	if spanKind := spanKindToECSStr(span.Kind()); spanKind != "" {
+		document.AddString("span.kind", spanKind)
+	}
+
+	return document.Serialize(buf, true, spanProtectedFields)
 }
 
-func (m *encodeModel) upsertMetricDataPointValue(documents map[uint32]objmodel.Document, resource pcommon.Resource, _ pcommon.InstrumentationScope, metric pmetric.Metric, dp dataPoint, value pcommon.Value) error {
-	hash := metricHash(dp.Timestamp(), dp.Attributes())
-	var (
-		document objmodel.Document
-		ok       bool
+// spanKindToECSStr converts an OTel SpanKind to its ECS equivalent string representation defined here:
+// https://github.com/elastic/apm-data/blob/main/input/elasticapm/internal/modeldecoder/v2/decoder.go#L1665-L1669
+func spanKindToECSStr(sk ptrace.SpanKind) string {
+	switch sk {
+	case ptrace.SpanKindInternal:
+		return "INTERNAL"
+	case ptrace.SpanKindServer:
+		return "SERVER"
+	case ptrace.SpanKindClient:
+		return "CLIENT"
+	case ptrace.SpanKindProducer:
+		return "PRODUCER"
+	case ptrace.SpanKindConsumer:
+		return "CONSUMER"
+	}
+	return ""
+}
+
+func (e otelModeEncoder) encodeLog(
+	ec encodingContext,
+	record plog.LogRecord,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) error {
+	return e.serializer.SerializeLog(
+		ec.resource, ec.resourceSchemaURL,
+		ec.scope, ec.scopeSchemaURL,
+		record, idx, buf,
 	)
-	if document, ok = documents[hash]; !ok {
-		encodeAttributesECSMode(&document, resource.Attributes(), resourceAttrsConversionMap, resourceAttrsToPreserve)
-		document.AddTimestamp("@timestamp", dp.Timestamp())
-		document.AddAttributes("", dp.Attributes())
+}
+
+func (e otelModeEncoder) encodeSpan(
+	ec encodingContext,
+	span ptrace.Span,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) error {
+	return e.serializer.SerializeSpan(
+		ec.resource, ec.resourceSchemaURL,
+		ec.scope, ec.scopeSchemaURL,
+		span, idx, buf,
+	)
+}
+
+func (e otelModeEncoder) encodeSpanEvent(
+	ec encodingContext,
+	span ptrace.Span,
+	spanEvent ptrace.SpanEvent,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) (elasticsearch.Index, error) {
+	e.serializer.SerializeSpanEvent(
+		ec.resource, ec.resourceSchemaURL,
+		ec.scope, ec.scopeSchemaURL,
+		span, spanEvent, idx, buf,
+	)
+	return idx, nil
+}
+
+func (e otelModeEncoder) encodeProfile(
+	ec encodingContext,
+	dic pprofile.ProfilesDictionary,
+	profile pprofile.Profile,
+	pushData func(*bytes.Buffer, string, string) error,
+) error {
+	return e.serializer.SerializeProfile(dic, ec.resource, ec.scope, profile, pushData)
+}
+
+func (e otelModeEncoder) encodeMetrics(
+	ec encodingContext,
+	dataPoints []datapoints.DataPoint,
+	validationErrors *[]error,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) (map[string]string, error) {
+	return e.serializer.SerializeMetrics(
+		ec.resource, ec.resourceSchemaURL,
+		ec.scope, ec.scopeSchemaURL,
+		dataPoints, validationErrors, idx, buf,
+	)
+}
+
+func (e otelModeEncoder) encodeExemplar(
+	ec encodingContext,
+	metric pmetric.Metric,
+	temporality string,
+	exemplar pmetric.Exemplar,
+	attr pcommon.Map,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) error {
+	return e.serializer.SerializeExemplar(
+		ec.resource, ec.resourceSchemaURL,
+		ec.scope, ec.scopeSchemaURL,
+		idx,
+		buf,
+		exemplar,
+		metric,
+		temporality,
+		attr,
+	)
+}
+
+func (bodymapModeEncoder) encodeLog(
+	_ encodingContext,
+	record plog.LogRecord,
+	_ elasticsearch.Index,
+	buf *bytes.Buffer,
+) error {
+	body := record.Body()
+	if body.Type() != pcommon.ValueTypeMap {
+		return fmt.Errorf("%w: %q", ErrInvalidTypeForBodyMapMode, body.Type())
 	}
-
-	document.AddAttribute(metric.Name(), value)
-
-	documents[hash] = document
+	serializer.Map(body.Map(), buf)
 	return nil
 }
 
-func histogramToValue(dp pmetric.HistogramDataPoint) (pcommon.Value, error) {
-	// Histogram conversion function is from
-	// https://github.com/elastic/apm-data/blob/3b28495c3cbdc0902983134276eb114231730249/input/otlp/metrics.go#L277
-	bucketCounts := dp.BucketCounts()
-	explicitBounds := dp.ExplicitBounds()
-	if bucketCounts.Len() != explicitBounds.Len()+1 || explicitBounds.Len() == 0 {
-		return pcommon.Value{}, errors.New("invalid histogram data point")
-	}
-
-	vm := pcommon.NewValueMap()
-	m := vm.Map()
-	counts := m.PutEmptySlice("counts")
-	values := m.PutEmptySlice("values")
-
-	values.EnsureCapacity(bucketCounts.Len())
-	counts.EnsureCapacity(bucketCounts.Len())
-	for i := 0; i < bucketCounts.Len(); i++ {
-		count := bucketCounts.At(i)
-		if count == 0 {
-			continue
-		}
-
-		var value float64
-		switch i {
-		// (-infinity, explicit_bounds[i]]
-		case 0:
-			value = explicitBounds.At(i)
-			if value > 0 {
-				value /= 2
-			}
-
-		// (explicit_bounds[i], +infinity)
-		case bucketCounts.Len() - 1:
-			value = explicitBounds.At(i - 1)
-
-		// [explicit_bounds[i-1], explicit_bounds[i])
-		default:
-			// Use the midpoint between the boundaries.
-			value = explicitBounds.At(i-1) + (explicitBounds.At(i)-explicitBounds.At(i-1))/2.0
-		}
-
-		counts.AppendEmpty().SetInt(int64(count))
-		values.AppendEmpty().SetDouble(value)
-	}
-
-	return vm, nil
+func (bodymapModeEncoder) encodeSpan(encodingContext, ptrace.Span, elasticsearch.Index, *bytes.Buffer) error {
+	return errors.New("bodymap mode does not support encoding spans")
 }
 
-var errInvalidNumberDataPoint = errors.New("invalid number data point")
-
-func numberToValue(dp pmetric.NumberDataPoint) (pcommon.Value, error) {
-	switch dp.ValueType() {
-	case pmetric.NumberDataPointValueTypeDouble:
-		value := dp.DoubleValue()
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return pcommon.Value{}, errInvalidNumberDataPoint
-		}
-		return pcommon.NewValueDouble(value), nil
-	case pmetric.NumberDataPointValueTypeInt:
-		return pcommon.NewValueInt(dp.IntValue()), nil
-	}
-	return pcommon.Value{}, errInvalidNumberDataPoint
+func (bodymapModeEncoder) encodeSpanEvent(_ encodingContext, _ ptrace.Span, _ ptrace.SpanEvent, idx elasticsearch.Index, _ *bytes.Buffer) (elasticsearch.Index, error) {
+	return idx, errors.New("bodymap mode does not support encoding span events")
 }
 
-func (m *encodeModel) encodeSpan(resource pcommon.Resource, span ptrace.Span, scope pcommon.InstrumentationScope) ([]byte, error) {
+type metricsUnsupportedEncoder struct {
+	mode MappingMode
+}
+
+type exemplarsUnsupportedEncoder struct {
+	mode MappingMode
+}
+
+//nolint:unparam // result 0 is expected to always be nil
+func (e metricsUnsupportedEncoder) encodeMetrics(
+	_ encodingContext,
+	_ []datapoints.DataPoint,
+	_ *[]error,
+	_ elasticsearch.Index,
+	_ *bytes.Buffer,
+) (map[string]string, error) {
+	return nil, fmt.Errorf("mapping mode %q (%d) does not support metrics", e.mode, int(e.mode))
+}
+
+type profilesUnsupportedEncoder struct {
+	mode MappingMode
+}
+
+func (e exemplarsUnsupportedEncoder) encodeExemplar(
+	_ encodingContext,
+	_ pmetric.Metric,
+	_ string,
+	_ pmetric.Exemplar,
+	_ pcommon.Map,
+	_ elasticsearch.Index,
+	_ *bytes.Buffer,
+) error {
+	return fmt.Errorf("mapping mode %q (%d) does not support exemplars", e.mode, int(e.mode))
+}
+
+func (e profilesUnsupportedEncoder) encodeProfile(
+	_ encodingContext, _ pprofile.ProfilesDictionary, _ pprofile.Profile, _ func(*bytes.Buffer, string, string) error,
+) error {
+	return fmt.Errorf("mapping mode %q (%d) does not support profiles", e.mode, int(e.mode))
+}
+
+type nonOTelSpanEncoder struct {
+	attributesPrefix string
+	eventsPrefix     string
+	dedot            bool
+}
+
+func (e nonOTelSpanEncoder) encodeSpan(
+	ec encodingContext,
+	span ptrace.Span,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) error {
 	var document objmodel.Document
 	document.AddTimestamp("@timestamp", span.StartTimestamp()) // We use @timestamp in order to ensure that we can index if the default data stream logs template is used.
 	document.AddTimestamp("EndTimestamp", span.EndTimestamp())
@@ -397,39 +542,165 @@ func (m *encodeModel) encodeSpan(resource pcommon.Resource, span ptrace.Span, sc
 	document.AddInt("TraceStatus", int64(span.Status().Code()))
 	document.AddString("TraceStatusDescription", span.Status().Message())
 	document.AddString("Link", spanLinksToString(span.Links()))
-	m.encodeAttributes(&document, span.Attributes())
-	document.AddAttributes("Resource", resource.Attributes())
-	m.encodeEvents(&document, span.Events())
+	document.AddAttributes("Resource", ec.resource.Attributes())
 	document.AddInt("Duration", durationAsMicroseconds(span.StartTimestamp().AsTime(), span.EndTimestamp().AsTime())) // unit is microseconds
-	document.AddAttributes("Scope", scopeToAttributes(scope))
-	document.Dedup()
-
-	var buf bytes.Buffer
-	// OTel serialization is not supported for traces yet
-	err := document.Serialize(&buf, m.dedot, false)
-	return buf.Bytes(), err
+	document.AddAttributes("Scope", scopeToAttributes(ec.scope))
+	encodeAttributes(e.attributesPrefix, &document, span.Attributes(), idx)
+	document.AddEvents(e.eventsPrefix, span.Events())
+	return document.Serialize(buf, e.dedot, nil)
 }
 
-func (m *encodeModel) encodeAttributes(document *objmodel.Document, attributes pcommon.Map) {
-	key := "Attributes"
-	if m.mode == MappingRaw {
-		key = ""
+type ecsDataPointsEncoder struct{}
+
+func (ecsDataPointsEncoder) encodeMetrics(
+	ec encodingContext,
+	dataPoints []datapoints.DataPoint,
+	validationErrors *[]error,
+	idx elasticsearch.Index,
+	buf *bytes.Buffer,
+) (map[string]string, error) {
+	dp0 := dataPoints[0]
+	var document objmodel.Document
+
+	encodeAttributesECSMode(&document, ec.resource.Attributes(), resourceAttrsConversionMap)
+	document.AddTimestamp("@timestamp", dp0.Timestamp())
+	document.AddAttributes("", dp0.Attributes())
+	addDataStreamAttributes(&document, "", idx)
+	var docCount uint64
+
+	for _, dp := range dataPoints {
+		value, err := dp.Value()
+		if err != nil {
+			*validationErrors = append(*validationErrors, err)
+			continue
+		}
+		metric := dp.Metric()
+		metricName := metric.Name()
+		document.AddAttribute(metricName, value)
+		if name := dp.DynamicTemplate(metric, datapoints.DynamicTemplateModeECS); name != "" {
+			document.AddDynamicTemplate(metricName, name)
+		}
+
+		if dp.HasMappingHint(elasticsearch.HintDocCount) {
+			docCount = dp.DocCount()
+		}
 	}
-	document.AddAttributes(key, attributes)
+
+	if docCount != 0 {
+		document.AddUInt("_doc_count", docCount)
+	}
+	err := document.Serialize(buf, true, metricsProtectedFields)
+
+	return document.DynamicTemplates(), err
 }
 
-func (m *encodeModel) encodeEvents(document *objmodel.Document, events ptrace.SpanEventSlice) {
-	key := "Events"
-	if m.mode == MappingRaw {
-		key = ""
+func addDataStreamAttributes(document *objmodel.Document, key string, idx elasticsearch.Index) {
+	if idx.IsDataStream() {
+		if key != "" {
+			key += "."
+		}
+		document.AddString(key+elasticsearch.DataStreamType, idx.Type)
+		document.AddString(key+elasticsearch.DataStreamDataset, idx.Dataset)
+		document.AddString(key+elasticsearch.DataStreamNamespace, idx.Namespace)
 	}
-	document.AddEvents(key, events)
+}
+
+// encodeSpanEvent encodes span events as separate ECS log documents.
+// Exception events go to logs-apm.error-*, non-exception events to logs-apm.app.<service>-*.
+func (ecsModeEncoder) encodeSpanEvent(
+	ec encodingContext,
+	span ptrace.Span,
+	event ptrace.SpanEvent,
+	_ elasticsearch.Index,
+	buf *bytes.Buffer,
+) (elasticsearch.Index, error) {
+	isException := isExceptionSpanEvent(event)
+	dataset := ecsSpanEventDataset(ec, event)
+	namespace := ecsSpanEventNamespace(ec, event)
+	idx := elasticsearch.NewDataStreamIndex(defaultDataStreamTypeLogs, dataset, namespace)
+
+	document := startECSDocument(ec, event.Attributes())
+	encodeAttributesECSMode(document, event.Attributes(), ecsSpanEventAttrsConversionMap)
+	addDataStreamAttributes(document, "", idx)
+
+	document.AddTimestamp("@timestamp", event.Timestamp())
+	document.AddTraceID("trace.id", span.TraceID())
+
+	// Determine whether the parent span is a transaction or a regular span.
+	// The elasticapmprocessor sets "transaction.id" on transaction spans only.
+	if txnIDAttr, ok := span.Attributes().Get("transaction.id"); ok {
+		txnID := txnIDAttr.Str()
+		document.AddString("transaction.id", txnID)
+		document.AddString("span.id", txnID)
+		if isException {
+			document.AddString("parent.id", txnID)
+		}
+	} else {
+		// Parent is a regular span.
+		if isException {
+			document.AddString("parent.id", span.SpanID().String())
+		} else {
+			document.AddSpanID("span.id", span.SpanID())
+		}
+	}
+
+	if !isException {
+		document.AddString("event.kind", "event")
+		document.AddString("message", event.Name())
+	}
+
+	return idx, document.Serialize(buf, true, spanEventProtectedFields)
+}
+
+func (e ecsModeEncoder) encodeProfile(
+	ec encodingContext,
+	dic pprofile.ProfilesDictionary,
+	profile pprofile.Profile,
+	pushData func(*bytes.Buffer, string, string) error,
+) error {
+	return e.serializer.SerializeProfile(dic, ec.resource, ec.scope, profile, pushData)
+}
+
+func isExceptionSpanEvent(event ptrace.SpanEvent) bool {
+	if event.Name() != "exception" {
+		return false
+	}
+	attrs := event.Attributes()
+	_, hasType := attrs.Get(string(conventions.ExceptionTypeKey))
+	_, hasMessage := attrs.Get(string(conventions.ExceptionMessageKey))
+	return hasType || hasMessage
+}
+
+func ecsSpanEventDataset(ec encodingContext, event ptrace.SpanEvent) string {
+	if isExceptionSpanEvent(event) {
+		return "apm.error"
+	}
+	if svcName, ok := ec.resource.Attributes().Get(string(conventions.ServiceNameKey)); ok && svcName.Str() != "" {
+		return sanitizeDataStreamField("apm.app."+svcName.Str(), disallowedDatasetRunes, "")
+	}
+	return "apm.app"
+}
+
+func ecsSpanEventNamespace(ec encodingContext, event ptrace.SpanEvent) string {
+	ns, _ := getFromAttributes(elasticsearch.DataStreamNamespace, defaultDataStreamNamespace,
+		event.Attributes(), ec.scope.Attributes(), ec.resource.Attributes())
+	return sanitizeDataStreamField(ns, disallowedNamespaceRunes, "")
+}
+
+// encodeSpanEvent is a no-op for legacy mapping modes: span events remain embedded
+// within the parent span document rather than being extracted as separate documents.
+func (legacyModeEncoder) encodeSpanEvent(_ encodingContext, _ ptrace.Span, _ ptrace.SpanEvent, idx elasticsearch.Index, _ *bytes.Buffer) (elasticsearch.Index, error) {
+	return idx, nil
+}
+
+func encodeAttributes(prefix string, document *objmodel.Document, attributes pcommon.Map, idx elasticsearch.Index) {
+	document.AddAttributes(prefix, attributes)
+	addDataStreamAttributes(document, prefix, idx)
 }
 
 func spanLinksToString(spanLinkSlice ptrace.SpanLinkSlice) string {
 	linkArray := make([]map[string]any, 0, spanLinkSlice.Len())
-	for i := 0; i < spanLinkSlice.Len(); i++ {
-		spanLink := spanLinkSlice.At(i)
+	for _, spanLink := range spanLinkSlice.All() {
 		link := map[string]any{}
 		link[spanIDField] = traceutil.SpanIDToHexOrEmptyString(spanLink.SpanID())
 		link[traceIDField] = traceutil.TraceIDToHexOrEmptyString(spanLink.TraceID())
@@ -448,15 +719,17 @@ func durationAsMicroseconds(start, end time.Time) int64 {
 
 func scopeToAttributes(scope pcommon.InstrumentationScope) pcommon.Map {
 	attrs := pcommon.NewMap()
+
+	scope.Attributes().CopyTo(attrs)
+
 	attrs.PutStr("name", scope.Name())
 	attrs.PutStr("version", scope.Version())
-	for k, v := range scope.Attributes().AsRaw() {
-		attrs.PutStr(k, v.(string))
-	}
+
 	return attrs
 }
 
-func encodeAttributesECSMode(document *objmodel.Document, attrs pcommon.Map, conversionMap map[string]string, preserveMap map[string]bool) {
+func encodeAttributesECSMode(document *objmodel.Document, attrs pcommon.Map, conversionMap map[string]conversionEntry) {
+	document.Grow(attrs.Len())
 	if len(conversionMap) == 0 {
 		// No conversions to be done; add all attributes at top level of
 		// document.
@@ -464,104 +737,28 @@ func encodeAttributesECSMode(document *objmodel.Document, attrs pcommon.Map, con
 		return
 	}
 
-	attrs.Range(func(k string, v pcommon.Value) bool {
+	for k, v := range attrs.All() {
 		// If ECS key is found for current k in conversion map, use it.
-		if ecsKey, exists := conversionMap[k]; exists {
-			if ecsKey == "" {
+		if c, exists := conversionMap[k]; exists {
+			if c.skip {
 				// Skip the conversion for this k.
-				return true
+				continue
+			}
+			if !c.skipIfExists {
+				document.AddAttribute(c.to, v)
+			} else if _, exists := attrs.Get(c.to); !exists {
+				document.AddAttribute(c.to, v)
 			}
 
-			document.AddAttribute(ecsKey, v)
-			if preserve := preserveMap[k]; preserve {
+			if c.preserveOriginal {
 				document.AddAttribute(k, v)
 			}
-			return true
+			continue
 		}
 
 		// Otherwise, add key at top level with attribute name as-is.
 		document.AddAttribute(k, v)
-		return true
-	})
-}
-
-func encodeLogAgentNameECSMode(document *objmodel.Document, resource pcommon.Resource) {
-	// Parse out telemetry SDK name, language, and distro name from resource
-	// attributes, setting defaults as needed.
-	telemetrySdkName := "otlp"
-	var telemetrySdkLanguage, telemetryDistroName string
-
-	attrs := resource.Attributes()
-	if v, exists := attrs.Get(semconv.AttributeTelemetrySDKName); exists {
-		telemetrySdkName = v.Str()
 	}
-	if v, exists := attrs.Get(semconv.AttributeTelemetrySDKLanguage); exists {
-		telemetrySdkLanguage = v.Str()
-	}
-	if v, exists := attrs.Get(semconv.AttributeTelemetryDistroName); exists {
-		telemetryDistroName = v.Str()
-		if telemetrySdkLanguage == "" {
-			telemetrySdkLanguage = "unknown"
-		}
-	}
-
-	// Construct agent name from telemetry SDK name, language, and distro name.
-	agentName := telemetrySdkName
-	if telemetryDistroName != "" {
-		agentName = fmt.Sprintf("%s/%s/%s", agentName, telemetrySdkLanguage, telemetryDistroName)
-	} else if telemetrySdkLanguage != "" {
-		agentName = fmt.Sprintf("%s/%s", agentName, telemetrySdkLanguage)
-	}
-
-	// Set agent name in document.
-	document.AddString("agent.name", agentName)
-}
-
-func encodeLogAgentVersionECSMode(document *objmodel.Document, resource pcommon.Resource) {
-	attrs := resource.Attributes()
-
-	if telemetryDistroVersion, exists := attrs.Get(semconv.AttributeTelemetryDistroVersion); exists {
-		document.AddString("agent.version", telemetryDistroVersion.Str())
-		return
-	}
-
-	if telemetrySdkVersion, exists := attrs.Get(semconv.AttributeTelemetrySDKVersion); exists {
-		document.AddString("agent.version", telemetrySdkVersion.Str())
-		return
-	}
-}
-
-func encodeLogHostOsTypeECSMode(document *objmodel.Document, resource pcommon.Resource) {
-	// https://www.elastic.co/guide/en/ecs/current/ecs-os.html#field-os-type:
-	//
-	// "One of these following values should be used (lowercase): linux, macos, unix, windows.
-	// If the OS you’re dealing with is not in the list, the field should not be populated."
-
-	var ecsHostOsType string
-	if semConvOsType, exists := resource.Attributes().Get(semconv.AttributeOSType); exists {
-		switch semConvOsType.Str() {
-		case "windows", "linux":
-			ecsHostOsType = semConvOsType.Str()
-		case "darwin":
-			ecsHostOsType = "macos"
-		case "aix", "hpux", "solaris":
-			ecsHostOsType = "unix"
-		}
-	}
-
-	if semConvOsName, exists := resource.Attributes().Get(semconv.AttributeOSName); exists {
-		switch semConvOsName.Str() {
-		case "Android":
-			ecsHostOsType = "android"
-		case "iOS":
-			ecsHostOsType = "ios"
-		}
-	}
-
-	if ecsHostOsType == "" {
-		return
-	}
-	document.AddString("host.os.type", ecsHostOsType)
 }
 
 func encodeLogTimestampECSMode(document *objmodel.Document, record plog.LogRecord) {
@@ -571,61 +768,4 @@ func encodeLogTimestampECSMode(document *objmodel.Document, record plog.LogRecor
 	}
 
 	document.AddTimestamp("@timestamp", record.ObservedTimestamp())
-}
-
-// TODO use https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/internal/exp/metrics/identity
-func metricHash(timestamp pcommon.Timestamp, attributes pcommon.Map) uint32 {
-	hasher := fnv.New32a()
-
-	timestampBuf := make([]byte, 8)
-	binary.LittleEndian.PutUint64(timestampBuf, uint64(timestamp))
-	hasher.Write(timestampBuf)
-
-	mapHash(hasher, attributes)
-
-	return hasher.Sum32()
-}
-
-func mapHash(hasher hash.Hash, m pcommon.Map) {
-	m.Range(func(k string, v pcommon.Value) bool {
-		hasher.Write([]byte(k))
-		valueHash(hasher, v)
-
-		return true
-	})
-}
-
-func valueHash(h hash.Hash, v pcommon.Value) {
-	switch v.Type() {
-	case pcommon.ValueTypeEmpty:
-		h.Write([]byte{0})
-	case pcommon.ValueTypeStr:
-		h.Write([]byte(v.Str()))
-	case pcommon.ValueTypeBool:
-		if v.Bool() {
-			h.Write([]byte{1})
-		} else {
-			h.Write([]byte{0})
-		}
-	case pcommon.ValueTypeDouble:
-		buf := make([]byte, 8)
-		binary.LittleEndian.PutUint64(buf, math.Float64bits(v.Double()))
-		h.Write(buf)
-	case pcommon.ValueTypeInt:
-		buf := make([]byte, 8)
-		binary.LittleEndian.PutUint64(buf, uint64(v.Int()))
-		h.Write(buf)
-	case pcommon.ValueTypeBytes:
-		h.Write(v.Bytes().AsRaw())
-	case pcommon.ValueTypeMap:
-		mapHash(h, v.Map())
-	case pcommon.ValueTypeSlice:
-		sliceHash(h, v.Slice())
-	}
-}
-
-func sliceHash(h hash.Hash, s pcommon.Slice) {
-	for i := 0; i < s.Len(); i++ {
-		valueHash(h, s.At(i))
-	}
 }

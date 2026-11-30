@@ -7,14 +7,13 @@ package cadvisor
 
 import (
 	"errors"
-	"net/http"
 	"testing"
 
-	"github.com/google/cadvisor/cache/memory"
-	"github.com/google/cadvisor/container"
 	info "github.com/google/cadvisor/info/v1"
-	"github.com/google/cadvisor/manager"
-	"github.com/google/cadvisor/utils/sysfs"
+	"github.com/google/cadvisor/lib/cache/memory"
+	"github.com/google/cadvisor/lib/container"
+	"github.com/google/cadvisor/lib/manager"
+	"github.com/google/cadvisor/lib/utils/sysfs"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 
@@ -28,7 +27,7 @@ type mockCadvisorManager struct {
 
 // Start the manager. Calling other manager methods before this returns
 // may produce undefined behavior.
-func (m *mockCadvisorManager) Start() error {
+func (*mockCadvisorManager) Start() error {
 	return nil
 }
 
@@ -38,45 +37,46 @@ func (m *mockCadvisorManager) SubcontainersInfo(_ string, _ *info.ContainerInfoR
 	return containerInfos, nil
 }
 
-type mockCadvisorManager2 struct {
-}
+type mockCadvisorManager2 struct{}
 
-func (m *mockCadvisorManager2) Start() error {
+func (*mockCadvisorManager2) Start() error {
 	return errors.New("new error")
 }
 
-func (m *mockCadvisorManager2) SubcontainersInfo(_ string, _ *info.ContainerInfoRequest) ([]*info.ContainerInfo, error) {
+func (*mockCadvisorManager2) SubcontainersInfo(string, *info.ContainerInfoRequest) ([]*info.ContainerInfo, error) {
 	return nil, nil
 }
 
 func newMockCreateManager(t *testing.T) createCadvisorManager {
-	return func(_ *memory.InMemoryCache, _ sysfs.SysFs, _ manager.HousekeepingConfig,
-		_ container.MetricSet, _ *http.Client, _ []string,
-		_ string) (cadvisorManager, error) {
+	return func(*memory.InMemoryCache, sysfs.SysFs, manager.HousekeepingConfig,
+		container.MetricSet, []string,
+		string,
+	) (cadvisorManager, error) {
 		return &mockCadvisorManager{t: t}, nil
 	}
 }
 
-var mockCreateManager2 = func(_ *memory.InMemoryCache, _ sysfs.SysFs, _ manager.HousekeepingConfig,
-	_ container.MetricSet, _ *http.Client, _ []string,
-	_ string) (cadvisorManager, error) {
+var mockCreateManager2 = func(*memory.InMemoryCache, sysfs.SysFs, manager.HousekeepingConfig,
+	container.MetricSet, []string,
+	string,
+) (cadvisorManager, error) {
 	return &mockCadvisorManager2{}, nil
 }
 
-var mockCreateManagerWithError = func(_ *memory.InMemoryCache, _ sysfs.SysFs, _ manager.HousekeepingConfig,
-	_ container.MetricSet, _ *http.Client, _ []string,
-	_ string) (cadvisorManager, error) {
+var mockCreateManagerWithError = func(*memory.InMemoryCache, sysfs.SysFs, manager.HousekeepingConfig,
+	container.MetricSet, []string,
+	string,
+) (cadvisorManager, error) {
 	return nil, errors.New("error")
 }
 
-type MockK8sDecorator struct {
-}
+type MockK8sDecorator struct{}
 
-func (m *MockK8sDecorator) Decorate(metric *extractors.CAdvisorMetric) *extractors.CAdvisorMetric {
+func (*MockK8sDecorator) Decorate(metric *extractors.CAdvisorMetric) *extractors.CAdvisorMetric {
 	return metric
 }
 
-func (m *MockK8sDecorator) Shutdown() error {
+func (*MockK8sDecorator) Shutdown() error {
 	return nil
 }
 
@@ -89,6 +89,7 @@ func TestGetMetrics(t *testing.T) {
 	assert.NotNil(t, c)
 	assert.NoError(t, err)
 	assert.NotNil(t, c.GetMetrics())
+	assert.NoError(t, c.Shutdown())
 }
 
 func TestGetMetricsNoEnv(t *testing.T) {
@@ -109,6 +110,7 @@ func TestGetMetricsNoClusterName(t *testing.T) {
 	assert.NotNil(t, c)
 	assert.NoError(t, err)
 	assert.Nil(t, c.GetMetrics())
+	assert.NoError(t, c.Shutdown())
 }
 
 func TestGetMetricsErrorWhenCreatingManager(t *testing.T) {

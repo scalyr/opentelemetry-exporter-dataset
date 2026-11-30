@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.uber.org/multierr"
 )
@@ -25,7 +26,7 @@ type Config struct {
 	Authentication AuthType `mapstructure:"auth"`
 	// Azure Blob Storage connection key,
 	// which can be found in the Azure Blob Storage resource on the Azure Portal. (no default)
-	ConnectionString string `mapstructure:"connection_string"`
+	ConnectionString configopaque.String `mapstructure:"connection_string"`
 	// Storage Account URL, used with Service Principal authentication
 	StorageAccountURL string `mapstructure:"storage_account_url"`
 	// Configuration for the Service Principal credentials
@@ -38,21 +39,40 @@ type Config struct {
 	Logs LogsConfig `mapstructure:"logs"`
 	// Traces related configurations
 	Traces TracesConfig `mapstructure:"traces"`
+	// Compression format of blob payloads (default = "", meaning none).
+	// Options are "", "gzip", or "auto", which detects gzip per blob from its header.
+	Compression string `mapstructure:"compression"`
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 type EventHubConfig struct {
 	// Azure Event Hub endpoint triggering on the `Blob Create` event
-	EndPoint string `mapstructure:"endpoint"`
+	EndPoint configopaque.String `mapstructure:"endpoint"`
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 type LogsConfig struct {
 	// Name of the blob container with the logs (default = "logs")
 	ContainerName string `mapstructure:"container_name"`
+	// Encoding of log blobs in this container (default = "otlp_json").
+	// Either one of the built-in values "otlp_json" or "otlp_proto", or the
+	// ID of an encoding extension that implements plog.Unmarshaler.
+	Encoding string `mapstructure:"encoding"`
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 type TracesConfig struct {
 	// Name of the blob container with the traces (default = "traces")
 	ContainerName string `mapstructure:"container_name"`
+	// Encoding of trace blobs in this container (default = "otlp_json").
+	// Either one of the built-in values "otlp_json" or "otlp_proto", or the
+	// ID of an encoding extension that implements ptrace.Unmarshaler.
+	Encoding string `mapstructure:"encoding"`
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 type ServicePrincipalConfig struct {
@@ -62,6 +82,8 @@ type ServicePrincipalConfig struct {
 	ClientID string `mapstructure:"client_id"`
 	// Client secret, used with Service Principal authentication
 	ClientSecret configopaque.String `mapstructure:"client_secret"`
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 type AuthType string
@@ -69,16 +91,17 @@ type AuthType string
 const (
 	ServicePrincipalAuth AuthType = "service_principal"
 	ConnectionStringAuth AuthType = "connection_string"
+	DefaultAuth          AuthType = "default"
 )
 
 func (e *AuthType) UnmarshalText(text []byte) error {
 	str := AuthType(text)
 	switch str {
-	case ServicePrincipalAuth, ConnectionStringAuth:
+	case ServicePrincipalAuth, ConnectionStringAuth, DefaultAuth:
 		*e = str
 		return nil
 	default:
-		return fmt.Errorf("authentication %v is not supported. supported authentications include [%v,%v]", str, ServicePrincipalAuth, ConnectionStringAuth)
+		return fmt.Errorf("authentication %v is not supported. supported authentications include [%v,%v,%v]", str, ServicePrincipalAuth, ConnectionStringAuth, DefaultAuth)
 	}
 }
 
@@ -100,9 +123,60 @@ func (e *CloudType) UnmarshalText(text []byte) error {
 	}
 }
 
+const (
+	// EncodingOTLPJSON denotes OTLP/JSON-encoded blob payloads.
+	EncodingOTLPJSON = "otlp_json"
+	// EncodingOTLPProto denotes OTLP/Protobuf-encoded blob payloads.
+	EncodingOTLPProto = "otlp_proto"
+
+	// CompressionNone denotes uncompressed blob payloads.
+	CompressionNone = ""
+	// CompressionGzip denotes gzip-compressed blob payloads.
+	CompressionGzip = "gzip"
+	// CompressionAuto detects gzip compression per blob from its header.
+	CompressionAuto = "auto"
+)
+
+// isBuiltinEncoding reports whether enc is one of the encodings the receiver
+// can unmarshal without an encoding extension.
+func isBuiltinEncoding(enc string) bool {
+	switch enc {
+	case EncodingOTLPJSON, EncodingOTLPProto:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateEncoding accepts either a built-in encoding or a syntactically valid
+// encoding extension ID. The existence of the referenced extension cannot be
+// checked here as the host's extensions are only available once the component
+// starts; it is verified in blobReceiver.Start.
+func validateEncoding(enc string) error {
+	if isBuiltinEncoding(enc) {
+		return nil
+	}
+	var id component.ID
+	if err := id.UnmarshalText([]byte(enc)); err != nil {
+		return fmt.Errorf("encoding %q is not a supported built-in encoding (%q, %q) or a valid encoding extension ID: %w", enc, EncodingOTLPJSON, EncodingOTLPProto, err)
+	}
+	return nil
+}
+
+// validateCompression accepts the supported compression formats.
+func validateCompression(compression string) error {
+	switch compression {
+	case CompressionNone, CompressionGzip, CompressionAuto:
+		return nil
+	default:
+		return fmt.Errorf("compression %q is not supported. supported options include [%q,%q,%q]", compression, CompressionNone, CompressionGzip, CompressionAuto)
+	}
+}
+
 // Validate validates the configuration by checking for missing or invalid fields
 func (c Config) Validate() (err error) {
-	if c.Authentication == ServicePrincipalAuth {
+	switch c.Authentication {
+	case ServicePrincipalAuth:
 		if c.ServicePrincipal.TenantID == "" {
 			err = multierr.Append(err, errMissingTenantID)
 		}
@@ -118,11 +192,22 @@ func (c Config) Validate() (err error) {
 		if c.StorageAccountURL == "" {
 			err = multierr.Append(err, errMissingStorageAccountURL)
 		}
-	} else if c.Authentication == ConnectionStringAuth {
+	case ConnectionStringAuth:
 		if c.ConnectionString == "" {
 			err = multierr.Append(err, errMissingConnectionString)
 		}
 	}
 
-	return
+	if encErr := validateEncoding(c.Logs.Encoding); encErr != nil {
+		err = multierr.Append(err, fmt.Errorf("logs.%w", encErr))
+	}
+	if encErr := validateEncoding(c.Traces.Encoding); encErr != nil {
+		err = multierr.Append(err, fmt.Errorf("traces.%w", encErr))
+	}
+
+	if compErr := validateCompression(c.Compression); compErr != nil {
+		err = multierr.Append(err, compErr)
+	}
+
+	return err
 }

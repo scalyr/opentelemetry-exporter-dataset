@@ -5,6 +5,7 @@ package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -20,25 +21,26 @@ const (
 	typeError = `target arg must be of type string, []any, map[string]any, pcommon.Map, pcommon.Slice, pcommon.Value (of type String, Map, Slice) or a supported slice type from the plog, pmetric or ptrace packages`
 )
 
-type LenArguments[K any] struct {
+type lenArguments[K any] struct {
 	Target ottl.Getter[K]
 }
 
+// NewLenFactory returns a factory for the Len OTTL function.
+// See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/pkg/ottl/ottlfuncs/README.md#len
 func NewLenFactory[K any]() ottl.Factory[K] {
-	return ottl.NewFactory("Len", &LenArguments[K]{}, createLenFunction[K])
+	return ottl.NewFactory("Len", &lenArguments[K]{}, createLenFunction[K])
 }
 
 func createLenFunction[K any](_ ottl.FunctionContext, oArgs ottl.Arguments) (ottl.ExprFunc[K], error) {
-	args, ok := oArgs.(*LenArguments[K])
+	args, ok := oArgs.(*lenArguments[K])
 
 	if !ok {
-		return nil, fmt.Errorf("LenFactory args must be of type *LenArguments[K]")
+		return nil, errors.New("LenFactory args must be of type *lenArguments[K]")
 	}
 
 	return computeLen(args.Target), nil
 }
 
-// nolint:exhaustive
 func computeLen[K any](target ottl.Getter[K]) ottl.ExprFunc[K] {
 	return func(ctx context.Context, tCtx K) (any, error) {
 		val, err := target.Get(ctx, tCtx)
@@ -56,7 +58,7 @@ func computeLen[K any](target ottl.Getter[K]) ottl.ExprFunc[K] {
 			case pcommon.ValueTypeMap:
 				return int64(valType.Map().Len()), nil
 			}
-			return nil, fmt.Errorf(typeError)
+			return nil, fmt.Errorf("Len: unsupported target type %T. %s", val, typeError)
 		case pcommon.Map:
 			return int64(valType.Len()), nil
 		case pcommon.Slice:
@@ -106,6 +108,6 @@ func computeLen[K any](target ottl.Getter[K]) ottl.ExprFunc[K] {
 			return int64(v.Len()), nil
 		}
 
-		return nil, fmt.Errorf(typeError)
+		return nil, fmt.Errorf("Len: unsupported target type %T. %s", val, typeError)
 	}
 }

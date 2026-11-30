@@ -21,6 +21,13 @@ func NewResourceBuilder(rac ResourceAttributesConfig) *ResourceBuilder {
 	}
 }
 
+// SetAzureResourceGroupName sets provided value as "azure.resource_group.name" attribute.
+func (rb *ResourceBuilder) SetAzureResourceGroupName(val string) {
+	if rb.config.AzureResourceGroupName.Enabled {
+		rb.res.Attributes().PutStr("azure.resource_group.name", val)
+	}
+}
+
 // SetAzureResourcegroupName sets provided value as "azure.resourcegroup.name" attribute.
 func (rb *ResourceBuilder) SetAzureResourcegroupName(val string) {
 	if rb.config.AzureResourcegroupName.Enabled {
@@ -53,6 +60,13 @@ func (rb *ResourceBuilder) SetAzureVMSize(val string) {
 func (rb *ResourceBuilder) SetCloudAccountID(val string) {
 	if rb.config.CloudAccountID.Enabled {
 		rb.res.Attributes().PutStr("cloud.account.id", val)
+	}
+}
+
+// SetCloudAvailabilityZone sets provided value as "cloud.availability_zone" attribute.
+func (rb *ResourceBuilder) SetCloudAvailabilityZone(val string) {
+	if rb.config.CloudAvailabilityZone.Enabled {
+		rb.res.Attributes().PutStr("cloud.availability_zone", val)
 	}
 }
 

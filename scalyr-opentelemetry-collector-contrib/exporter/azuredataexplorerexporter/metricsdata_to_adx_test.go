@@ -4,14 +4,16 @@
 package azuredataexplorerexporter // import "github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuredataexplorerexporter"
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"testing"
 	"time"
 
+	jsoniter "github.com/json-iterator/go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.uber.org/zap"
@@ -23,13 +25,17 @@ const (
 )
 
 // The timestamps used for the tests
-var tsUnix = time.Unix(time.Now().Unix(), time.Now().UnixNano())
-var ts = pcommon.NewTimestampFromTime(tsUnix)
-var tstr = ts.AsTime().Format(time.RFC3339Nano)
+var (
+	tsUnix = time.Unix(time.Now().Unix(), time.Now().UnixNano())
+	ts     = pcommon.NewTimestampFromTime(tsUnix)
+	tstr   = ts.AsTime().Format(time.RFC3339Nano)
+)
 
 // the histogram values and distribution for the tests
-var distributionBounds = []float64{1, 2, 4}
-var distributionCounts = []uint64{4, 2, 3, 5}
+var (
+	distributionBounds = []float64{1, 2, 4}
+	distributionCounts = []uint64{4, 2, 3, 5}
+)
 
 func Test_rawMetricsToAdxMetrics(t *testing.T) {
 	t.Parallel()
@@ -47,14 +53,14 @@ func Test_rawMetricsToAdxMetrics(t *testing.T) {
 		name               string                                                                    // name of the test
 		metricsDataFn      func(metricType pmetric.MetricType, ts pcommon.Timestamp) pmetric.Metrics // function that generates the metric
 		metricDataType     pmetric.MetricType
-		expectedAdxMetrics []*AdxMetric // expected results
+		expectedAdxMetrics []*adxMetric // expected results
 	}{
 		{
 			//
 			name:           "metrics_counter_over_time",
 			metricsDataFn:  newMetrics,
 			metricDataType: pmetric.MetricTypeSum,
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "page_faults",
@@ -71,7 +77,7 @@ func Test_rawMetricsToAdxMetrics(t *testing.T) {
 			name:           "metrics_simple_histogram_with_value",
 			metricsDataFn:  newMetrics,
 			metricDataType: pmetric.MetricTypeHistogram,
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "http.server.duration_sum",
@@ -149,14 +155,14 @@ func Test_rawMetricsToAdxMetrics(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			metrics := tt.metricsDataFn(tt.metricDataType, ts)
-			actualMetrics := rawMetricsToAdxMetrics(context.Background(), metrics, zap.NewNop())
+			actualMetrics := rawMetricsToAdxMetrics(t.Context(), metrics, zap.NewNop())
 			encoder := json.NewEncoder(io.Discard)
 			for i, expectedMetric := range tt.expectedAdxMetrics {
 				assert.Equal(t, expectedMetric.Timestamp, actualMetrics[i].Timestamp)
 				// Metric assertions
 				assert.Equal(t, expectedMetric.MetricName, actualMetrics[i].MetricName)
 				assert.Equal(t, expectedMetric.MetricType, actualMetrics[i].MetricType)
-				assert.Equal(t, expectedMetric.MetricValue, actualMetrics[i].MetricValue, fmt.Sprintf("Mismatch for value for test %s", tt.name))
+				assert.Equalf(t, expectedMetric.MetricValue, actualMetrics[i].MetricValue, "Mismatch for value for test %s", tt.name)
 				assert.Equal(t, expectedMetric.MetricDescription, actualMetrics[i].MetricDescription)
 				assert.Equal(t, expectedMetric.MetricUnit, actualMetrics[i].MetricUnit)
 				assert.Equal(t, expectedMetric.MetricAttributes, actualMetrics[i].MetricAttributes)
@@ -169,7 +175,6 @@ func Test_rawMetricsToAdxMetrics(t *testing.T) {
 			}
 		})
 	}
-
 }
 
 func Test_mapToAdxMetric(t *testing.T) {
@@ -184,7 +189,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 		name               string                  // name of the test
 		resourceFn         func() pcommon.Resource // function that generates the resources
 		metricDataFn       func() pmetric.Metric   // function that generates the metric
-		expectedAdxMetrics []*AdxMetric            // expected results
+		expectedAdxMetrics []*adxMetric            // expected results
 		configFn           func() *Config          // the config to apply
 	}{
 		{
@@ -204,7 +209,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 				return createDefaultConfig().(*Config)
 			},
 
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "page_faults",
@@ -234,7 +239,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 				return createDefaultConfig().(*Config)
 			},
 
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "page_faults",
@@ -283,7 +288,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 				return createDefaultConfig().(*Config)
 			},
 
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "http.server.duration_sum",
@@ -357,6 +362,214 @@ func Test_mapToAdxMetric(t *testing.T) {
 			},
 		},
 		{
+			name:       "histogram_with_min_max",
+			resourceFn: newDummyResource,
+			metricDataFn: func() pmetric.Metric {
+				histogram := pmetric.NewMetric()
+				histogram.SetName("http.server.duration")
+				histogram.SetUnit("milliseconds")
+				histogram.SetDescription("measures the duration of the inbound HTTP request")
+				histogram.SetEmptyHistogram()
+				histogramPt := histogram.Histogram().DataPoints().AppendEmpty()
+				histogramPt.ExplicitBounds().FromRaw(distributionBounds)
+				histogramPt.BucketCounts().FromRaw(distributionCounts)
+				histogramPt.SetSum(23)
+				histogramPt.SetCount(7)
+				histogramPt.SetMin(1.5)
+				histogramPt.SetMax(10.2)
+				histogramPt.SetTimestamp(pcommon.NewTimestampFromTime(tsUnix))
+				return histogram
+			},
+			configFn: func() *Config {
+				return createDefaultConfig().(*Config)
+			},
+
+			expectedAdxMetrics: []*adxMetric{
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_sum",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  fmt.Sprintf("%s%s", "measures the duration of the inbound HTTP request", sumdescription),
+					MetricValue:        23,
+					Host:               testhost,
+					MetricAttributes:   mmap,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_count",
+					MetricType:         "Histogram",
+					MetricDescription:  fmt.Sprintf("%s%s", "measures the duration of the inbound HTTP request", countdescription),
+					MetricValue:        7,
+					MetricUnit:         "milliseconds",
+					MetricAttributes:   mmap,
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_min",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  fmt.Sprintf("%s%s", "measures the duration of the inbound HTTP request", mindescription),
+					MetricValue:        1.5,
+					MetricAttributes:   mmap,
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_max",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  fmt.Sprintf("%s%s", "measures the duration of the inbound HTTP request", maxdescription),
+					MetricValue:        10.2,
+					MetricAttributes:   mmap,
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				// The list of buckets
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        4,
+					MetricAttributes:   newMapFromAttr(`{"le":"1"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        6,
+					MetricAttributes:   newMapFromAttr(`{"le":"2"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        9,
+					MetricAttributes:   newMapFromAttr(`{"le":"4"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        14,
+					MetricAttributes:   newMapFromAttr(`{"le":"+Inf"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+			},
+		},
+		{
+			name:       "histogram_without_min_max",
+			resourceFn: newDummyResource,
+			metricDataFn: func() pmetric.Metric {
+				histogram := pmetric.NewMetric()
+				histogram.SetName("http.server.duration")
+				histogram.SetUnit("milliseconds")
+				histogram.SetDescription("measures the duration of the inbound HTTP request")
+				histogram.SetEmptyHistogram()
+				histogramPt := histogram.Histogram().DataPoints().AppendEmpty()
+				histogramPt.ExplicitBounds().FromRaw(distributionBounds)
+				histogramPt.BucketCounts().FromRaw(distributionCounts)
+				histogramPt.SetSum(23)
+				histogramPt.SetCount(7)
+				// Explicitly NOT setting Min/Max
+				histogramPt.SetTimestamp(pcommon.NewTimestampFromTime(tsUnix))
+				return histogram
+			},
+			configFn: func() *Config {
+				return createDefaultConfig().(*Config)
+			},
+
+			expectedAdxMetrics: []*adxMetric{
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_sum",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  fmt.Sprintf("%s%s", "measures the duration of the inbound HTTP request", sumdescription),
+					MetricValue:        23,
+					Host:               testhost,
+					MetricAttributes:   mmap,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_count",
+					MetricType:         "Histogram",
+					MetricDescription:  fmt.Sprintf("%s%s", "measures the duration of the inbound HTTP request", countdescription),
+					MetricValue:        7,
+					MetricUnit:         "milliseconds",
+					MetricAttributes:   mmap,
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				// No _min or _max rows since HasMin()/HasMax() are false
+				// The list of buckets
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        4,
+					MetricAttributes:   newMapFromAttr(`{"le":"1"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        6,
+					MetricAttributes:   newMapFromAttr(`{"le":"2"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        9,
+					MetricAttributes:   newMapFromAttr(`{"le":"4"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+				{
+					Timestamp:          tstr,
+					MetricName:         "http.server.duration_bucket",
+					MetricType:         "Histogram",
+					MetricUnit:         "milliseconds",
+					MetricDescription:  "measures the duration of the inbound HTTP request",
+					MetricValue:        14,
+					MetricAttributes:   newMapFromAttr(`{"le":"+Inf"}`),
+					Host:               testhost,
+					ResourceAttributes: rmap,
+				},
+			},
+		},
+		{
 			name:       "nil_gauge_value",
 			resourceFn: newDummyResource,
 			metricDataFn: func() pmetric.Metric {
@@ -388,7 +601,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 			configFn: func() *Config {
 				return createDefaultConfig().(*Config)
 			},
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "cpu.frequency",
@@ -419,7 +632,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 			configFn: func() *Config {
 				return createDefaultConfig().(*Config)
 			},
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "cpu.frequency",
@@ -455,7 +668,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 				qt2.SetValue(45)
 				return summary
 			},
-			expectedAdxMetrics: []*AdxMetric{
+			expectedAdxMetrics: []*adxMetric{
 				{
 					Timestamp:          tstr,
 					MetricName:         "http.server.duration_sum",
@@ -556,7 +769,7 @@ func Test_mapToAdxMetric(t *testing.T) {
 				// Metric assertions
 				assert.Equal(t, expectedMetric.MetricName, actualMetrics[i].MetricName)
 				assert.Equal(t, expectedMetric.MetricType, actualMetrics[i].MetricType)
-				assert.Equal(t, expectedMetric.MetricValue, actualMetrics[i].MetricValue, fmt.Sprintf("Mismatch for value for test %s", tt.name))
+				assert.Equalf(t, expectedMetric.MetricValue, actualMetrics[i].MetricValue, "Mismatch for value for test %s", tt.name)
 				assert.Equal(t, expectedMetric.MetricDescription, actualMetrics[i].MetricDescription)
 				assert.Equal(t, expectedMetric.MetricUnit, actualMetrics[i].MetricUnit)
 				assert.Equal(t, expectedMetric.MetricAttributes, actualMetrics[i].MetricAttributes)
@@ -625,4 +838,192 @@ func newMetrics(metricType pmetric.MetricType, ts pcommon.Timestamp) pmetric.Met
 		histogramPt.SetTimestamp(pcommon.NewTimestampFromTime(ts.AsTime()))
 	}
 	return metrics
+}
+
+func Test_extractExemplars(t *testing.T) {
+	t.Parallel()
+
+	// no exemplars -> nil
+	emptyDp := pmetric.NewNumberDataPoint()
+	assert.Nil(t, extractExemplars(emptyDp.Exemplars()))
+
+	dp := pmetric.NewNumberDataPoint()
+	ex := dp.Exemplars().AppendEmpty()
+	ex.SetDoubleValue(2820)
+	ex.SetTimestamp(ts)
+	ex.SetTraceID(pcommon.TraceID([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}))
+	ex.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 2}))
+	ex.FilteredAttributes().PutStr("http.route", "/api/checkout")
+
+	got := extractExemplars(dp.Exemplars())
+	assert.Len(t, got, 1)
+	assert.InDelta(t, 2820.0, got[0]["value"], 0.001)
+	assert.Equal(t, tstr, got[0]["timestamp"])
+	assert.Equal(t, "00000000000000000000000000000001", got[0]["trace_id"])
+	assert.Equal(t, "0000000000000002", got[0]["span_id"])
+	assert.Equal(t, map[string]any{"http.route": "/api/checkout"}, got[0]["attributes"])
+
+	// int-valued exemplar
+	intDp := pmetric.NewNumberDataPoint()
+	iex := intDp.Exemplars().AppendEmpty()
+	iex.SetIntValue(42)
+	iex.SetTimestamp(ts)
+	gotInt := extractExemplars(intDp.Exemplars())
+	assert.Len(t, gotInt, 1)
+	assert.Equal(t, int64(42), gotInt[0]["value"])
+}
+
+// Integer exemplars must not be widened to float64, which would silently lose
+// precision above 2^53.
+func Test_extractExemplars_int64Precision(t *testing.T) {
+	t.Parallel()
+
+	const beyondFloat64Mantissa = int64(9007199254740993) // 2^53 + 1
+	dp := pmetric.NewNumberDataPoint()
+	ex := dp.Exemplars().AppendEmpty()
+	ex.SetIntValue(beyondFloat64Mantissa)
+	ex.SetTimestamp(ts)
+
+	got := extractExemplars(dp.Exemplars())
+	assert.Len(t, got, 1)
+	assert.Equal(t, beyondFloat64Mantissa, got[0]["value"])
+
+	encoded, err := jsoniter.MarshalToString(got[0])
+	require.NoError(t, err)
+	assert.Contains(t, encoded, "9007199254740993")
+}
+
+// A non-finite exemplar value or attribute must not fail serialization of the whole
+// metric row, since that would silently drop an otherwise valid metric.
+func Test_extractExemplars_nonFiniteValuesAreSerializable(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		value    float64
+		expected string
+	}{
+		{"nan", math.NaN(), "NaN"},
+		{"positive infinity", math.Inf(1), "Infinity"},
+		{"negative infinity", math.Inf(-1), "-Infinity"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dp := pmetric.NewNumberDataPoint()
+			ex := dp.Exemplars().AppendEmpty()
+			ex.SetDoubleValue(tt.value)
+			ex.SetTimestamp(ts)
+			ex.FilteredAttributes().PutDouble("bad.attribute", tt.value)
+
+			got := extractExemplars(dp.Exemplars())
+			assert.Len(t, got, 1)
+			assert.Equal(t, tt.expected, got[0]["value"])
+			assert.Equal(t, tt.expected, got[0]["attributes"].(map[string]any)["bad.attribute"])
+
+			// The whole row must still serialize; previously this returned an error
+			// and the metric was dropped.
+			adxMetrics := mapToAdxMetric(newDummyResource(), newSumWithExemplar(tt.value), map[string]any{}, zap.NewNop())
+			require.Len(t, adxMetrics, 1)
+			encoded, err := jsoniter.MarshalToString(adxMetrics[0])
+			require.NoError(t, err)
+			assert.Contains(t, encoded, tt.expected)
+		})
+	}
+}
+
+// An exemplar with no recorded value omits the value key rather than reporting a synthetic 0.
+func Test_extractExemplars_emptyValueType(t *testing.T) {
+	t.Parallel()
+
+	dp := pmetric.NewNumberDataPoint()
+	ex := dp.Exemplars().AppendEmpty()
+	ex.SetTimestamp(ts)
+	require.Equal(t, pmetric.ExemplarValueTypeEmpty, ex.ValueType())
+
+	got := extractExemplars(dp.Exemplars())
+	assert.Len(t, got, 1)
+	assert.NotContains(t, got[0], "value")
+}
+
+func newSumWithExemplar(value float64) pmetric.Metric {
+	m := pmetric.NewMetric()
+	m.SetName("http.server.duration")
+	m.SetEmptySum()
+	dp := m.Sum().DataPoints().AppendEmpty()
+	dp.SetDoubleValue(1)
+	dp.SetTimestamp(ts)
+	ex := dp.Exemplars().AppendEmpty()
+	ex.SetDoubleValue(value)
+	ex.SetTimestamp(ts)
+	return m
+}
+
+func Test_mapToAdxMetric_exemplars(t *testing.T) {
+	t.Parallel()
+
+	res := newDummyResource()
+	emptyscopemap := map[string]any{"scope.name": "", "scope.version": ""}
+
+	// A Sum data point carrying one exemplar.
+	newSum := func() pmetric.Metric {
+		m := pmetric.NewMetric()
+		m.SetName("http.server.duration")
+		m.SetEmptySum()
+		dp := m.Sum().DataPoints().AppendEmpty()
+		dp.SetDoubleValue(2820)
+		dp.SetTimestamp(ts)
+		ex := dp.Exemplars().AppendEmpty()
+		ex.SetDoubleValue(2820)
+		ex.SetTimestamp(ts)
+		ex.SetTraceID(pcommon.TraceID([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}))
+		ex.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 2}))
+		return m
+	}
+
+	sum := mapToAdxMetric(res, newSum(), emptyscopemap, zap.NewNop())
+	assert.Len(t, sum, 1)
+	assert.Len(t, sum[0].Exemplars, 1)
+	assert.Equal(t, "00000000000000000000000000000001", sum[0].Exemplars[0]["trace_id"])
+	assert.Equal(t, "0000000000000002", sum[0].Exemplars[0]["span_id"])
+
+	// Without exemplars the Exemplars key is absent from the payload, keeping it
+	// identical to the pre-exemplar format.
+	noExemplars := newSum()
+	noExemplars.Sum().DataPoints().At(0).Exemplars().RemoveIf(func(pmetric.Exemplar) bool { return true })
+	plain := mapToAdxMetric(res, noExemplars, emptyscopemap, zap.NewNop())
+	payload, err := jsoniter.MarshalToString(plain[0])
+	require.NoError(t, err)
+	assert.NotContains(t, payload, "Exemplars")
+
+	// Histogram: exemplars attach to the representative _count row only.
+	newHist := func() pmetric.Metric {
+		m := pmetric.NewMetric()
+		m.SetName("http.server.duration")
+		m.SetEmptyHistogram()
+		dp := m.Histogram().DataPoints().AppendEmpty()
+		dp.ExplicitBounds().FromRaw(distributionBounds)
+		dp.BucketCounts().FromRaw(distributionCounts)
+		dp.SetSum(23)
+		dp.SetCount(14)
+		dp.SetMin(1)
+		dp.SetMax(9)
+		dp.SetTimestamp(ts)
+		ex := dp.Exemplars().AppendEmpty()
+		ex.SetDoubleValue(2820)
+		ex.SetTimestamp(ts)
+		ex.SetTraceID(pcommon.TraceID([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}))
+		return m
+	}
+	hist := mapToAdxMetric(res, newHist(), emptyscopemap, zap.NewNop())
+	var countRows, exemplarRows int
+	for _, m := range hist {
+		if m.MetricName == "http.server.duration_count" {
+			countRows++
+			assert.Len(t, m.Exemplars, 1, "exemplars should be on the _count row")
+		} else {
+			assert.Nil(t, m.Exemplars, "exemplars should not be on %s", m.MetricName)
+		}
+		exemplarRows += len(m.Exemplars)
+	}
+	assert.Equal(t, 1, countRows)
+	assert.Equal(t, 1, exemplarRows, "exemplars must appear exactly once per histogram point")
 }

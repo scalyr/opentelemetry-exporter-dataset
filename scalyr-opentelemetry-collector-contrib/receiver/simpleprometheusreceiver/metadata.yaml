@@ -1,4 +1,9 @@
+display_name: Simple Prometheus Receiver
 type: prometheus_simple
+
+description: |
+  This receiver provides a simple configuration interface to configure the
+  prometheus receiver to scrape metrics from a single target.
 
 status:
   class: receiver
@@ -6,7 +11,8 @@ status:
     beta: [metrics]
   distributions: [contrib]
   codeowners:
-    active: [fatsheep9146]
+    active: [s3onghyun]
+    emeritus: [fatsheep9146]
 
 tests:
   config:

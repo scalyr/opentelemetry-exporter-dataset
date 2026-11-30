@@ -3,19 +3,222 @@
 package metadata
 
 import (
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/filter"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/strmatch"
 )
 
+const (
+	AggregationStrategySum = "sum"
+	AggregationStrategyAvg = "avg"
+	AggregationStrategyMin = "min"
+	AggregationStrategyMax = "max"
+)
+
+// dataPointKey hashes dp's attributes and timestamps for O(1) dedup lookup.
+func dataPointKey(dp pmetric.NumberDataPoint) uint64 {
+	return xhash.Hash64(
+		xhash.WithMap(dp.Attributes()),
+		xhash.WithUint64(uint64(dp.StartTimestamp())),
+		xhash.WithUint64(uint64(dp.Timestamp())),
+	)
+}
+
+var MetricsInfo = metricsInfo{
+	SnowflakeBillingCloudServiceTotal: metricInfo{
+		Name:       "snowflake.billing.cloud_service.total",
+		Attributes: []string{"service_type"},
+	},
+	SnowflakeBillingTotalCreditTotal: metricInfo{
+		Name:       "snowflake.billing.total_credit.total",
+		Attributes: []string{"service_type"},
+	},
+	SnowflakeBillingVirtualWarehouseTotal: metricInfo{
+		Name:       "snowflake.billing.virtual_warehouse.total",
+		Attributes: []string{"service_type"},
+	},
+	SnowflakeBillingWarehouseCloudServiceTotal: metricInfo{
+		Name:       "snowflake.billing.warehouse.cloud_service.total",
+		Attributes: []string{"warehouse_name"},
+	},
+	SnowflakeBillingWarehouseTotalCreditTotal: metricInfo{
+		Name:       "snowflake.billing.warehouse.total_credit.total",
+		Attributes: []string{"warehouse_name"},
+	},
+	SnowflakeBillingWarehouseVirtualWarehouseTotal: metricInfo{
+		Name:       "snowflake.billing.warehouse.virtual_warehouse.total",
+		Attributes: []string{"warehouse_name"},
+	},
+	SnowflakeDatabaseBytesScannedAvg: metricInfo{
+		Name:       "snowflake.database.bytes_scanned.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeDatabaseQueryCount: metricInfo{
+		Name:       "snowflake.database.query.count",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeLoginsTotal: metricInfo{
+		Name:       "snowflake.logins.total",
+		Attributes: []string{"error_message", "reported_client_type", "is_success"},
+	},
+	SnowflakePipeCreditsUsedTotal: metricInfo{
+		Name:       "snowflake.pipe.credits_used.total",
+		Attributes: []string{"pipe_name"},
+	},
+	SnowflakeQueryBlocked: metricInfo{
+		Name:       "snowflake.query.blocked",
+		Attributes: []string{"warehouse_name"},
+	},
+	SnowflakeQueryBytesDeletedAvg: metricInfo{
+		Name:       "snowflake.query.bytes_deleted.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryBytesSpilledLocalAvg: metricInfo{
+		Name:       "snowflake.query.bytes_spilled.local.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryBytesSpilledRemoteAvg: metricInfo{
+		Name:       "snowflake.query.bytes_spilled.remote.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryBytesWrittenAvg: metricInfo{
+		Name:       "snowflake.query.bytes_written.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryCompilationTimeAvg: metricInfo{
+		Name:       "snowflake.query.compilation_time.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryDataScannedCacheAvg: metricInfo{
+		Name:       "snowflake.query.data_scanned_cache.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryExecuted: metricInfo{
+		Name:       "snowflake.query.executed",
+		Attributes: []string{"warehouse_name"},
+	},
+	SnowflakeQueryExecutionTimeAvg: metricInfo{
+		Name:       "snowflake.query.execution_time.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryPartitionsScannedAvg: metricInfo{
+		Name:       "snowflake.query.partitions_scanned.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueryQueuedOverload: metricInfo{
+		Name:       "snowflake.query.queued_overload",
+		Attributes: []string{"warehouse_name"},
+	},
+	SnowflakeQueryQueuedProvision: metricInfo{
+		Name:       "snowflake.query.queued_provision",
+		Attributes: []string{"warehouse_name"},
+	},
+	SnowflakeQueuedOverloadTimeAvg: metricInfo{
+		Name:       "snowflake.queued_overload_time.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueuedProvisioningTimeAvg: metricInfo{
+		Name:       "snowflake.queued_provisioning_time.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeQueuedRepairTimeAvg: metricInfo{
+		Name:       "snowflake.queued_repair_time.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeRowsDeletedAvg: metricInfo{
+		Name:       "snowflake.rows_deleted.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeRowsInsertedAvg: metricInfo{
+		Name:       "snowflake.rows_inserted.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeRowsProducedAvg: metricInfo{
+		Name:       "snowflake.rows_produced.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeRowsUnloadedAvg: metricInfo{
+		Name:       "snowflake.rows_unloaded.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeRowsUpdatedAvg: metricInfo{
+		Name:       "snowflake.rows_updated.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+	SnowflakeSessionIDCount: metricInfo{
+		Name:       "snowflake.session_id.count",
+		Attributes: []string{"user_name"},
+	},
+	SnowflakeStorageFailsafeBytesTotal: metricInfo{
+		Name: "snowflake.storage.failsafe_bytes.total",
+	},
+	SnowflakeStorageStageBytesTotal: metricInfo{
+		Name: "snowflake.storage.stage_bytes.total",
+	},
+	SnowflakeStorageStorageBytesTotal: metricInfo{
+		Name: "snowflake.storage.storage_bytes.total",
+	},
+	SnowflakeTotalElapsedTimeAvg: metricInfo{
+		Name:       "snowflake.total_elapsed_time.avg",
+		Attributes: []string{"schema_name", "execution_status", "error_message", "query_type", "warehouse_name", "database_name", "warehouse_size"},
+	},
+}
+
+type metricsInfo struct {
+	SnowflakeBillingCloudServiceTotal              metricInfo
+	SnowflakeBillingTotalCreditTotal               metricInfo
+	SnowflakeBillingVirtualWarehouseTotal          metricInfo
+	SnowflakeBillingWarehouseCloudServiceTotal     metricInfo
+	SnowflakeBillingWarehouseTotalCreditTotal      metricInfo
+	SnowflakeBillingWarehouseVirtualWarehouseTotal metricInfo
+	SnowflakeDatabaseBytesScannedAvg               metricInfo
+	SnowflakeDatabaseQueryCount                    metricInfo
+	SnowflakeLoginsTotal                           metricInfo
+	SnowflakePipeCreditsUsedTotal                  metricInfo
+	SnowflakeQueryBlocked                          metricInfo
+	SnowflakeQueryBytesDeletedAvg                  metricInfo
+	SnowflakeQueryBytesSpilledLocalAvg             metricInfo
+	SnowflakeQueryBytesSpilledRemoteAvg            metricInfo
+	SnowflakeQueryBytesWrittenAvg                  metricInfo
+	SnowflakeQueryCompilationTimeAvg               metricInfo
+	SnowflakeQueryDataScannedCacheAvg              metricInfo
+	SnowflakeQueryExecuted                         metricInfo
+	SnowflakeQueryExecutionTimeAvg                 metricInfo
+	SnowflakeQueryPartitionsScannedAvg             metricInfo
+	SnowflakeQueryQueuedOverload                   metricInfo
+	SnowflakeQueryQueuedProvision                  metricInfo
+	SnowflakeQueuedOverloadTimeAvg                 metricInfo
+	SnowflakeQueuedProvisioningTimeAvg             metricInfo
+	SnowflakeQueuedRepairTimeAvg                   metricInfo
+	SnowflakeRowsDeletedAvg                        metricInfo
+	SnowflakeRowsInsertedAvg                       metricInfo
+	SnowflakeRowsProducedAvg                       metricInfo
+	SnowflakeRowsUnloadedAvg                       metricInfo
+	SnowflakeRowsUpdatedAvg                        metricInfo
+	SnowflakeSessionIDCount                        metricInfo
+	SnowflakeStorageFailsafeBytesTotal             metricInfo
+	SnowflakeStorageStageBytesTotal                metricInfo
+	SnowflakeStorageStorageBytesTotal              metricInfo
+	SnowflakeTotalElapsedTimeAvg                   metricInfo
+}
+
+type metricInfo struct {
+	Name       string
+	Attributes []string
+}
+
 type metricSnowflakeBillingCloudServiceTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                // data buffer for generated metric.
+	config        SnowflakeBillingCloudServiceTotalMetricConfig // metric config provided by user.
+	capacity      int                                           // max observed number of data points added to the metric.
+	aggDataPoints []float64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.billing.cloud_service.total metric with initial data.
@@ -25,17 +228,49 @@ func (m *metricSnowflakeBillingCloudServiceTotal) init() {
 	m.data.SetUnit("{credits}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeBillingCloudServiceTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, serviceTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeBillingCloudServiceTotalMetricAttributeKeyServiceType) {
+		dp.Attributes().PutStr("service_type", serviceTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("service_type", serviceTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -48,14 +283,20 @@ func (m *metricSnowflakeBillingCloudServiceTotal) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeBillingCloudServiceTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeBillingCloudServiceTotal(cfg MetricConfig) metricSnowflakeBillingCloudServiceTotal {
+func newMetricSnowflakeBillingCloudServiceTotal(cfg SnowflakeBillingCloudServiceTotalMetricConfig) metricSnowflakeBillingCloudServiceTotal {
 	m := metricSnowflakeBillingCloudServiceTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -64,9 +305,11 @@ func newMetricSnowflakeBillingCloudServiceTotal(cfg MetricConfig) metricSnowflak
 }
 
 type metricSnowflakeBillingTotalCreditTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        SnowflakeBillingTotalCreditTotalMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []float64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.billing.total_credit.total metric with initial data.
@@ -76,17 +319,49 @@ func (m *metricSnowflakeBillingTotalCreditTotal) init() {
 	m.data.SetUnit("{credits}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeBillingTotalCreditTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, serviceTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeBillingTotalCreditTotalMetricAttributeKeyServiceType) {
+		dp.Attributes().PutStr("service_type", serviceTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("service_type", serviceTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -99,14 +374,20 @@ func (m *metricSnowflakeBillingTotalCreditTotal) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeBillingTotalCreditTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeBillingTotalCreditTotal(cfg MetricConfig) metricSnowflakeBillingTotalCreditTotal {
+func newMetricSnowflakeBillingTotalCreditTotal(cfg SnowflakeBillingTotalCreditTotalMetricConfig) metricSnowflakeBillingTotalCreditTotal {
 	m := metricSnowflakeBillingTotalCreditTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -115,9 +396,11 @@ func newMetricSnowflakeBillingTotalCreditTotal(cfg MetricConfig) metricSnowflake
 }
 
 type metricSnowflakeBillingVirtualWarehouseTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                    // data buffer for generated metric.
+	config        SnowflakeBillingVirtualWarehouseTotalMetricConfig // metric config provided by user.
+	capacity      int                                               // max observed number of data points added to the metric.
+	aggDataPoints []float64                                         // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                    // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.billing.virtual_warehouse.total metric with initial data.
@@ -127,17 +410,49 @@ func (m *metricSnowflakeBillingVirtualWarehouseTotal) init() {
 	m.data.SetUnit("{credits}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeBillingVirtualWarehouseTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, serviceTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeBillingVirtualWarehouseTotalMetricAttributeKeyServiceType) {
+		dp.Attributes().PutStr("service_type", serviceTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("service_type", serviceTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -150,14 +465,20 @@ func (m *metricSnowflakeBillingVirtualWarehouseTotal) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeBillingVirtualWarehouseTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeBillingVirtualWarehouseTotal(cfg MetricConfig) metricSnowflakeBillingVirtualWarehouseTotal {
+func newMetricSnowflakeBillingVirtualWarehouseTotal(cfg SnowflakeBillingVirtualWarehouseTotalMetricConfig) metricSnowflakeBillingVirtualWarehouseTotal {
 	m := metricSnowflakeBillingVirtualWarehouseTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -166,9 +487,11 @@ func newMetricSnowflakeBillingVirtualWarehouseTotal(cfg MetricConfig) metricSnow
 }
 
 type metricSnowflakeBillingWarehouseCloudServiceTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                         // data buffer for generated metric.
+	config        SnowflakeBillingWarehouseCloudServiceTotalMetricConfig // metric config provided by user.
+	capacity      int                                                    // max observed number of data points added to the metric.
+	aggDataPoints []float64                                              // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                         // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.billing.warehouse.cloud_service.total metric with initial data.
@@ -178,17 +501,49 @@ func (m *metricSnowflakeBillingWarehouseCloudServiceTotal) init() {
 	m.data.SetUnit("{credits}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeBillingWarehouseCloudServiceTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, warehouseNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeBillingWarehouseCloudServiceTotalMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -201,14 +556,20 @@ func (m *metricSnowflakeBillingWarehouseCloudServiceTotal) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeBillingWarehouseCloudServiceTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeBillingWarehouseCloudServiceTotal(cfg MetricConfig) metricSnowflakeBillingWarehouseCloudServiceTotal {
+func newMetricSnowflakeBillingWarehouseCloudServiceTotal(cfg SnowflakeBillingWarehouseCloudServiceTotalMetricConfig) metricSnowflakeBillingWarehouseCloudServiceTotal {
 	m := metricSnowflakeBillingWarehouseCloudServiceTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -217,9 +578,11 @@ func newMetricSnowflakeBillingWarehouseCloudServiceTotal(cfg MetricConfig) metri
 }
 
 type metricSnowflakeBillingWarehouseTotalCreditTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                        // data buffer for generated metric.
+	config        SnowflakeBillingWarehouseTotalCreditTotalMetricConfig // metric config provided by user.
+	capacity      int                                                   // max observed number of data points added to the metric.
+	aggDataPoints []float64                                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.billing.warehouse.total_credit.total metric with initial data.
@@ -229,17 +592,49 @@ func (m *metricSnowflakeBillingWarehouseTotalCreditTotal) init() {
 	m.data.SetUnit("{credits}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeBillingWarehouseTotalCreditTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, warehouseNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeBillingWarehouseTotalCreditTotalMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -252,14 +647,20 @@ func (m *metricSnowflakeBillingWarehouseTotalCreditTotal) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeBillingWarehouseTotalCreditTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeBillingWarehouseTotalCreditTotal(cfg MetricConfig) metricSnowflakeBillingWarehouseTotalCreditTotal {
+func newMetricSnowflakeBillingWarehouseTotalCreditTotal(cfg SnowflakeBillingWarehouseTotalCreditTotalMetricConfig) metricSnowflakeBillingWarehouseTotalCreditTotal {
 	m := metricSnowflakeBillingWarehouseTotalCreditTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -268,9 +669,11 @@ func newMetricSnowflakeBillingWarehouseTotalCreditTotal(cfg MetricConfig) metric
 }
 
 type metricSnowflakeBillingWarehouseVirtualWarehouseTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                             // data buffer for generated metric.
+	config        SnowflakeBillingWarehouseVirtualWarehouseTotalMetricConfig // metric config provided by user.
+	capacity      int                                                        // max observed number of data points added to the metric.
+	aggDataPoints []float64                                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.billing.warehouse.virtual_warehouse.total metric with initial data.
@@ -280,17 +683,49 @@ func (m *metricSnowflakeBillingWarehouseVirtualWarehouseTotal) init() {
 	m.data.SetUnit("{credits}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeBillingWarehouseVirtualWarehouseTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, warehouseNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeBillingWarehouseVirtualWarehouseTotalMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -303,14 +738,20 @@ func (m *metricSnowflakeBillingWarehouseVirtualWarehouseTotal) updateCapacity() 
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeBillingWarehouseVirtualWarehouseTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeBillingWarehouseVirtualWarehouseTotal(cfg MetricConfig) metricSnowflakeBillingWarehouseVirtualWarehouseTotal {
+func newMetricSnowflakeBillingWarehouseVirtualWarehouseTotal(cfg SnowflakeBillingWarehouseVirtualWarehouseTotalMetricConfig) metricSnowflakeBillingWarehouseVirtualWarehouseTotal {
 	m := metricSnowflakeBillingWarehouseVirtualWarehouseTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -319,9 +760,11 @@ func newMetricSnowflakeBillingWarehouseVirtualWarehouseTotal(cfg MetricConfig) m
 }
 
 type metricSnowflakeDatabaseBytesScannedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        SnowflakeDatabaseBytesScannedAvgMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []float64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.database.bytes_scanned.avg metric with initial data.
@@ -331,23 +774,67 @@ func (m *metricSnowflakeDatabaseBytesScannedAvg) init() {
 	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeDatabaseBytesScannedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseBytesScannedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseBytesScannedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseBytesScannedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseBytesScannedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseBytesScannedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseBytesScannedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseBytesScannedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -360,14 +847,20 @@ func (m *metricSnowflakeDatabaseBytesScannedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeDatabaseBytesScannedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeDatabaseBytesScannedAvg(cfg MetricConfig) metricSnowflakeDatabaseBytesScannedAvg {
+func newMetricSnowflakeDatabaseBytesScannedAvg(cfg SnowflakeDatabaseBytesScannedAvgMetricConfig) metricSnowflakeDatabaseBytesScannedAvg {
 	m := metricSnowflakeDatabaseBytesScannedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -376,9 +869,11 @@ func newMetricSnowflakeDatabaseBytesScannedAvg(cfg MetricConfig) metricSnowflake
 }
 
 type metricSnowflakeDatabaseQueryCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                          // data buffer for generated metric.
+	config        SnowflakeDatabaseQueryCountMetricConfig // metric config provided by user.
+	capacity      int                                     // max observed number of data points added to the metric.
+	aggDataPoints []int64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                          // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.database.query.count metric with initial data.
@@ -388,23 +883,67 @@ func (m *metricSnowflakeDatabaseQueryCount) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeDatabaseQueryCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseQueryCountMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseQueryCountMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseQueryCountMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseQueryCountMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseQueryCountMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseQueryCountMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeDatabaseQueryCountMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -417,14 +956,20 @@ func (m *metricSnowflakeDatabaseQueryCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeDatabaseQueryCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeDatabaseQueryCount(cfg MetricConfig) metricSnowflakeDatabaseQueryCount {
+func newMetricSnowflakeDatabaseQueryCount(cfg SnowflakeDatabaseQueryCountMetricConfig) metricSnowflakeDatabaseQueryCount {
 	m := metricSnowflakeDatabaseQueryCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -433,9 +978,11 @@ func newMetricSnowflakeDatabaseQueryCount(cfg MetricConfig) metricSnowflakeDatab
 }
 
 type metricSnowflakeLoginsTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                   // data buffer for generated metric.
+	config        SnowflakeLoginsTotalMetricConfig // metric config provided by user.
+	capacity      int                              // max observed number of data points added to the metric.
+	aggDataPoints []int64                          // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                   // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.logins.total metric with initial data.
@@ -445,19 +992,55 @@ func (m *metricSnowflakeLoginsTotal) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeLoginsTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, errorMessageAttributeValue string, reportedClientTypeAttributeValue string, isSuccessAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeLoginsTotalMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeLoginsTotalMetricAttributeKeyReportedClientType) {
+		dp.Attributes().PutStr("reported_client_type", reportedClientTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeLoginsTotalMetricAttributeKeyIsSuccess) {
+		dp.Attributes().PutStr("is_success", isSuccessAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("reported_client_type", reportedClientTypeAttributeValue)
-	dp.Attributes().PutStr("is_success", isSuccessAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -470,14 +1053,20 @@ func (m *metricSnowflakeLoginsTotal) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeLoginsTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeLoginsTotal(cfg MetricConfig) metricSnowflakeLoginsTotal {
+func newMetricSnowflakeLoginsTotal(cfg SnowflakeLoginsTotalMetricConfig) metricSnowflakeLoginsTotal {
 	m := metricSnowflakeLoginsTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -486,9 +1075,11 @@ func newMetricSnowflakeLoginsTotal(cfg MetricConfig) metricSnowflakeLoginsTotal 
 }
 
 type metricSnowflakePipeCreditsUsedTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                            // data buffer for generated metric.
+	config        SnowflakePipeCreditsUsedTotalMetricConfig // metric config provided by user.
+	capacity      int                                       // max observed number of data points added to the metric.
+	aggDataPoints []float64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                            // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.pipe.credits_used.total metric with initial data.
@@ -498,17 +1089,49 @@ func (m *metricSnowflakePipeCreditsUsedTotal) init() {
 	m.data.SetUnit("{credits}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakePipeCreditsUsedTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, pipeNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakePipeCreditsUsedTotalMetricAttributeKeyPipeName) {
+		dp.Attributes().PutStr("pipe_name", pipeNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("pipe_name", pipeNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -521,14 +1144,20 @@ func (m *metricSnowflakePipeCreditsUsedTotal) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakePipeCreditsUsedTotal) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakePipeCreditsUsedTotal(cfg MetricConfig) metricSnowflakePipeCreditsUsedTotal {
+func newMetricSnowflakePipeCreditsUsedTotal(cfg SnowflakePipeCreditsUsedTotalMetricConfig) metricSnowflakePipeCreditsUsedTotal {
 	m := metricSnowflakePipeCreditsUsedTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -537,9 +1166,11 @@ func newMetricSnowflakePipeCreditsUsedTotal(cfg MetricConfig) metricSnowflakePip
 }
 
 type metricSnowflakeQueryBlocked struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                    // data buffer for generated metric.
+	config        SnowflakeQueryBlockedMetricConfig // metric config provided by user.
+	capacity      int                               // max observed number of data points added to the metric.
+	aggDataPoints []float64                         // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                    // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.blocked metric with initial data.
@@ -549,17 +1180,49 @@ func (m *metricSnowflakeQueryBlocked) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryBlocked) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, warehouseNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBlockedMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -572,14 +1235,20 @@ func (m *metricSnowflakeQueryBlocked) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryBlocked) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryBlocked(cfg MetricConfig) metricSnowflakeQueryBlocked {
+func newMetricSnowflakeQueryBlocked(cfg SnowflakeQueryBlockedMetricConfig) metricSnowflakeQueryBlocked {
 	m := metricSnowflakeQueryBlocked{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -588,9 +1257,11 @@ func newMetricSnowflakeQueryBlocked(cfg MetricConfig) metricSnowflakeQueryBlocke
 }
 
 type metricSnowflakeQueryBytesDeletedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                            // data buffer for generated metric.
+	config        SnowflakeQueryBytesDeletedAvgMetricConfig // metric config provided by user.
+	capacity      int                                       // max observed number of data points added to the metric.
+	aggDataPoints []float64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                            // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.bytes_deleted.avg metric with initial data.
@@ -600,23 +1271,67 @@ func (m *metricSnowflakeQueryBytesDeletedAvg) init() {
 	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryBytesDeletedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesDeletedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesDeletedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesDeletedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesDeletedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesDeletedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesDeletedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesDeletedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -629,14 +1344,20 @@ func (m *metricSnowflakeQueryBytesDeletedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryBytesDeletedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryBytesDeletedAvg(cfg MetricConfig) metricSnowflakeQueryBytesDeletedAvg {
+func newMetricSnowflakeQueryBytesDeletedAvg(cfg SnowflakeQueryBytesDeletedAvgMetricConfig) metricSnowflakeQueryBytesDeletedAvg {
 	m := metricSnowflakeQueryBytesDeletedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -645,35 +1366,81 @@ func newMetricSnowflakeQueryBytesDeletedAvg(cfg MetricConfig) metricSnowflakeQue
 }
 
 type metricSnowflakeQueryBytesSpilledLocalAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                 // data buffer for generated metric.
+	config        SnowflakeQueryBytesSpilledLocalAvgMetricConfig // metric config provided by user.
+	capacity      int                                            // max observed number of data points added to the metric.
+	aggDataPoints []float64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.bytes_spilled.local.avg metric with initial data.
 func (m *metricSnowflakeQueryBytesSpilledLocalAvg) init() {
 	m.data.SetName("snowflake.query.bytes_spilled.local.avg")
-	m.data.SetDescription("Avergae bytes spilled (intermediate results do not fit in memory) by local storage over the last 24 hour window.")
+	m.data.SetDescription("Average bytes spilled (intermediate results do not fit in memory) by local storage over the last 24 hour window.")
 	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryBytesSpilledLocalAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledLocalAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledLocalAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledLocalAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledLocalAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledLocalAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledLocalAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledLocalAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -686,14 +1453,20 @@ func (m *metricSnowflakeQueryBytesSpilledLocalAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryBytesSpilledLocalAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryBytesSpilledLocalAvg(cfg MetricConfig) metricSnowflakeQueryBytesSpilledLocalAvg {
+func newMetricSnowflakeQueryBytesSpilledLocalAvg(cfg SnowflakeQueryBytesSpilledLocalAvgMetricConfig) metricSnowflakeQueryBytesSpilledLocalAvg {
 	m := metricSnowflakeQueryBytesSpilledLocalAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -702,35 +1475,81 @@ func newMetricSnowflakeQueryBytesSpilledLocalAvg(cfg MetricConfig) metricSnowfla
 }
 
 type metricSnowflakeQueryBytesSpilledRemoteAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                  // data buffer for generated metric.
+	config        SnowflakeQueryBytesSpilledRemoteAvgMetricConfig // metric config provided by user.
+	capacity      int                                             // max observed number of data points added to the metric.
+	aggDataPoints []float64                                       // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                  // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.bytes_spilled.remote.avg metric with initial data.
 func (m *metricSnowflakeQueryBytesSpilledRemoteAvg) init() {
 	m.data.SetName("snowflake.query.bytes_spilled.remote.avg")
-	m.data.SetDescription("Avergae bytes spilled (intermediate results do not fit in memory) by remote storage over the last 24 hour window.")
+	m.data.SetDescription("Average bytes spilled (intermediate results do not fit in memory) by remote storage over the last 24 hour window.")
 	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryBytesSpilledRemoteAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledRemoteAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledRemoteAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledRemoteAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledRemoteAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledRemoteAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledRemoteAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesSpilledRemoteAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -743,14 +1562,20 @@ func (m *metricSnowflakeQueryBytesSpilledRemoteAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryBytesSpilledRemoteAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryBytesSpilledRemoteAvg(cfg MetricConfig) metricSnowflakeQueryBytesSpilledRemoteAvg {
+func newMetricSnowflakeQueryBytesSpilledRemoteAvg(cfg SnowflakeQueryBytesSpilledRemoteAvgMetricConfig) metricSnowflakeQueryBytesSpilledRemoteAvg {
 	m := metricSnowflakeQueryBytesSpilledRemoteAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -759,9 +1584,11 @@ func newMetricSnowflakeQueryBytesSpilledRemoteAvg(cfg MetricConfig) metricSnowfl
 }
 
 type metricSnowflakeQueryBytesWrittenAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                            // data buffer for generated metric.
+	config        SnowflakeQueryBytesWrittenAvgMetricConfig // metric config provided by user.
+	capacity      int                                       // max observed number of data points added to the metric.
+	aggDataPoints []float64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                            // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.bytes_written.avg metric with initial data.
@@ -771,23 +1598,67 @@ func (m *metricSnowflakeQueryBytesWrittenAvg) init() {
 	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryBytesWrittenAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesWrittenAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesWrittenAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesWrittenAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesWrittenAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesWrittenAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesWrittenAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryBytesWrittenAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -800,14 +1671,20 @@ func (m *metricSnowflakeQueryBytesWrittenAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryBytesWrittenAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryBytesWrittenAvg(cfg MetricConfig) metricSnowflakeQueryBytesWrittenAvg {
+func newMetricSnowflakeQueryBytesWrittenAvg(cfg SnowflakeQueryBytesWrittenAvgMetricConfig) metricSnowflakeQueryBytesWrittenAvg {
 	m := metricSnowflakeQueryBytesWrittenAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -816,9 +1693,11 @@ func newMetricSnowflakeQueryBytesWrittenAvg(cfg MetricConfig) metricSnowflakeQue
 }
 
 type metricSnowflakeQueryCompilationTimeAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        SnowflakeQueryCompilationTimeAvgMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []float64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.compilation_time.avg metric with initial data.
@@ -828,23 +1707,67 @@ func (m *metricSnowflakeQueryCompilationTimeAvg) init() {
 	m.data.SetUnit("s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryCompilationTimeAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryCompilationTimeAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryCompilationTimeAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryCompilationTimeAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryCompilationTimeAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryCompilationTimeAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryCompilationTimeAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryCompilationTimeAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -857,14 +1780,20 @@ func (m *metricSnowflakeQueryCompilationTimeAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryCompilationTimeAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryCompilationTimeAvg(cfg MetricConfig) metricSnowflakeQueryCompilationTimeAvg {
+func newMetricSnowflakeQueryCompilationTimeAvg(cfg SnowflakeQueryCompilationTimeAvgMetricConfig) metricSnowflakeQueryCompilationTimeAvg {
 	m := metricSnowflakeQueryCompilationTimeAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -873,9 +1802,11 @@ func newMetricSnowflakeQueryCompilationTimeAvg(cfg MetricConfig) metricSnowflake
 }
 
 type metricSnowflakeQueryDataScannedCacheAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                // data buffer for generated metric.
+	config        SnowflakeQueryDataScannedCacheAvgMetricConfig // metric config provided by user.
+	capacity      int                                           // max observed number of data points added to the metric.
+	aggDataPoints []float64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.data_scanned_cache.avg metric with initial data.
@@ -885,23 +1816,67 @@ func (m *metricSnowflakeQueryDataScannedCacheAvg) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryDataScannedCacheAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryDataScannedCacheAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryDataScannedCacheAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryDataScannedCacheAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryDataScannedCacheAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryDataScannedCacheAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryDataScannedCacheAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryDataScannedCacheAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -914,14 +1889,20 @@ func (m *metricSnowflakeQueryDataScannedCacheAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryDataScannedCacheAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryDataScannedCacheAvg(cfg MetricConfig) metricSnowflakeQueryDataScannedCacheAvg {
+func newMetricSnowflakeQueryDataScannedCacheAvg(cfg SnowflakeQueryDataScannedCacheAvgMetricConfig) metricSnowflakeQueryDataScannedCacheAvg {
 	m := metricSnowflakeQueryDataScannedCacheAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -930,9 +1911,11 @@ func newMetricSnowflakeQueryDataScannedCacheAvg(cfg MetricConfig) metricSnowflak
 }
 
 type metricSnowflakeQueryExecuted struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                     // data buffer for generated metric.
+	config        SnowflakeQueryExecutedMetricConfig // metric config provided by user.
+	capacity      int                                // max observed number of data points added to the metric.
+	aggDataPoints []float64                          // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                     // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.executed metric with initial data.
@@ -942,17 +1925,49 @@ func (m *metricSnowflakeQueryExecuted) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryExecuted) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, warehouseNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutedMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -965,14 +1980,20 @@ func (m *metricSnowflakeQueryExecuted) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryExecuted) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryExecuted(cfg MetricConfig) metricSnowflakeQueryExecuted {
+func newMetricSnowflakeQueryExecuted(cfg SnowflakeQueryExecutedMetricConfig) metricSnowflakeQueryExecuted {
 	m := metricSnowflakeQueryExecuted{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -981,9 +2002,11 @@ func newMetricSnowflakeQueryExecuted(cfg MetricConfig) metricSnowflakeQueryExecu
 }
 
 type metricSnowflakeQueryExecutionTimeAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                             // data buffer for generated metric.
+	config        SnowflakeQueryExecutionTimeAvgMetricConfig // metric config provided by user.
+	capacity      int                                        // max observed number of data points added to the metric.
+	aggDataPoints []float64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.execution_time.avg metric with initial data.
@@ -993,23 +2016,67 @@ func (m *metricSnowflakeQueryExecutionTimeAvg) init() {
 	m.data.SetUnit("s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryExecutionTimeAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutionTimeAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutionTimeAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutionTimeAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutionTimeAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutionTimeAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutionTimeAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryExecutionTimeAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1022,14 +2089,20 @@ func (m *metricSnowflakeQueryExecutionTimeAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryExecutionTimeAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryExecutionTimeAvg(cfg MetricConfig) metricSnowflakeQueryExecutionTimeAvg {
+func newMetricSnowflakeQueryExecutionTimeAvg(cfg SnowflakeQueryExecutionTimeAvgMetricConfig) metricSnowflakeQueryExecutionTimeAvg {
 	m := metricSnowflakeQueryExecutionTimeAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1038,9 +2111,11 @@ func newMetricSnowflakeQueryExecutionTimeAvg(cfg MetricConfig) metricSnowflakeQu
 }
 
 type metricSnowflakeQueryPartitionsScannedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                 // data buffer for generated metric.
+	config        SnowflakeQueryPartitionsScannedAvgMetricConfig // metric config provided by user.
+	capacity      int                                            // max observed number of data points added to the metric.
+	aggDataPoints []float64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.partitions_scanned.avg metric with initial data.
@@ -1050,23 +2125,67 @@ func (m *metricSnowflakeQueryPartitionsScannedAvg) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryPartitionsScannedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryPartitionsScannedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryPartitionsScannedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryPartitionsScannedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryPartitionsScannedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryPartitionsScannedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryPartitionsScannedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryPartitionsScannedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1079,14 +2198,20 @@ func (m *metricSnowflakeQueryPartitionsScannedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryPartitionsScannedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryPartitionsScannedAvg(cfg MetricConfig) metricSnowflakeQueryPartitionsScannedAvg {
+func newMetricSnowflakeQueryPartitionsScannedAvg(cfg SnowflakeQueryPartitionsScannedAvgMetricConfig) metricSnowflakeQueryPartitionsScannedAvg {
 	m := metricSnowflakeQueryPartitionsScannedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1095,9 +2220,11 @@ func newMetricSnowflakeQueryPartitionsScannedAvg(cfg MetricConfig) metricSnowfla
 }
 
 type metricSnowflakeQueryQueuedOverload struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        SnowflakeQueryQueuedOverloadMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []float64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.queued_overload metric with initial data.
@@ -1107,17 +2234,49 @@ func (m *metricSnowflakeQueryQueuedOverload) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryQueuedOverload) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, warehouseNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryQueuedOverloadMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1130,14 +2289,20 @@ func (m *metricSnowflakeQueryQueuedOverload) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryQueuedOverload) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryQueuedOverload(cfg MetricConfig) metricSnowflakeQueryQueuedOverload {
+func newMetricSnowflakeQueryQueuedOverload(cfg SnowflakeQueryQueuedOverloadMetricConfig) metricSnowflakeQueryQueuedOverload {
 	m := metricSnowflakeQueryQueuedOverload{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1146,9 +2311,11 @@ func newMetricSnowflakeQueryQueuedOverload(cfg MetricConfig) metricSnowflakeQuer
 }
 
 type metricSnowflakeQueryQueuedProvision struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                            // data buffer for generated metric.
+	config        SnowflakeQueryQueuedProvisionMetricConfig // metric config provided by user.
+	capacity      int                                       // max observed number of data points added to the metric.
+	aggDataPoints []float64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                            // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.query.queued_provision metric with initial data.
@@ -1158,17 +2325,49 @@ func (m *metricSnowflakeQueryQueuedProvision) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueryQueuedProvision) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, warehouseNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueryQueuedProvisionMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1181,14 +2380,20 @@ func (m *metricSnowflakeQueryQueuedProvision) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueryQueuedProvision) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueryQueuedProvision(cfg MetricConfig) metricSnowflakeQueryQueuedProvision {
+func newMetricSnowflakeQueryQueuedProvision(cfg SnowflakeQueryQueuedProvisionMetricConfig) metricSnowflakeQueryQueuedProvision {
 	m := metricSnowflakeQueryQueuedProvision{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1197,9 +2402,11 @@ func newMetricSnowflakeQueryQueuedProvision(cfg MetricConfig) metricSnowflakeQue
 }
 
 type metricSnowflakeQueuedOverloadTimeAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                             // data buffer for generated metric.
+	config        SnowflakeQueuedOverloadTimeAvgMetricConfig // metric config provided by user.
+	capacity      int                                        // max observed number of data points added to the metric.
+	aggDataPoints []float64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.queued_overload_time.avg metric with initial data.
@@ -1209,23 +2416,67 @@ func (m *metricSnowflakeQueuedOverloadTimeAvg) init() {
 	m.data.SetUnit("s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueuedOverloadTimeAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedOverloadTimeAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedOverloadTimeAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedOverloadTimeAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedOverloadTimeAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedOverloadTimeAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedOverloadTimeAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedOverloadTimeAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1238,14 +2489,20 @@ func (m *metricSnowflakeQueuedOverloadTimeAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueuedOverloadTimeAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueuedOverloadTimeAvg(cfg MetricConfig) metricSnowflakeQueuedOverloadTimeAvg {
+func newMetricSnowflakeQueuedOverloadTimeAvg(cfg SnowflakeQueuedOverloadTimeAvgMetricConfig) metricSnowflakeQueuedOverloadTimeAvg {
 	m := metricSnowflakeQueuedOverloadTimeAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1254,9 +2511,11 @@ func newMetricSnowflakeQueuedOverloadTimeAvg(cfg MetricConfig) metricSnowflakeQu
 }
 
 type metricSnowflakeQueuedProvisioningTimeAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                 // data buffer for generated metric.
+	config        SnowflakeQueuedProvisioningTimeAvgMetricConfig // metric config provided by user.
+	capacity      int                                            // max observed number of data points added to the metric.
+	aggDataPoints []float64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.queued_provisioning_time.avg metric with initial data.
@@ -1266,23 +2525,67 @@ func (m *metricSnowflakeQueuedProvisioningTimeAvg) init() {
 	m.data.SetUnit("s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueuedProvisioningTimeAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedProvisioningTimeAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedProvisioningTimeAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedProvisioningTimeAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedProvisioningTimeAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedProvisioningTimeAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedProvisioningTimeAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedProvisioningTimeAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1295,14 +2598,20 @@ func (m *metricSnowflakeQueuedProvisioningTimeAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueuedProvisioningTimeAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueuedProvisioningTimeAvg(cfg MetricConfig) metricSnowflakeQueuedProvisioningTimeAvg {
+func newMetricSnowflakeQueuedProvisioningTimeAvg(cfg SnowflakeQueuedProvisioningTimeAvgMetricConfig) metricSnowflakeQueuedProvisioningTimeAvg {
 	m := metricSnowflakeQueuedProvisioningTimeAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1311,9 +2620,11 @@ func newMetricSnowflakeQueuedProvisioningTimeAvg(cfg MetricConfig) metricSnowfla
 }
 
 type metricSnowflakeQueuedRepairTimeAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        SnowflakeQueuedRepairTimeAvgMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []float64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.queued_repair_time.avg metric with initial data.
@@ -1323,23 +2634,67 @@ func (m *metricSnowflakeQueuedRepairTimeAvg) init() {
 	m.data.SetUnit("s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeQueuedRepairTimeAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedRepairTimeAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedRepairTimeAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedRepairTimeAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedRepairTimeAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedRepairTimeAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedRepairTimeAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeQueuedRepairTimeAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1352,14 +2707,20 @@ func (m *metricSnowflakeQueuedRepairTimeAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeQueuedRepairTimeAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeQueuedRepairTimeAvg(cfg MetricConfig) metricSnowflakeQueuedRepairTimeAvg {
+func newMetricSnowflakeQueuedRepairTimeAvg(cfg SnowflakeQueuedRepairTimeAvgMetricConfig) metricSnowflakeQueuedRepairTimeAvg {
 	m := metricSnowflakeQueuedRepairTimeAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1368,9 +2729,11 @@ func newMetricSnowflakeQueuedRepairTimeAvg(cfg MetricConfig) metricSnowflakeQueu
 }
 
 type metricSnowflakeRowsDeletedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        SnowflakeRowsDeletedAvgMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []float64                           // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.rows_deleted.avg metric with initial data.
@@ -1380,23 +2743,67 @@ func (m *metricSnowflakeRowsDeletedAvg) init() {
 	m.data.SetUnit("{rows}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeRowsDeletedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsDeletedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsDeletedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsDeletedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsDeletedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsDeletedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsDeletedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsDeletedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1409,14 +2816,20 @@ func (m *metricSnowflakeRowsDeletedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeRowsDeletedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeRowsDeletedAvg(cfg MetricConfig) metricSnowflakeRowsDeletedAvg {
+func newMetricSnowflakeRowsDeletedAvg(cfg SnowflakeRowsDeletedAvgMetricConfig) metricSnowflakeRowsDeletedAvg {
 	m := metricSnowflakeRowsDeletedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1425,9 +2838,11 @@ func newMetricSnowflakeRowsDeletedAvg(cfg MetricConfig) metricSnowflakeRowsDelet
 }
 
 type metricSnowflakeRowsInsertedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                       // data buffer for generated metric.
+	config        SnowflakeRowsInsertedAvgMetricConfig // metric config provided by user.
+	capacity      int                                  // max observed number of data points added to the metric.
+	aggDataPoints []float64                            // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                       // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.rows_inserted.avg metric with initial data.
@@ -1437,23 +2852,67 @@ func (m *metricSnowflakeRowsInsertedAvg) init() {
 	m.data.SetUnit("{rows}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeRowsInsertedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsInsertedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsInsertedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsInsertedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsInsertedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsInsertedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsInsertedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsInsertedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1466,14 +2925,20 @@ func (m *metricSnowflakeRowsInsertedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeRowsInsertedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeRowsInsertedAvg(cfg MetricConfig) metricSnowflakeRowsInsertedAvg {
+func newMetricSnowflakeRowsInsertedAvg(cfg SnowflakeRowsInsertedAvgMetricConfig) metricSnowflakeRowsInsertedAvg {
 	m := metricSnowflakeRowsInsertedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1482,9 +2947,11 @@ func newMetricSnowflakeRowsInsertedAvg(cfg MetricConfig) metricSnowflakeRowsInse
 }
 
 type metricSnowflakeRowsProducedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                       // data buffer for generated metric.
+	config        SnowflakeRowsProducedAvgMetricConfig // metric config provided by user.
+	capacity      int                                  // max observed number of data points added to the metric.
+	aggDataPoints []float64                            // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                       // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.rows_produced.avg metric with initial data.
@@ -1494,23 +2961,67 @@ func (m *metricSnowflakeRowsProducedAvg) init() {
 	m.data.SetUnit("{rows}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeRowsProducedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsProducedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsProducedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsProducedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsProducedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsProducedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsProducedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsProducedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1523,14 +3034,20 @@ func (m *metricSnowflakeRowsProducedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeRowsProducedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeRowsProducedAvg(cfg MetricConfig) metricSnowflakeRowsProducedAvg {
+func newMetricSnowflakeRowsProducedAvg(cfg SnowflakeRowsProducedAvgMetricConfig) metricSnowflakeRowsProducedAvg {
 	m := metricSnowflakeRowsProducedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1539,9 +3056,11 @@ func newMetricSnowflakeRowsProducedAvg(cfg MetricConfig) metricSnowflakeRowsProd
 }
 
 type metricSnowflakeRowsUnloadedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                       // data buffer for generated metric.
+	config        SnowflakeRowsUnloadedAvgMetricConfig // metric config provided by user.
+	capacity      int                                  // max observed number of data points added to the metric.
+	aggDataPoints []float64                            // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                       // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.rows_unloaded.avg metric with initial data.
@@ -1551,23 +3070,67 @@ func (m *metricSnowflakeRowsUnloadedAvg) init() {
 	m.data.SetUnit("{rows}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeRowsUnloadedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUnloadedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUnloadedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUnloadedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUnloadedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUnloadedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUnloadedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUnloadedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1580,14 +3143,20 @@ func (m *metricSnowflakeRowsUnloadedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeRowsUnloadedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeRowsUnloadedAvg(cfg MetricConfig) metricSnowflakeRowsUnloadedAvg {
+func newMetricSnowflakeRowsUnloadedAvg(cfg SnowflakeRowsUnloadedAvgMetricConfig) metricSnowflakeRowsUnloadedAvg {
 	m := metricSnowflakeRowsUnloadedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1596,9 +3165,11 @@ func newMetricSnowflakeRowsUnloadedAvg(cfg MetricConfig) metricSnowflakeRowsUnlo
 }
 
 type metricSnowflakeRowsUpdatedAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        SnowflakeRowsUpdatedAvgMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []float64                           // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.rows_updated.avg metric with initial data.
@@ -1608,23 +3179,67 @@ func (m *metricSnowflakeRowsUpdatedAvg) init() {
 	m.data.SetUnit("{rows}")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeRowsUpdatedAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUpdatedAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUpdatedAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUpdatedAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUpdatedAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUpdatedAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUpdatedAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeRowsUpdatedAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1637,14 +3252,20 @@ func (m *metricSnowflakeRowsUpdatedAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeRowsUpdatedAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeRowsUpdatedAvg(cfg MetricConfig) metricSnowflakeRowsUpdatedAvg {
+func newMetricSnowflakeRowsUpdatedAvg(cfg SnowflakeRowsUpdatedAvgMetricConfig) metricSnowflakeRowsUpdatedAvg {
 	m := metricSnowflakeRowsUpdatedAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1653,9 +3274,11 @@ func newMetricSnowflakeRowsUpdatedAvg(cfg MetricConfig) metricSnowflakeRowsUpdat
 }
 
 type metricSnowflakeSessionIDCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        SnowflakeSessionIDCountMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.session_id.count metric with initial data.
@@ -1665,17 +3288,49 @@ func (m *metricSnowflakeSessionIDCount) init() {
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeSessionIDCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, userNameAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeSessionIDCountMetricAttributeKeyUserName) {
+		dp.Attributes().PutStr("user_name", userNameAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("user_name", userNameAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1688,14 +3343,20 @@ func (m *metricSnowflakeSessionIDCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeSessionIDCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetIntValue(m.data.Gauge().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeSessionIDCount(cfg MetricConfig) metricSnowflakeSessionIDCount {
+func newMetricSnowflakeSessionIDCount(cfg SnowflakeSessionIDCountMetricConfig) metricSnowflakeSessionIDCount {
 	m := metricSnowflakeSessionIDCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1704,9 +3365,9 @@ func newMetricSnowflakeSessionIDCount(cfg MetricConfig) metricSnowflakeSessionID
 }
 
 type metricSnowflakeStorageFailsafeBytesTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                 // data buffer for generated metric.
+	config   SnowflakeStorageFailsafeBytesTotalMetricConfig // metric config provided by user.
+	capacity int                                            // max observed number of data points added to the metric.
 }
 
 // init fills snowflake.storage.failsafe_bytes.total metric with initial data.
@@ -1717,14 +3378,14 @@ func (m *metricSnowflakeStorageFailsafeBytesTotal) init() {
 	m.data.SetEmptyGauge()
 }
 
-func (m *metricSnowflakeStorageFailsafeBytesTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+func (m *metricSnowflakeStorageFailsafeBytesTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64) {
 	if !m.config.Enabled {
 		return
 	}
 	dp := m.data.Gauge().DataPoints().AppendEmpty()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
-	dp.SetIntValue(val)
+	dp.SetDoubleValue(val)
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1743,8 +3404,9 @@ func (m *metricSnowflakeStorageFailsafeBytesTotal) emit(metrics pmetric.MetricSl
 	}
 }
 
-func newMetricSnowflakeStorageFailsafeBytesTotal(cfg MetricConfig) metricSnowflakeStorageFailsafeBytesTotal {
+func newMetricSnowflakeStorageFailsafeBytesTotal(cfg SnowflakeStorageFailsafeBytesTotalMetricConfig) metricSnowflakeStorageFailsafeBytesTotal {
 	m := metricSnowflakeStorageFailsafeBytesTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1753,9 +3415,9 @@ func newMetricSnowflakeStorageFailsafeBytesTotal(cfg MetricConfig) metricSnowfla
 }
 
 type metricSnowflakeStorageStageBytesTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                              // data buffer for generated metric.
+	config   SnowflakeStorageStageBytesTotalMetricConfig // metric config provided by user.
+	capacity int                                         // max observed number of data points added to the metric.
 }
 
 // init fills snowflake.storage.stage_bytes.total metric with initial data.
@@ -1766,14 +3428,14 @@ func (m *metricSnowflakeStorageStageBytesTotal) init() {
 	m.data.SetEmptyGauge()
 }
 
-func (m *metricSnowflakeStorageStageBytesTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+func (m *metricSnowflakeStorageStageBytesTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64) {
 	if !m.config.Enabled {
 		return
 	}
 	dp := m.data.Gauge().DataPoints().AppendEmpty()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
-	dp.SetIntValue(val)
+	dp.SetDoubleValue(val)
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1792,8 +3454,9 @@ func (m *metricSnowflakeStorageStageBytesTotal) emit(metrics pmetric.MetricSlice
 	}
 }
 
-func newMetricSnowflakeStorageStageBytesTotal(cfg MetricConfig) metricSnowflakeStorageStageBytesTotal {
+func newMetricSnowflakeStorageStageBytesTotal(cfg SnowflakeStorageStageBytesTotalMetricConfig) metricSnowflakeStorageStageBytesTotal {
 	m := metricSnowflakeStorageStageBytesTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1802,9 +3465,9 @@ func newMetricSnowflakeStorageStageBytesTotal(cfg MetricConfig) metricSnowflakeS
 }
 
 type metricSnowflakeStorageStorageBytesTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                // data buffer for generated metric.
+	config   SnowflakeStorageStorageBytesTotalMetricConfig // metric config provided by user.
+	capacity int                                           // max observed number of data points added to the metric.
 }
 
 // init fills snowflake.storage.storage_bytes.total metric with initial data.
@@ -1815,14 +3478,14 @@ func (m *metricSnowflakeStorageStorageBytesTotal) init() {
 	m.data.SetEmptyGauge()
 }
 
-func (m *metricSnowflakeStorageStorageBytesTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64) {
+func (m *metricSnowflakeStorageStorageBytesTotal) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64) {
 	if !m.config.Enabled {
 		return
 	}
 	dp := m.data.Gauge().DataPoints().AppendEmpty()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
-	dp.SetIntValue(val)
+	dp.SetDoubleValue(val)
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1841,8 +3504,9 @@ func (m *metricSnowflakeStorageStorageBytesTotal) emit(metrics pmetric.MetricSli
 	}
 }
 
-func newMetricSnowflakeStorageStorageBytesTotal(cfg MetricConfig) metricSnowflakeStorageStorageBytesTotal {
+func newMetricSnowflakeStorageStorageBytesTotal(cfg SnowflakeStorageStorageBytesTotalMetricConfig) metricSnowflakeStorageStorageBytesTotal {
 	m := metricSnowflakeStorageStorageBytesTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1851,9 +3515,11 @@ func newMetricSnowflakeStorageStorageBytesTotal(cfg MetricConfig) metricSnowflak
 }
 
 type metricSnowflakeTotalElapsedTimeAvg struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        SnowflakeTotalElapsedTimeAvgMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []float64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills snowflake.total_elapsed_time.avg metric with initial data.
@@ -1863,23 +3529,67 @@ func (m *metricSnowflakeTotalElapsedTimeAvg) init() {
 	m.data.SetUnit("s")
 	m.data.SetEmptyGauge()
 	m.data.Gauge().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSnowflakeTotalElapsedTimeAvg) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val float64, schemaNameAttributeValue string, executionStatusAttributeValue string, errorMessageAttributeValue string, queryTypeAttributeValue string, warehouseNameAttributeValue string, databaseNameAttributeValue string, warehouseSizeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Gauge().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeTotalElapsedTimeAvgMetricAttributeKeySchemaName) {
+		dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeTotalElapsedTimeAvgMetricAttributeKeyExecutionStatus) {
+		dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeTotalElapsedTimeAvgMetricAttributeKeyErrorMessage) {
+		dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeTotalElapsedTimeAvgMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeTotalElapsedTimeAvgMetricAttributeKeyWarehouseName) {
+		dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeTotalElapsedTimeAvgMetricAttributeKeyDatabaseName) {
+		dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SnowflakeTotalElapsedTimeAvgMetricAttributeKeyWarehouseSize) {
+		dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Gauge().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetDoubleValue(dpi.DoubleValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.DoubleValue() > val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.DoubleValue() < val {
+				dpi.SetDoubleValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetDoubleValue(val)
-	dp.Attributes().PutStr("schema_name", schemaNameAttributeValue)
-	dp.Attributes().PutStr("execution_status", executionStatusAttributeValue)
-	dp.Attributes().PutStr("error_message", errorMessageAttributeValue)
-	dp.Attributes().PutStr("query_type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("warehouse_name", warehouseNameAttributeValue)
-	dp.Attributes().PutStr("database_name", databaseNameAttributeValue)
-	dp.Attributes().PutStr("warehouse_size", warehouseSizeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1892,14 +3602,20 @@ func (m *metricSnowflakeTotalElapsedTimeAvg) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSnowflakeTotalElapsedTimeAvg) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Gauge().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Gauge().DataPoints().At(i).SetDoubleValue(m.data.Gauge().DataPoints().At(i).DoubleValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSnowflakeTotalElapsedTimeAvg(cfg MetricConfig) metricSnowflakeTotalElapsedTimeAvg {
+func newMetricSnowflakeTotalElapsedTimeAvg(cfg SnowflakeTotalElapsedTimeAvgMetricConfig) metricSnowflakeTotalElapsedTimeAvg {
 	m := metricSnowflakeTotalElapsedTimeAvg{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1915,8 +3631,8 @@ type MetricsBuilder struct {
 	metricsCapacity                                      int                  // maximum observed number of metrics per resource.
 	metricsBuffer                                        pmetric.Metrics      // accumulates metrics data before emitting.
 	buildInfo                                            component.BuildInfo  // contains version information.
-	resourceAttributeIncludeFilter                       map[string]filter.Filter
-	resourceAttributeExcludeFilter                       map[string]filter.Filter
+	resourceAttributeIncludeFilter                       map[string]strmatch.Matcher
+	resourceAttributeExcludeFilter                       map[string]strmatch.Matcher
 	metricSnowflakeBillingCloudServiceTotal              metricSnowflakeBillingCloudServiceTotal
 	metricSnowflakeBillingTotalCreditTotal               metricSnowflakeBillingTotalCreditTotal
 	metricSnowflakeBillingVirtualWarehouseTotal          metricSnowflakeBillingVirtualWarehouseTotal
@@ -1954,17 +3670,24 @@ type MetricsBuilder struct {
 	metricSnowflakeTotalElapsedTimeAvg                   metricSnowflakeTotalElapsedTimeAvg
 }
 
-// metricBuilderOption applies changes to default metrics builder.
-type metricBuilderOption func(*MetricsBuilder)
-
-// WithStartTime sets startTime on the metrics builder.
-func WithStartTime(startTime pcommon.Timestamp) metricBuilderOption {
-	return func(mb *MetricsBuilder) {
-		mb.startTime = startTime
-	}
+// MetricBuilderOption applies changes to default metrics builder.
+type MetricBuilderOption interface {
+	apply(*MetricsBuilder)
 }
 
-func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...metricBuilderOption) *MetricsBuilder {
+type metricBuilderOptionFunc func(mb *MetricsBuilder)
+
+func (mbof metricBuilderOptionFunc) apply(mb *MetricsBuilder) {
+	mbof(mb)
+}
+
+// WithStartTime sets startTime on the metrics builder.
+func WithStartTime(startTime pcommon.Timestamp) MetricBuilderOption {
+	return metricBuilderOptionFunc(func(mb *MetricsBuilder) {
+		mb.startTime = startTime
+	})
+}
+func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...MetricBuilderOption) *MetricsBuilder {
 	mb := &MetricsBuilder{
 		config:                                  mbc,
 		startTime:                               pcommon.NewTimestampFromTime(time.Now()),
@@ -2005,18 +3728,18 @@ func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, opt
 		metricSnowflakeStorageStageBytesTotal:                newMetricSnowflakeStorageStageBytesTotal(mbc.Metrics.SnowflakeStorageStageBytesTotal),
 		metricSnowflakeStorageStorageBytesTotal:              newMetricSnowflakeStorageStorageBytesTotal(mbc.Metrics.SnowflakeStorageStorageBytesTotal),
 		metricSnowflakeTotalElapsedTimeAvg:                   newMetricSnowflakeTotalElapsedTimeAvg(mbc.Metrics.SnowflakeTotalElapsedTimeAvg),
-		resourceAttributeIncludeFilter:                       make(map[string]filter.Filter),
-		resourceAttributeExcludeFilter:                       make(map[string]filter.Filter),
+		resourceAttributeIncludeFilter:                       make(map[string]strmatch.Matcher),
+		resourceAttributeExcludeFilter:                       make(map[string]strmatch.Matcher),
 	}
 	if mbc.ResourceAttributes.SnowflakeAccountName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["snowflake.account.name"] = filter.CreateFilter(mbc.ResourceAttributes.SnowflakeAccountName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["snowflake.account.name"] = strmatch.New(mbc.ResourceAttributes.SnowflakeAccountName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.SnowflakeAccountName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["snowflake.account.name"] = filter.CreateFilter(mbc.ResourceAttributes.SnowflakeAccountName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["snowflake.account.name"] = strmatch.New(mbc.ResourceAttributes.SnowflakeAccountName.MetricsExclude)
 	}
 
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 	return mb
 }
@@ -2034,20 +3757,28 @@ func (mb *MetricsBuilder) updateCapacity(rm pmetric.ResourceMetrics) {
 }
 
 // ResourceMetricsOption applies changes to provided resource metrics.
-type ResourceMetricsOption func(pmetric.ResourceMetrics)
+type ResourceMetricsOption interface {
+	apply(pmetric.ResourceMetrics)
+}
+
+type resourceMetricsOptionFunc func(pmetric.ResourceMetrics)
+
+func (rmof resourceMetricsOptionFunc) apply(rm pmetric.ResourceMetrics) {
+	rmof(rm)
+}
 
 // WithResource sets the provided resource on the emitted ResourceMetrics.
 // It's recommended to use ResourceBuilder to create the resource.
 func WithResource(res pcommon.Resource) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		res.CopyTo(rm.Resource())
-	}
+	})
 }
 
 // WithStartTimeOverride overrides start time for all the resource metrics data points.
 // This option should be only used if different start time has to be set on metrics coming from different resources.
 func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		var dps pmetric.NumberDataPointSlice
 		metrics := rm.ScopeMetrics().At(0).Metrics()
 		for i := 0; i < metrics.Len(); i++ {
@@ -2061,7 +3792,7 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 				dps.At(j).SetStartTimestamp(start)
 			}
 		}
-	}
+	})
 }
 
 // EmitForResource saves all the generated metrics under a new resource and updates the internal state to be ready for
@@ -2069,10 +3800,10 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 // needs to emit metrics from several resources. Otherwise calling this function is not required,
 // just `Emit` function can be called instead.
 // Resource attributes should be provided as ResourceMetricsOption arguments.
-func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
+func (mb *MetricsBuilder) EmitForResource(options ...ResourceMetricsOption) {
 	rm := pmetric.NewResourceMetrics()
 	ils := rm.ScopeMetrics().AppendEmpty()
-	ils.Scope().SetName("github.com/open-telemetry/opentelemetry-collector-contrib/receiver/snowflakereceiver")
+	ils.Scope().SetName(ScopeName)
 	ils.Scope().SetVersion(mb.buildInfo.Version)
 	ils.Metrics().EnsureCapacity(mb.metricsCapacity)
 	mb.metricSnowflakeBillingCloudServiceTotal.emit(ils.Metrics())
@@ -2111,8 +3842,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricSnowflakeStorageStorageBytesTotal.emit(ils.Metrics())
 	mb.metricSnowflakeTotalElapsedTimeAvg.emit(ils.Metrics())
 
-	for _, op := range rmo {
-		op(rm)
+	for _, op := range options {
+		op.apply(rm)
 	}
 	for attr, filter := range mb.resourceAttributeIncludeFilter {
 		if val, ok := rm.Resource().Attributes().Get(attr); ok && !filter.Matches(val.AsString()) {
@@ -2134,8 +3865,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 // Emit returns all the metrics accumulated by the metrics builder and updates the internal state to be ready for
 // recording another set of metrics. This function will be responsible for applying all the transformations required to
 // produce metric representation defined in metadata and user config, e.g. delta or cumulative.
-func (mb *MetricsBuilder) Emit(rmo ...ResourceMetricsOption) pmetric.Metrics {
-	mb.EmitForResource(rmo...)
+func (mb *MetricsBuilder) Emit(options ...ResourceMetricsOption) pmetric.Metrics {
+	mb.EmitForResource(options...)
 	metrics := mb.metricsBuffer
 	mb.metricsBuffer = pmetric.NewMetrics()
 	return metrics
@@ -2297,17 +4028,17 @@ func (mb *MetricsBuilder) RecordSnowflakeSessionIDCountDataPoint(ts pcommon.Time
 }
 
 // RecordSnowflakeStorageFailsafeBytesTotalDataPoint adds a data point to snowflake.storage.failsafe_bytes.total metric.
-func (mb *MetricsBuilder) RecordSnowflakeStorageFailsafeBytesTotalDataPoint(ts pcommon.Timestamp, val int64) {
+func (mb *MetricsBuilder) RecordSnowflakeStorageFailsafeBytesTotalDataPoint(ts pcommon.Timestamp, val float64) {
 	mb.metricSnowflakeStorageFailsafeBytesTotal.recordDataPoint(mb.startTime, ts, val)
 }
 
 // RecordSnowflakeStorageStageBytesTotalDataPoint adds a data point to snowflake.storage.stage_bytes.total metric.
-func (mb *MetricsBuilder) RecordSnowflakeStorageStageBytesTotalDataPoint(ts pcommon.Timestamp, val int64) {
+func (mb *MetricsBuilder) RecordSnowflakeStorageStageBytesTotalDataPoint(ts pcommon.Timestamp, val float64) {
 	mb.metricSnowflakeStorageStageBytesTotal.recordDataPoint(mb.startTime, ts, val)
 }
 
 // RecordSnowflakeStorageStorageBytesTotalDataPoint adds a data point to snowflake.storage.storage_bytes.total metric.
-func (mb *MetricsBuilder) RecordSnowflakeStorageStorageBytesTotalDataPoint(ts pcommon.Timestamp, val int64) {
+func (mb *MetricsBuilder) RecordSnowflakeStorageStorageBytesTotalDataPoint(ts pcommon.Timestamp, val float64) {
 	mb.metricSnowflakeStorageStorageBytesTotal.recordDataPoint(mb.startTime, ts, val)
 }
 
@@ -2318,9 +4049,9 @@ func (mb *MetricsBuilder) RecordSnowflakeTotalElapsedTimeAvgDataPoint(ts pcommon
 
 // Reset resets metrics builder to its initial state. It should be used when external metrics source is restarted,
 // and metrics builder should update its startTime and reset it's internal state accordingly.
-func (mb *MetricsBuilder) Reset(options ...metricBuilderOption) {
+func (mb *MetricsBuilder) Reset(options ...MetricBuilderOption) {
 	mb.startTime = pcommon.NewTimestampFromTime(time.Now())
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 }

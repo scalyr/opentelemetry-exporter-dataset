@@ -4,6 +4,7 @@
 package observer
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,8 +68,11 @@ func TestEndpointEnv(t *testing.T) {
 						Namespace: "pod-namespace",
 						UID:       "pod-uid",
 					},
-					Port:      2379,
-					Transport: ProtocolTCP,
+					Port:           2379,
+					Transport:      ProtocolTCP,
+					ContainerName:  "test-container",
+					ContainerID:    "container-id-123456",
+					ContainerImage: "test-app:v1.0.0",
 				},
 			},
 			want: EndpointEnv{
@@ -88,8 +92,11 @@ func TestEndpointEnv(t *testing.T) {
 					"uid":       "pod-uid",
 					"namespace": "pod-namespace",
 				},
-				"transport": ProtocolTCP,
-				"host":      "192.68.73.2",
+				"transport":       ProtocolTCP,
+				"host":            "192.68.73.2",
+				"container_name":  "test-container",
+				"container_id":    "container-id-123456",
+				"container_image": "test-app:v1.0.0",
 			},
 		},
 		{
@@ -147,6 +154,7 @@ func TestEndpointEnv(t *testing.T) {
 				"endpoint":     "127.0.0.1",
 				"id":           "port_id",
 				"process_name": "process_name",
+				"os":           runtime.GOOS,
 				"command":      "./cmd --config config.yaml",
 				"is_ipv6":      true,
 				"port":         uint16(2379),
@@ -257,8 +265,11 @@ func TestEndpointEnv(t *testing.T) {
 						Namespace: "pod-namespace",
 						UID:       "pod-uid",
 					},
-					Port:      2379,
-					Transport: ProtocolTCP,
+					Port:           2379,
+					Transport:      ProtocolTCP,
+					ContainerName:  "test-container",
+					ContainerID:    "container-id-123456",
+					ContainerImage: "test-app:v1.0.0",
 				},
 			},
 			want: EndpointEnv{
@@ -278,8 +289,11 @@ func TestEndpointEnv(t *testing.T) {
 					"uid":       "pod-uid",
 					"namespace": "pod-namespace",
 				},
-				"transport": ProtocolTCP,
-				"host":      "192.68.73.2",
+				"transport":       ProtocolTCP,
+				"host":            "192.68.73.2",
+				"container_name":  "test-container",
+				"container_id":    "container-id-123456",
+				"container_image": "test-app:v1.0.0",
 			},
 		},
 	}
@@ -288,181 +302,6 @@ func TestEndpointEnv(t *testing.T) {
 			got, err := tt.endpoint.Env()
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
-func TestEndpointEquals(t *testing.T) {
-	tests := []struct {
-		name     string
-		first    Endpoint
-		second   Endpoint
-		areEqual bool
-	}{
-		{
-			name:  "equal empty endpoints",
-			first: Endpoint{}, second: Endpoint{},
-			areEqual: true,
-		},
-		{
-			name:     "equal ID",
-			first:    Endpoint{ID: "id"},
-			second:   Endpoint{ID: "id"},
-			areEqual: true,
-		},
-		{
-			name:     "unequal ID",
-			first:    Endpoint{ID: "first"},
-			second:   Endpoint{ID: "second"},
-			areEqual: false,
-		},
-		{
-			name:     "equal Target",
-			first:    Endpoint{Target: "target"},
-			second:   Endpoint{Target: "target"},
-			areEqual: true,
-		},
-		{
-			name:     "unequal Target",
-			first:    Endpoint{Target: "first"},
-			second:   Endpoint{Target: "second"},
-			areEqual: false,
-		},
-		{
-			name:     "equal empty Port",
-			first:    Endpoint{Details: &Port{}},
-			second:   Endpoint{Details: &Port{}},
-			areEqual: true,
-		},
-		{
-			name:     "equal Port Name",
-			first:    Endpoint{Details: &Port{Name: "port_name"}},
-			second:   Endpoint{Details: &Port{Name: "port_name"}},
-			areEqual: true,
-		},
-		{
-			name:     "unequal Port Name",
-			first:    Endpoint{Details: &Port{Name: "first"}},
-			second:   Endpoint{Details: &Port{Name: "second"}},
-			areEqual: false,
-		},
-		{
-			name:     "equal Port Port",
-			first:    Endpoint{Details: &Port{Port: 2379}},
-			second:   Endpoint{Details: &Port{Port: 2379}},
-			areEqual: true,
-		},
-		{
-			name:     "unequal Port Port",
-			first:    Endpoint{Details: &Port{Port: 0}},
-			second:   Endpoint{Details: &Port{Port: 1}},
-			areEqual: false,
-		},
-		{
-			name:     "equal Port Transport",
-			first:    Endpoint{Details: &Port{Transport: "transport"}},
-			second:   Endpoint{Details: &Port{Transport: "transport"}},
-			areEqual: true,
-		},
-		{
-			name:     "unequal Port Transport",
-			first:    Endpoint{Details: &Port{Transport: "first"}},
-			second:   Endpoint{Details: &Port{Transport: "second"}},
-			areEqual: false,
-		},
-		{
-			name: "equal Port",
-			first: Endpoint{
-				ID:     EndpointID("port_id"),
-				Target: "192.68.73.2",
-				Details: &Port{
-					Name: "port_name",
-					Pod: Pod{
-						Name: "pod_name",
-						Labels: map[string]string{
-							"label_key": "label_val",
-						},
-						Annotations: map[string]string{
-							"annotation_1": "value_1",
-						},
-						Namespace: "pod-namespace",
-						UID:       "pod-uid",
-					},
-					Port:      2379,
-					Transport: ProtocolTCP,
-				},
-			},
-			second: Endpoint{
-				ID:     EndpointID("port_id"),
-				Target: "192.68.73.2",
-				Details: &Port{
-					Name: "port_name",
-					Pod: Pod{
-						Name: "pod_name",
-						Labels: map[string]string{
-							"label_key": "label_val",
-						},
-						Annotations: map[string]string{
-							"annotation_1": "value_1",
-						},
-						Namespace: "pod-namespace",
-						UID:       "pod-uid",
-					},
-					Port:      2379,
-					Transport: ProtocolTCP,
-				},
-			},
-			areEqual: true,
-		},
-		{
-			name: "unequal Port Pod Label",
-			first: Endpoint{
-				ID:     EndpointID("port_id"),
-				Target: "192.68.73.2",
-				Details: &Port{
-					Name: "port_name",
-					Pod: Pod{
-						Name: "pod_name",
-						Labels: map[string]string{
-							"key_one": "val_one",
-						},
-						Annotations: map[string]string{
-							"annotation_1": "value_1",
-						},
-						Namespace: "pod-namespace",
-						UID:       "pod-uid",
-					},
-					Port:      2379,
-					Transport: ProtocolTCP,
-				},
-			},
-			second: Endpoint{
-				ID:     EndpointID("port_id"),
-				Target: "192.68.73.2",
-				Details: &Port{
-					Name: "port_name",
-					Pod: Pod{
-						Name: "pod_name",
-						Labels: map[string]string{
-							"key_two": "val_two",
-						},
-						Annotations: map[string]string{
-							"annotation_1": "value_1",
-						},
-						Namespace: "pod-namespace",
-						UID:       "pod-uid",
-					},
-					Port:      2379,
-					Transport: ProtocolTCP,
-				},
-			},
-			areEqual: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.first.equals(tt.second), tt.areEqual)
-			require.Equal(t, tt.second.equals(tt.first), tt.areEqual)
 		})
 	}
 }

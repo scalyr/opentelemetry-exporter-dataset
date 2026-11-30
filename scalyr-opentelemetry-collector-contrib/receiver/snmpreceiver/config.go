@@ -5,12 +5,15 @@ package snmpreceiver // import "github.com/open-telemetry/opentelemetry-collecto
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/config/configopaque"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/confmap"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 )
 
 // Config Defaults
@@ -23,6 +26,7 @@ const (
 	defaultSecurityLevel      = "no_auth_no_priv"
 	defaultAuthType           = "MD5"
 	defaultPrivacyType        = "DES"
+	defaultMaxRepetitions     = 25
 )
 
 var (
@@ -52,6 +56,7 @@ var (
 	errMsgMultipleKeysSetOnResourceAttribute        = `resource attribute '%s' must have only one of oid, scalar_oid, or indexed_value_prefix`
 	errScalarOIDResourceAttributeEndsInNonzeroDigit = `resource attribute '%s' has scalar_oid '%s' that ends in a nonzero digit (scalar oids should not be indexed)`
 	errColumnOIDResourceAttributeEndsInZero         = `resource attribute '%s' has oid '%s' that ends in a zero (column oids should be indexed)`
+	errMsgMaxRepetitionsTooLarge                    = `max_repetitions (%d) must not exceed %d`
 
 	// Config errors
 	errEmptyEndpoint        = errors.New("endpoint must be specified")
@@ -72,7 +77,7 @@ var (
 
 // Config defines the configuration for the various elements of the receiver.
 type Config struct {
-	scraperhelper.ControllerConfig `mapstructure:",squash"`
+	ControllerConfig scraperhelper.ControllerConfig `mapstructure:",squash"`
 
 	// Endpoint is the SNMP target to request data from. Must be formatted as [udp|tcp|][4|6|]://{host}:{port}.
 	// Default: udp://localhost:161
@@ -88,7 +93,7 @@ type Config struct {
 	// Community is the SNMP community string to use.
 	// Only valid for versions "v1" and "v2c"
 	// Default: public
-	Community string `mapstructure:"community"`
+	Community configopaque.String `mapstructure:"community"`
 
 	// User is the SNMP User for this connection.
 	// Only valid for version “v3”
@@ -120,6 +125,11 @@ type Config struct {
 	// Only valid for version “v3” and if "auth_priv" is selected for SecurityLevel
 	PrivacyPassword configopaque.String `mapstructure:"privacy_password"`
 
+	// MaxRepetitions is the maximum number of iterations over the repeating variable list for GETBULK requests.
+	// Only valid for versions "v2c" and "v3".
+	// Default: 25
+	MaxRepetitions uint32 `mapstructure:"max_repetitions"`
+
 	// ResourceAttributes defines what resource attributes will be used for this receiver and is composed
 	// of resource attribute names along with their resource attribute configurations
 	ResourceAttributes map[string]*ResourceAttributeConfig `mapstructure:"resource_attributes"`
@@ -131,6 +141,9 @@ type Config struct {
 	// Metrics defines what SNMP metrics will be collected for this receiver and is composed of metric
 	// names along with their metric configurations
 	Metrics map[string]*MetricConfig `mapstructure:"metrics"`
+
+	// Traps optionally enables SNMP notifications as logs.
+	Traps *TrapsConfig `mapstructure:"traps,omitempty"`
 }
 
 // ResourceAttributeConfig contains config info about all of the resource attributes that will be used by this receiver.
@@ -152,6 +165,9 @@ type ResourceAttributeConfig struct {
 	// as an attribute on that resource. The related indexed metric values will then be used to associate metric datapoints to
 	// those resources.
 	IndexedValuePrefix string `mapstructure:"indexed_value_prefix"` // required and valid if no oid or scalar_oid field
+
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 // AttributeConfig contains config info about all of the metric attributes that will be used by this receiver.
@@ -164,7 +180,7 @@ type AttributeConfig struct {
 	// This contains a list of possible values that can be associated with this attribute
 	Enum []string `mapstructure:"enum"`
 	// OID is required only if Enum and IndexedValuePrefix are not defined.
-	// This is the column OID which will provide indexed values to be uased for this attribute (alongside a metric with ColumnOIDs)
+	// This is the column OID which will provide indexed values to be used for this attribute (alongside a metric with ColumnOIDs)
 	OID string `mapstructure:"oid"`
 	// IndexedValuePrefix is required only if Enum and OID are not defined.
 	// This is used alongside metrics with ColumnOIDs to assign attribute values using this prefix + the OID index of the metric value
@@ -190,8 +206,11 @@ type MetricConfig struct {
 
 // GaugeMetric contains info about the value of the gauge metric
 type GaugeMetric struct {
-	// ValueType is required can can be either int or double
+	// ValueType is required and can be either int or double
 	ValueType string `mapstructure:"value_type"`
+
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 // SumMetric contains info about the value of the sum metric
@@ -200,8 +219,11 @@ type SumMetric struct {
 	Aggregation string `mapstructure:"aggregation"`
 	// Monotonic is required and can be true or false
 	Monotonic bool `mapstructure:"monotonic"`
-	// ValueType is required can can be either int or double
+	// ValueType is required and can be either int or double
 	ValueType string `mapstructure:"value_type"`
+
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 // ScalarOID holds OID info for a scalar metric as well as any {resource} attributes
@@ -214,6 +236,9 @@ type ScalarOID struct {
 	// Attributes is optional and may contain names and values associated with enum
 	// AttributeConfigs to associate with the value of the scalar OID
 	Attributes []Attribute `mapstructure:"attributes"`
+
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 // ColumnOID holds OID info for an indexed metric as well as any attributes
@@ -240,17 +265,44 @@ type Attribute struct {
 	Value string `mapstructure:"value"`
 }
 
-// Validate validates the given config, returning an error specifying any issues with the config.
+// Unmarshal applies defaults only to explicitly configured notification blocks.
+func (cfg *Config) Unmarshal(conf *confmap.Conf) error {
+	if conf.IsSet("traps") {
+		cfg.Traps = defaultTrapsConfig()
+		if conf.IsSet("traps::v3") {
+			cfg.Traps.V3 = &TrapV3Config{
+				SecurityLevel: "auth_priv",
+				AuthType:      "SHA256",
+				PrivacyType:   "AES",
+				Engine:        &TrapEngineConfig{Cache: defaultTrapEngineCacheConfig()},
+			}
+		}
+	}
+	return conf.Unmarshal(cfg)
+}
+
+// Validate checks polling mappings when configured and optional notifications.
 func (cfg *Config) Validate() error {
 	var combinedErr error
+	if cfg.Traps == nil || len(cfg.Metrics) > 0 {
+		combinedErr = errors.Join(combinedErr, cfg.validatePolling())
+	}
+	if cfg.Traps != nil {
+		combinedErr = errors.Join(combinedErr, cfg.Traps.validate())
+	}
+	return combinedErr
+}
 
+// validatePolling checks the metric polling settings independently of traps.
+func (cfg *Config) validatePolling() error {
+	var combinedErr error
 	combinedErr = errors.Join(combinedErr, validateEndpoint(cfg))
 	combinedErr = errors.Join(combinedErr, validateVersion(cfg))
-	if strings.ToUpper(cfg.Version) == "V3" {
+	if strings.EqualFold(cfg.Version, "V3") {
 		combinedErr = errors.Join(combinedErr, validateSecurity(cfg))
 	}
+	combinedErr = errors.Join(combinedErr, validateMaxRepetitions(cfg))
 	combinedErr = errors.Join(combinedErr, validateMetricConfigs(cfg))
-
 	return combinedErr
 }
 
@@ -290,6 +342,15 @@ func validateVersion(cfg *Config) error {
 	case "V1", "V2C", "V3": // ok
 	default:
 		return errBadVersion
+	}
+
+	return nil
+}
+
+// validateMaxRepetitions validates the MaxRepetitions
+func validateMaxRepetitions(cfg *Config) error {
+	if cfg.MaxRepetitions > math.MaxInt32 {
+		return fmt.Errorf(errMsgMaxRepetitionsTooLarge, cfg.MaxRepetitions, math.MaxInt32)
 	}
 
 	return nil
@@ -446,7 +507,7 @@ func validateColumnOID(metricName string, columnOID ColumnOID, cfg *Config) erro
 			}
 
 			if len(attrCfg.Enum) > 0 {
-				if !contains(attrCfg.Enum, attribute.Value) {
+				if !slices.Contains(attrCfg.Enum, attribute.Value) {
 					combinedErr = errors.Join(combinedErr, fmt.Errorf(errMsgColumnAttributeBadValue, metricName, attribute.Name, attribute.Value))
 				}
 				continue
@@ -500,7 +561,6 @@ func validateScalarOID(metricName string, scalarOID ScalarOID, cfg *Config) erro
 			combinedErr = errors.Join(combinedErr, fmt.Errorf(errMsgScalarMetricHasIndexedResourceAttribute, metricName, name))
 			continue
 		}
-
 	}
 
 	if len(scalarOID.Attributes) == 0 {
@@ -525,7 +585,7 @@ func validateScalarOID(metricName string, scalarOID ScalarOID, cfg *Config) erro
 			continue
 		}
 
-		if !contains(attrCfg.Enum, attribute.Value) {
+		if !slices.Contains(attrCfg.Enum, attribute.Value) {
 			combinedErr = errors.Join(combinedErr, fmt.Errorf(errMsgScalarAttributeBadValue, metricName, attribute.Name, attribute.Value))
 		}
 	}
@@ -593,7 +653,6 @@ func validateResourceAttributeConfigs(cfg *Config) error {
 
 	// Make sure each Resource Attribute has exactly one of OID or ScalarOID or IndexedValuePrefix, and check that scalar and column OIDs end in the right digit
 	for attrName, attrCfg := range resourceAttributes {
-
 		hasOID := attrCfg.OID != ""
 		hasScalarOID := attrCfg.ScalarOID != ""
 		hasIVP := attrCfg.IndexedValuePrefix != ""
@@ -624,14 +683,4 @@ func validateResourceAttributeConfigs(cfg *Config) error {
 		}
 	}
 	return combinedErr
-}
-
-// contains checks if string slice contains a string value
-func contains(elements []string, value string) bool {
-	for _, element := range elements {
-		if value == element {
-			return true
-		}
-	}
-	return false
 }

@@ -57,11 +57,11 @@ func (f internalFilterStrict) matchMetric(metric pmetric.Metric) bool {
 	return false
 }
 
-func (f internalFilterStrict) submatches(_ pmetric.Metric) []int {
+func (internalFilterStrict) submatches(pmetric.Metric) []int {
 	return nil
 }
 
-func (f internalFilterStrict) expand(_, _ string) string {
+func (internalFilterStrict) expand(string, string) string {
 	return ""
 }
 
@@ -91,9 +91,9 @@ func (f internalFilterRegexp) submatches(metric pmetric.Metric) []int {
 	return f.include.FindStringSubmatchIndex(metric.Name())
 }
 
-func (f internalFilterRegexp) expand(metricTempate, metricName string) string {
+func (f internalFilterRegexp) expand(metricTemplate, metricName string) string {
 	if submatches := f.include.FindStringSubmatchIndex(metricName); submatches != nil {
-		return string(f.include.ExpandString([]byte{}, metricTempate, metricName, submatches))
+		return string(f.include.ExpandString([]byte{}, metricTemplate, metricName, submatches))
 	}
 	return ""
 }
@@ -143,7 +143,7 @@ func matchDps(metric pmetric.Metric, f internalFilter) (matchedDps []bool, match
 		matchedDps = append(matchedDps, match)
 		return true
 	})
-	return
+	return matchedDps, matchedDpsCount
 }
 
 // extractMetricWithMatchingAttrs returns a metric with data points matching attrMatchers.
@@ -256,13 +256,17 @@ func (mtp *metricsTransformProcessor) processMetrics(_ context.Context, md pmetr
 					extractedMetrics := pmetric.NewMetricSlice()
 					extractAndRemoveMatchedMetrics(extractedMetrics, transform.MetricIncludeFilter, metrics)
 					combinedMetric := combine(transform, extractedMetrics)
-					if transformMetric(combinedMetric, transform) {
+					valid, err := transformMetric(combinedMetric, transform)
+					if err != nil {
+						mtp.logger.Warn(err.Error())
+					}
+					if valid {
 						combinedMetric.MoveTo(metrics.AppendEmpty())
 					}
 				case Insert:
 					// Save len, so we don't iterate over the newly generated metrics that are appended at the end.
 					mLen := metrics.Len()
-					for i := 0; i < mLen; i++ {
+					for i := range mLen {
 						metric := metrics.At(i)
 						newMetric := transform.MetricIncludeFilter.extractMatchedMetric(metric)
 						if newMetric == (pmetric.Metric{}) {
@@ -272,7 +276,11 @@ func (mtp *metricsTransformProcessor) processMetrics(_ context.Context, md pmetr
 							newMetric = pmetric.NewMetric()
 							metric.CopyTo(newMetric)
 						}
-						if transformMetric(newMetric, transform) {
+						valid, err := transformMetric(newMetric, transform)
+						if err != nil {
+							mtp.logger.Warn(err.Error())
+						}
+						if valid {
 							newMetric.MoveTo(metrics.AppendEmpty())
 						}
 					}
@@ -283,7 +291,11 @@ func (mtp *metricsTransformProcessor) processMetrics(_ context.Context, md pmetr
 						}
 
 						// Drop the metric if all the data points were dropped after transformations.
-						return !transformMetric(metric, transform)
+						valid, err := transformMetric(metric, transform)
+						if err != nil {
+							mtp.logger.Warn(err.Error())
+						}
+						return !valid
 					})
 				}
 			}
@@ -310,18 +322,20 @@ func initResourceMetrics(dest pmetric.ResourceMetrics, resource pcommon.Resource
 	scope.CopyTo(sm.Scope())
 }
 
-// canBeCombined returns true if all the provided metrics share the same type, unit, and labels
+// canBeCombined returns an error if the provided metrics cannot be combined (e.g. type/unit/labels mismatch).
 func canBeCombined(metrics []pmetric.Metric) error {
+	for _, metric := range metrics {
+		if metric.Type() == pmetric.MetricTypeSummary {
+			return fmt.Errorf("summary metrics cannot be combined: %v", metric.Name())
+		}
+	}
+
 	if len(metrics) <= 1 {
 		return nil
 	}
 
 	var firstMetric pmetric.Metric
 	for _, metric := range metrics {
-		if metric.Type() == pmetric.MetricTypeSummary {
-			return fmt.Errorf("Summary metrics cannot be combined: %v ", metric.Name())
-		}
-
 		if firstMetric == (pmetric.Metric{}) {
 			firstMetric = metric
 			continue
@@ -355,28 +369,30 @@ func canBeCombined(metrics []pmetric.Metric) error {
 			if firstMetric.Sum().AggregationTemporality() != metric.Sum().AggregationTemporality() {
 				return fmt.Errorf(
 					"metrics cannot be combined as they have different aggregation temporalities: %v (%v) and %v (%v)",
-					firstMetric.Name(), firstMetric.Sum().AggregationTemporality(), metric.Name(), metric.Sum().AggregationTemporality())
+					firstMetric.Name(), firstMetric.Sum().AggregationTemporality(), metric.Name(), metric.Sum().AggregationTemporality(),
+				)
 			}
 			if firstMetric.Sum().IsMonotonic() != metric.Sum().IsMonotonic() {
 				return fmt.Errorf(
 					"metrics cannot be combined as they have different monotonicity: %v (%v) and %v (%v)",
-					firstMetric.Name(), firstMetric.Sum().IsMonotonic(), metric.Name(), metric.Sum().IsMonotonic())
+					firstMetric.Name(), firstMetric.Sum().IsMonotonic(), metric.Name(), metric.Sum().IsMonotonic(),
+				)
 			}
 		case pmetric.MetricTypeHistogram:
 			if firstMetric.Histogram().AggregationTemporality() != metric.Histogram().AggregationTemporality() {
 				return fmt.Errorf(
 					"metrics cannot be combined as they have different aggregation temporalities: %v (%v) and %v (%v)",
 					firstMetric.Name(), firstMetric.Histogram().AggregationTemporality(), metric.Name(),
-					metric.Histogram().AggregationTemporality())
-
+					metric.Histogram().AggregationTemporality(),
+				)
 			}
 		case pmetric.MetricTypeExponentialHistogram:
 			if firstMetric.ExponentialHistogram().AggregationTemporality() != metric.ExponentialHistogram().AggregationTemporality() {
 				return fmt.Errorf(
 					"metrics cannot be combined as they have different aggregation temporalities: %v (%v) and %v (%v)",
 					firstMetric.Name(), firstMetric.ExponentialHistogram().AggregationTemporality(), metric.Name(),
-					metric.ExponentialHistogram().AggregationTemporality())
-
+					metric.ExponentialHistogram().AggregationTemporality(),
+				)
 			}
 		}
 	}
@@ -387,10 +403,9 @@ func canBeCombined(metrics []pmetric.Metric) error {
 func metricAttributeKeys(metric pmetric.Metric) map[string]struct{} {
 	attrKeys := map[string]struct{}{}
 	rangeDataPointAttributes(metric, func(attrs pcommon.Map) bool {
-		attrs.Range(func(k string, _ pcommon.Value) bool {
+		for k := range attrs.All() {
 			attrKeys[k] = struct{}{}
-			return true
-		})
+		}
 		return true
 	})
 	return attrKeys
@@ -444,7 +459,7 @@ func combine(transform internalTransform, metrics pmetric.MetricSlice) pmetric.M
 
 // groupMetrics groups all the provided timeseries that will be aggregated together based on all the label values.
 // Returns a map of grouped timeseries and the corresponding selected labels
-// canBeCombined must be callled before.
+// canBeCombined must be called before.
 func groupMetrics(metrics pmetric.MetricSlice, aggType aggregateutil.AggregationType, to pmetric.Metric) {
 	ag := aggregateutil.AggGroups{}
 	for i := 0; i < metrics.Len(); i++ {
@@ -536,7 +551,8 @@ func countDataPoints(metric pmetric.Metric) int {
 // transformMetric updates the metric content based on operations indicated in transform and returns a flag
 // specifying whether the metric is valid after applying the translations,
 // e.g. false is returned if all the data points were removed after applying the translations.
-func transformMetric(metric pmetric.Metric, transform internalTransform) bool {
+// A non-nil error is returned when an operation is not supported for the metric type; the metric is left unchanged.
+func transformMetric(metric pmetric.Metric, transform internalTransform) (bool, error) {
 	isMetricEmpty := countDataPoints(metric) == 0
 	canChangeMetric := transform.Action != Update || matchAllDps(metric, transform.MetricIncludeFilter)
 
@@ -548,23 +564,28 @@ func transformMetric(metric pmetric.Metric, transform internalTransform) bool {
 		}
 	}
 
-	for _, op := range transform.Operations {
+	for i := range transform.Operations {
+		op := &transform.Operations[i]
 		switch op.configOperation.Action {
 		case updateLabel:
 			updateLabelOp(metric, op, transform.MetricIncludeFilter)
 		case aggregateLabels:
 			if canChangeMetric {
-				attrs := []string{}
+				attrs := make([]string, 0, len(op.labelSetMap))
 				for k, v := range op.labelSetMap {
 					if v {
 						attrs = append(attrs, k)
 					}
 				}
-				aggregateLabelsOp(metric, attrs, op.configOperation.AggregationType)
+				if err := aggregateLabelsOp(metric, attrs, op.configOperation.AggregationType); err != nil {
+					return true, err
+				}
 			}
 		case aggregateLabelValues:
 			if canChangeMetric {
-				aggregateLabelValuesOp(metric, op)
+				if err := aggregateLabelValuesOp(metric, op); err != nil {
+					return true, err
+				}
 			}
 		case toggleScalarDataType:
 			toggleScalarDataTypeOp(metric, transform.MetricIncludeFilter)
@@ -582,5 +603,5 @@ func transformMetric(metric pmetric.Metric, transform internalTransform) bool {
 	}
 
 	// Consider metric invalid if all its data points were removed after applying the operations.
-	return isMetricEmpty || countDataPoints(metric) > 0
+	return isMetricEmpty || countDataPoints(metric) > 0, nil
 }

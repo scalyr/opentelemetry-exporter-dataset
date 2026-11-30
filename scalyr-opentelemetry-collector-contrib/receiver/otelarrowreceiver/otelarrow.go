@@ -8,12 +8,13 @@ import (
 	"errors"
 	"sync"
 
-	arrowpb "github.com/open-telemetry/otel-arrow/api/experimental/arrow/v1"
-	arrowRecord "github.com/open-telemetry/otel-arrow/pkg/otel/arrow_record"
+	arrowpb "github.com/open-telemetry/otel-arrow/go/api/experimental/arrow/v1"
+	arrowRecord "github.com/open-telemetry/otel-arrow/go/pkg/otel/arrow_record"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/config/configgrpc"
 	"go.opentelemetry.io/collector/consumer"
-	"go.opentelemetry.io/collector/extension/auth"
+	"go.opentelemetry.io/collector/extension/extensionauth"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
@@ -22,7 +23,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/otelarrow/admission"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/otelarrow/admission2"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/otelarrow/compression/zstd"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/otelarrow/netstats"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/otelarrowreceiver/internal/arrow"
@@ -42,8 +43,9 @@ type otelArrowReceiver struct {
 	arrowReceiver   *arrow.Receiver
 	shutdownWG      sync.WaitGroup
 
-	obsrepGRPC  *receiverhelper.ObsReport
-	netReporter *netstats.NetworkReporter
+	obsrepGRPC   *receiverhelper.ObsReport
+	netReporter  *netstats.NetworkReporter
+	boundedQueue admission2.Queue
 
 	settings receiver.Settings
 }
@@ -52,16 +54,35 @@ type otelArrowReceiver struct {
 // responsibility to invoke the respective Start*Reception methods as well
 // as the various Stop*Reception methods to end it.
 func newOTelArrowReceiver(cfg *Config, set receiver.Settings) (*otelArrowReceiver, error) {
+	if cfg.Protocols.Arrow.DeprecatedAdmissionLimitMiB != 0 {
+		set.Logger.Warn("arrow.admission_limit_mib is deprecated, using admission.request_limit_mib instead.")
+	}
+
+	if cfg.Protocols.Arrow.DeprecatedWaiterLimit != 0 {
+		set.Logger.Warn("arrow.waiter_limit is deprecated, using admission.waiter_limit instead.")
+	}
+
 	netReporter, err := netstats.NewReceiverNetworkReporter(set)
 	if err != nil {
 		return nil, err
 	}
-	r := &otelArrowReceiver{
-		cfg:         cfg,
-		settings:    set,
-		netReporter: netReporter,
+	var bq admission2.Queue
+	if cfg.Admission.RequestLimitMiB == 0 {
+		bq = admission2.NewUnboundedQueue()
+	} else {
+		bq, err = admission2.NewBoundedQueue(set.ID, set.TelemetrySettings, cfg.Admission.RequestLimitMiB<<20, cfg.Admission.WaitingLimitMiB<<20)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err = zstd.SetDecoderConfig(cfg.Arrow.Zstd); err != nil {
+	r := &otelArrowReceiver{
+		cfg:          cfg,
+		settings:     set,
+		netReporter:  netReporter,
+		boundedQueue: bq,
+	}
+	err = zstd.SetDecoderConfig(cfg.Protocols.Arrow.Zstd)
+	if err != nil {
 		return nil, err
 	}
 
@@ -77,57 +98,52 @@ func newOTelArrowReceiver(cfg *Config, set receiver.Settings) (*otelArrowReceive
 	return r, nil
 }
 
-func (r *otelArrowReceiver) startGRPCServer(cfg configgrpc.ServerConfig, _ component.Host) error {
+func (r *otelArrowReceiver) startGRPCServer(cfg configgrpc.ServerConfig, host component.Host) error {
 	r.settings.Logger.Info("Starting GRPC server", zap.String("endpoint", cfg.NetAddr.Endpoint))
 
 	gln, err := cfg.NetAddr.Listen(context.Background())
 	if err != nil {
 		return err
 	}
-	r.shutdownWG.Add(1)
-	go func() {
-		defer r.shutdownWG.Done()
-
+	r.shutdownWG.Go(func() {
 		if errGrpc := r.serverGRPC.Serve(gln); errGrpc != nil && !errors.Is(errGrpc, grpc.ErrServerStopped) {
-			r.settings.ReportStatus(component.NewFatalErrorEvent(errGrpc))
+			componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(errGrpc))
 		}
-	}()
+	})
 	return nil
 }
 
 func (r *otelArrowReceiver) startProtocolServers(ctx context.Context, host component.Host) error {
 	var err error
-	var serverOpts []grpc.ServerOption
+	var serverOpts []configgrpc.ToServerOption
 
 	if r.netReporter != nil {
-		serverOpts = append(serverOpts, grpc.StatsHandler(r.netReporter.Handler()))
+		serverOpts = append(serverOpts, configgrpc.WithGrpcServerOption(grpc.StatsHandler(r.netReporter.Handler())))
 	}
-	r.serverGRPC, err = r.cfg.GRPC.ToServer(ctx, host, r.settings.TelemetrySettings, serverOpts...)
+	r.serverGRPC, err = r.cfg.Protocols.GRPC.ToServer(ctx, host.GetExtensions(), r.settings.TelemetrySettings, serverOpts...)
 	if err != nil {
 		return err
 	}
 
-	var authServer auth.Server
-	if r.cfg.GRPC.Auth != nil {
-		authServer, err = r.cfg.GRPC.Auth.GetServerAuthenticator(ctx, host.GetExtensions())
+	var authServer extensionauth.Server
+	if r.cfg.Protocols.GRPC.Auth.HasValue() {
+		authServer, err = r.cfg.Protocols.GRPC.Auth.Get().GetServerAuthenticator(ctx, host.GetExtensions())
 		if err != nil {
 			return err
 		}
 	}
-	bq := admission.NewBoundedQueue(int64(r.cfg.Arrow.AdmissionLimitMiB<<20), r.cfg.Arrow.WaiterLimit)
 
-	r.arrowReceiver, err = arrow.New(arrow.Consumers(r), r.settings, r.obsrepGRPC, r.cfg.GRPC, authServer, func() arrowRecord.ConsumerAPI {
+	r.arrowReceiver, err = arrow.New(arrow.Consumers(r), r.settings, r.obsrepGRPC, r.cfg.Protocols.GRPC, authServer, func() arrowRecord.ConsumerAPI {
 		var opts []arrowRecord.Option
-		if r.cfg.Arrow.MemoryLimitMiB != 0 {
+		if r.cfg.Protocols.Arrow.MemoryLimitMiB != 0 {
 			// in which case the default is selected in the arrowRecord package.
-			opts = append(opts, arrowRecord.WithMemoryLimit(r.cfg.Arrow.MemoryLimitMiB<<20))
+			opts = append(opts, arrowRecord.WithMemoryLimit(r.cfg.Protocols.Arrow.MemoryLimitMiB<<20))
 		}
-		if r.settings.TelemetrySettings.MeterProvider != nil {
-			opts = append(opts, arrowRecord.WithMeterProvider(r.settings.TelemetrySettings.MeterProvider, r.settings.TelemetrySettings.MetricsLevel))
+		if r.settings.MeterProvider != nil {
+			opts = append(opts, arrowRecord.WithMeterProvider(r.settings.MeterProvider))
 		}
 		return arrowRecord.NewConsumer(opts...)
-	}, bq, r.netReporter)
-
+	}, r.boundedQueue, r.netReporter)
 	if err != nil {
 		return err
 	}
@@ -150,7 +166,7 @@ func (r *otelArrowReceiver) startProtocolServers(ctx context.Context, host compo
 		arrowpb.RegisterArrowLogsServiceServer(r.serverGRPC, r.arrowReceiver)
 	}
 
-	err = r.startGRPCServer(r.cfg.GRPC, host)
+	err = r.startGRPCServer(r.cfg.Protocols.GRPC, host)
 	if err != nil {
 		return err
 	}
@@ -177,15 +193,15 @@ func (r *otelArrowReceiver) Shutdown(_ context.Context) error {
 }
 
 func (r *otelArrowReceiver) registerTraceConsumer(tc consumer.Traces) {
-	r.tracesReceiver = trace.New(tc, r.obsrepGRPC)
+	r.tracesReceiver = trace.New(r.settings.Logger, tc, r.obsrepGRPC, r.boundedQueue)
 }
 
 func (r *otelArrowReceiver) registerMetricsConsumer(mc consumer.Metrics) {
-	r.metricsReceiver = metrics.New(mc, r.obsrepGRPC)
+	r.metricsReceiver = metrics.New(r.settings.Logger, mc, r.obsrepGRPC, r.boundedQueue)
 }
 
 func (r *otelArrowReceiver) registerLogsConsumer(lc consumer.Logs) {
-	r.logsReceiver = logs.New(lc, r.obsrepGRPC)
+	r.logsReceiver = logs.New(r.settings.Logger, lc, r.obsrepGRPC, r.boundedQueue)
 }
 
 var _ arrow.Consumers = &otelArrowReceiver{}

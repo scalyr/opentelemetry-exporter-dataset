@@ -12,6 +12,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/snmpreceiver/internal/metadata"
 )
 
 // generalResourceKey is the resource key for the no general "no attribute" resource
@@ -111,7 +113,7 @@ func (h *otelMetricHelper) createResource(resourceKey string, resourceAttributes
 		resourceMetrics.Resource().Attributes().PutStr(key, value)
 	}
 	scopeMetrics := resourceMetrics.ScopeMetrics().AppendEmpty()
-	scopeMetrics.Scope().SetName("otelcol/snmpreceiver")
+	scopeMetrics.Scope().SetName(metadata.ScopeName)
 	scopeMetrics.Scope().SetVersion(h.settings.BuildInfo.Version)
 	h.resourcesByKey[resourceKey] = &resourceMetrics
 	h.metricsByResource[resourceKey] = map[string]*pmetric.Metric{}
@@ -120,7 +122,7 @@ func (h *otelMetricHelper) createResource(resourceKey string, resourceAttributes
 }
 
 // getMetric returns a metric (if already created) by resource key and metric name
-func (h otelMetricHelper) getMetric(resourceKey string, metricName string) *pmetric.Metric {
+func (h otelMetricHelper) getMetric(resourceKey, metricName string) *pmetric.Metric {
 	if h.metricsByResource[resourceKey] == nil {
 		h.metricsByResource[resourceKey] = map[string]*pmetric.Metric{}
 	}
@@ -129,7 +131,7 @@ func (h otelMetricHelper) getMetric(resourceKey string, metricName string) *pmet
 }
 
 // createResource creates a new metric using on the resource key'd resource using the given metric config data
-func (h *otelMetricHelper) createMetric(resourceKey string, metricName string, metricCfg *MetricConfig) (*pmetric.Metric, error) {
+func (h *otelMetricHelper) createMetric(resourceKey, metricName string, metricCfg *MetricConfig) (*pmetric.Metric, error) {
 	resource := h.getResource(resourceKey)
 	if resource == nil {
 		return nil, fmt.Errorf("cannot create metric '%s' as no resource exists for it to be attached", metricName)
@@ -160,7 +162,7 @@ func (h *otelMetricHelper) createMetric(resourceKey string, metricName string, m
 
 // addMetricDataPoint creates a datapoint on the metric (metricName) attached to a resource (resourceKey) and populates it
 // based on the given data
-func (h *otelMetricHelper) addMetricDataPoint(resourceKey string, metricName string, metricCfg *MetricConfig, data SNMPData, attributes map[string]string) (*pmetric.NumberDataPoint, error) {
+func (h *otelMetricHelper) addMetricDataPoint(resourceKey, metricName string, metricCfg *MetricConfig, data snmpData, attributes map[string]string) (*pmetric.NumberDataPoint, error) {
 	metric := h.getMetric(resourceKey, metricName)
 	if metric == nil {
 		return nil, fmt.Errorf("cannot retrieve datapoints from metric '%s' as it does not currently exist", metricName)

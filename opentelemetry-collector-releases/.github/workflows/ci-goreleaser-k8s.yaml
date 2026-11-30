@@ -1,8 +1,11 @@
-name: Continuous Integration - k8s - GoReleaser
+name: CI - k8s - GoReleaser
 
 on:
+  merge_group:
   push:
-    branches: [main]
+    branches:
+      - main
+      - release/*
     paths:
       - "distributions/otelcol-k8s/**"
       - "cmd/**"
@@ -12,7 +15,9 @@ on:
       - "go.mod"
       - "go.sum"
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - release/*
     paths:
       - "distributions/otelcol-k8s/**"
       - "cmd/**"
@@ -22,12 +27,26 @@ on:
       - "go.mod"
       - "go.sum"
 
+permissions:
+  contents: read
+
 jobs:
   check-goreleaser:
-    name: Continuous Integration - k8s - GoReleaser
-    uses: ./.github/workflows/base-ci-goreleaser.yaml
+    name: CI - k8s - GoReleaser
+    uses: $/.github/workflows/base-ci-goreleaser.yaml
     with:
       distribution: otelcol-k8s
       goos: '[ "linux" ]'
-      goarch: '[ "amd64", "arm64", "ppc64le", "s390x" ]'
-    secrets: inherit
+      goarch: '[ "amd64", "arm64", "ppc64le", "riscv64", "s390x" ]'
+    secrets:
+      GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+  check-goreleaser-windows:
+    name: CI - k8s - GoReleaser
+    uses: $/.github/workflows/base-ci-goreleaser.yaml
+    with:
+      distribution: otelcol-k8s
+      goos: '[ "windows" ]'
+      goarch: '[ "386", "amd64", "arm64" ]'
+      runner_os: 'windows-2022'
+    secrets:
+      GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}

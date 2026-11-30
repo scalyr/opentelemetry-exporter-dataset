@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build windows
+//go:build windows && !arm64
 
 package iisreceiver
 
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/strmatch"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/scraperinttest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/pmetrictest"
@@ -19,15 +20,19 @@ func TestIntegration(t *testing.T) {
 	scraperinttest.NewIntegrationTest(
 		NewFactory(),
 		scraperinttest.WithCustomConfig(
-			func(t *testing.T, cfg component.Config, ci *scraperinttest.ContainerInfo) {
+			func(_ *testing.T, cfg component.Config, _ *scraperinttest.ContainerInfo) {
 				rCfg := cfg.(*Config)
-				rCfg.CollectionInterval = 100 * time.Millisecond
-			}),
+				rCfg.ControllerConfig.CollectionInterval = 100 * time.Millisecond
+				rCfg.MetricsBuilderConfig.ResourceAttributes.IisSite.MetricsInclude = []strmatch.Config{{Strict: "Default Web Site"}}
+				rCfg.MetricsBuilderConfig.ResourceAttributes.IisApplicationPool.MetricsInclude = []strmatch.Config{{Strict: "DefaultAppPool"}}
+			},
+		),
 		scraperinttest.WithCompareOptions(
-			pmetrictest.IgnoreResourceAttributeValue("iis.application_pool"),
+			pmetrictest.IgnoreResourceMetricsOrder(),
 			pmetrictest.IgnoreMetricValues(),
 			pmetrictest.IgnoreMetricDataPointsOrder(),
 			pmetrictest.IgnoreStartTimestamp(),
-			pmetrictest.IgnoreTimestamp()),
+			pmetrictest.IgnoreTimestamp(),
+		),
 	).Run(t)
 }

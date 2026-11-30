@@ -4,7 +4,7 @@
 package metrics
 
 import (
-	"math/rand"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,7 +38,7 @@ func TestFloat64RateCalculatorWithTooFrequentUpdate(t *testing.T) {
 	assert.Equal(t, float64(0), r)
 
 	nextTime := initTime
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		nextTime = nextTime.Add(5 * time.Millisecond)
 		r, ok = c.Calculate(mKey, float64(105), nextTime)
 		assert.False(t, ok)
@@ -106,14 +106,14 @@ func TestMapWithExpiryAdd(t *testing.T) {
 	store.Set(Key{MetricMetadata: "key1"}, MetricValue{RawValue: value1})
 	val, ok := store.Get(Key{MetricMetadata: "key1"})
 	store.Unlock()
-	assert.Equal(t, true, ok)
+	assert.True(t, ok)
 	assert.Equal(t, value1, val.RawValue)
 
 	store.Lock()
 	defer store.Unlock()
 	val, ok = store.Get(Key{MetricMetadata: "key2"})
-	assert.Equal(t, false, ok)
-	assert.True(t, val == nil)
+	assert.False(t, ok)
+	assert.Nil(t, val)
 	require.NoError(t, store.Shutdown())
 }
 
@@ -134,7 +134,7 @@ func TestMapWithExpiryCleanup(t *testing.T) {
 
 	val, ok := store.Get(Key{MetricMetadata: "key1"})
 
-	assert.Equal(t, true, ok)
+	assert.True(t, ok)
 	assert.Equal(t, value1, val.RawValue.(float64))
 	assert.Equal(t, 1, store.Size())
 	store.Unlock()
@@ -143,8 +143,8 @@ func TestMapWithExpiryCleanup(t *testing.T) {
 	store.CleanUp(time.Now())
 	store.Lock()
 	val, ok = store.Get(Key{MetricMetadata: "key1"})
-	assert.Equal(t, false, ok)
-	assert.True(t, val == nil)
+	assert.False(t, ok)
+	assert.Nil(t, val)
 	assert.Equal(t, 0, store.Size())
 	store.Unlock()
 }
@@ -158,7 +158,7 @@ func TestMapWithExpiryConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
-		for i := 0; i < 30; i++ {
+		for range 30 {
 			store.Lock()
 			sum, _ := store.Get(Key{MetricMetadata: "sum"})
 			newSum := MetricValue{
@@ -171,7 +171,7 @@ func TestMapWithExpiryConcurrency(t *testing.T) {
 	}()
 
 	go func() {
-		for i := 0; i < 30; i++ {
+		for range 30 {
 			store.Lock()
 			sum, _ := store.Get(Key{MetricMetadata: "sum"})
 			newSum := MetricValue{
@@ -248,37 +248,51 @@ func TestMapKeyNotEqualOnName(t *testing.T) {
 }
 
 func TestSweep(t *testing.T) {
-	sweepEvent := make(chan time.Time)
+	sweepEvent := make(chan time.Time, 2)
+	fakeTicker, push := newFakeTicker()
 	closed := &atomic.Bool{}
-
 	onSweep := func(now time.Time) {
 		sweepEvent <- now
 	}
 
 	mwe := &MapWithExpiry{
-		ttl:      1 * time.Millisecond,
-		lock:     &sync.Mutex{},
-		doneChan: make(chan struct{}),
+		ttl:       0,
+		lock:      &sync.Mutex{},
+		doneChan:  make(chan struct{}),
+		newTicker: func(time.Duration) Ticker { return fakeTicker },
 	}
 
-	start := time.Now()
 	go func() {
 		mwe.sweep(onSweep)
 		closed.Store(true)
 		close(sweepEvent)
 	}()
 
-	for i := 1; i <= 2; i++ {
-		sweepTime := <-sweepEvent
-		tickTime := time.Since(start) + mwe.ttl*time.Duration(i)
-		require.False(t, closed.Load())
-		assert.LessOrEqual(t, mwe.ttl, tickTime)
-		assert.LessOrEqual(t, time.Since(sweepTime), mwe.ttl)
-	}
+	push(time.Unix(100, 0))
+	push(time.Unix(200, 0))
+
+	t1 := <-sweepEvent
+	t2 := <-sweepEvent
+	assert.False(t, closed.Load())
+	assert.Equal(t, time.Unix(100, 0), t1)
+	assert.Equal(t, time.Unix(200, 0), t2)
+
 	require.NoError(t, mwe.Shutdown())
-	for range sweepEvent { // nolint
+	for range sweepEvent { //nolint:revive
 	}
-	if !closed.Load() {
-		t.Errorf("Sweeper did not terminate.")
-	}
+	assert.True(t, closed.Load(), "Sweeper did not terminate.")
+}
+
+type fakeTicker struct {
+	ch chan time.Time
+}
+
+func (f *fakeTicker) C() <-chan time.Time { return f.ch }
+func (*fakeTicker) Stop()                 {}
+
+func newFakeTicker() (*fakeTicker, func(time.Time)) {
+	ch := make(chan time.Time, 10)
+	ft := &fakeTicker{ch: ch}
+	push := func(t time.Time) { ch <- t }
+	return ft, push
 }

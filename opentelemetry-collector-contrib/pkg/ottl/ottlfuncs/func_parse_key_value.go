@@ -5,6 +5,7 @@ package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -13,31 +14,33 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 )
 
-type ParseKeyValueArguments[K any] struct {
+type parseKeyValueArguments[K any] struct {
 	Target        ottl.StringGetter[K]
 	Delimiter     ottl.Optional[string]
 	PairDelimiter ottl.Optional[string]
 }
 
+// NewParseKeyValueFactory returns a factory for the ParseKeyValue OTTL function.
+// See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/pkg/ottl/ottlfuncs/README.md#parsekeyvalue
 func NewParseKeyValueFactory[K any]() ottl.Factory[K] {
-	return ottl.NewFactory("ParseKeyValue", &ParseKeyValueArguments[K]{}, createParseKeyValueFunction[K])
+	return ottl.NewFactory("ParseKeyValue", &parseKeyValueArguments[K]{}, createParseKeyValueFunction[K])
 }
 
 func createParseKeyValueFunction[K any](_ ottl.FunctionContext, oArgs ottl.Arguments) (ottl.ExprFunc[K], error) {
-	args, ok := oArgs.(*ParseKeyValueArguments[K])
+	args, ok := oArgs.(*parseKeyValueArguments[K])
 
 	if !ok {
-		return nil, fmt.Errorf("ParseKeyValueFactory args must be of type *ParseKeyValueArguments[K]")
+		return nil, errors.New("ParseKeyValueFactory args must be of type *parseKeyValueArguments[K]")
 	}
 
 	return parseKeyValue[K](args.Target, args.Delimiter, args.PairDelimiter)
 }
 
-func parseKeyValue[K any](target ottl.StringGetter[K], d ottl.Optional[string], p ottl.Optional[string]) (ottl.ExprFunc[K], error) {
+func parseKeyValue[K any](target ottl.StringGetter[K], d, p ottl.Optional[string]) (ottl.ExprFunc[K], error) {
 	delimiter := "="
 	if !d.IsEmpty() {
 		if d.Get() == "" {
-			return nil, fmt.Errorf("delimiter cannot be set to an empty string")
+			return nil, errors.New("delimiter cannot be set to an empty string")
 		}
 		delimiter = d.Get()
 	}
@@ -45,7 +48,7 @@ func parseKeyValue[K any](target ottl.StringGetter[K], d ottl.Optional[string], 
 	pairDelimiter := " "
 	if !p.IsEmpty() {
 		if p.Get() == "" {
-			return nil, fmt.Errorf("pair delimiter cannot be set to an empty string")
+			return nil, errors.New("pair delimiter cannot be set to an empty string")
 		}
 		pairDelimiter = p.Get()
 	}
@@ -61,7 +64,7 @@ func parseKeyValue[K any](target ottl.StringGetter[K], d ottl.Optional[string], 
 		}
 
 		if source == "" {
-			return nil, fmt.Errorf("cannot parse from empty target")
+			return nil, errors.New("cannot parse from empty target")
 		}
 
 		pairs, err := parseutils.SplitString(source, pairDelimiter)

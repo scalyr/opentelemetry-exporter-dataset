@@ -13,17 +13,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lightstep/go-expohisto/structure"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor"
-	semconv "go.opentelemetry.io/collector/semconv/v1.13.0"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/servicegraphconnector/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/servicegraphconnector/internal/store"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/pdatautil"
 )
 
 const (
@@ -31,21 +33,30 @@ const (
 	clientKind         = "client"
 	serverKind         = "server"
 	virtualNodeLabel   = "virtual_node"
+	secondsUnit        = "s"
 )
 
 var (
-	legacyDefaultLatencyHistogramBuckets = []float64{
-		2, 4, 6, 8, 10, 50, 100, 200, 400, 800, 1000, 1400, 2000, 5000, 10_000, 15_000,
-	}
 	defaultLatencyHistogramBuckets = []float64{
 		0.002, 0.004, 0.006, 0.008, 0.01, 0.05, 0.1, 0.2, 0.4, 0.8, 1, 1.4, 2, 5, 10, 15,
 	}
 
+	// defaultPeerAttributes lists the span attributes used to identify a peer,
+	// in priority order (higher = higher priority). It supports both the current
+	// semantic conventions and their legacy predecessors so spans emitted with
+	// either convention are matched:
+	//   - peer.service.name (current) / "peer.service" (legacy PeerServiceKey).
+	//   - "db.name" (legacy) / db.namespace (DBNamespaceKey, current).
+	//   - "db.system" (legacy) / db.system.name (DBSystemNameKey, current).
 	defaultPeerAttributes = []string{
-		semconv.AttributePeerService, semconv.AttributeDBName, semconv.AttributeDBSystem,
+		"peer.service.name", "peer.service",
+		"db.name", string(conventions.DBNamespaceKey),
+		"db.system", string(conventions.DBSystemNameKey),
 	}
 
-	defaultDatabaseNameAttribute = semconv.AttributeDBName
+	defaultDatabaseNameAttributes = []string{"db.name", string(conventions.DBNamespaceKey)}
+
+	defaultMetricsFlushInterval = 60 * time.Second // 1 DPM
 )
 
 type metricSeries struct {
@@ -70,9 +81,11 @@ type serviceGraphConnector struct {
 	reqClientDurationSecondsCount        map[string]uint64
 	reqClientDurationSecondsSum          map[string]float64
 	reqClientDurationSecondsBucketCounts map[string][]uint64
+	reqClientDurationExpHistogram        map[string]*structure.Histogram[float64]
 	reqServerDurationSecondsCount        map[string]uint64
 	reqServerDurationSecondsSum          map[string]float64
 	reqServerDurationSecondsBucketCounts map[string][]uint64
+	reqServerDurationExpHistogram        map[string]*structure.Histogram[float64]
 	reqDurationBounds                    []float64
 
 	metricMutex sync.RWMutex
@@ -86,16 +99,12 @@ type serviceGraphConnector struct {
 func newConnector(set component.TelemetrySettings, config component.Config, next consumer.Metrics) (*serviceGraphConnector, error) {
 	pConfig := config.(*Config)
 
-	if pConfig.MetricsExporter != "" {
-		set.Logger.Warn("'metrics_exporter' is deprecated and will be removed in a future release. Please remove it from the configuration.")
-	}
-
-	bounds := defaultLatencyHistogramBuckets
-	if legacyLatencyUnitMsFeatureGate.IsEnabled() {
-		bounds = legacyDefaultLatencyHistogramBuckets
-	}
-	if pConfig.LatencyHistogramBuckets != nil {
-		bounds = mapDurationsToFloat(pConfig.LatencyHistogramBuckets)
+	var bounds []float64
+	if pConfig.ExponentialHistogramMaxSize == 0 {
+		bounds = defaultLatencyHistogramBuckets
+		if pConfig.LatencyHistogramBuckets != nil {
+			bounds = mapDurationsToFloat(pConfig.LatencyHistogramBuckets)
+		}
 	}
 
 	if pConfig.CacheLoop <= 0 {
@@ -110,8 +119,14 @@ func newConnector(set component.TelemetrySettings, config component.Config, next
 		pConfig.VirtualNodePeerAttributes = defaultPeerAttributes
 	}
 
-	if pConfig.DatabaseNameAttribute == "" {
-		pConfig.DatabaseNameAttribute = defaultDatabaseNameAttribute
+	if len(pConfig.DatabaseNameAttributes) == 0 {
+		pConfig.DatabaseNameAttributes = defaultDatabaseNameAttributes
+	}
+
+	if pConfig.MetricsFlushInterval == nil {
+		pConfig.MetricsFlushInterval = &defaultMetricsFlushInterval
+	} else if pConfig.MetricsFlushInterval.Nanoseconds() <= 0 {
+		set.Logger.Warn("MetricsFlushInterval is set to 0, metrics will be flushed on every received batch of traces")
 	}
 
 	telemetryBuilder, err := metadata.NewTelemetryBuilder(set)
@@ -130,9 +145,11 @@ func newConnector(set component.TelemetrySettings, config component.Config, next
 		reqClientDurationSecondsCount:        make(map[string]uint64),
 		reqClientDurationSecondsSum:          make(map[string]float64),
 		reqClientDurationSecondsBucketCounts: make(map[string][]uint64),
+		reqClientDurationExpHistogram:        make(map[string]*structure.Histogram[float64]),
 		reqServerDurationSecondsCount:        make(map[string]uint64),
 		reqServerDurationSecondsSum:          make(map[string]float64),
 		reqServerDurationSecondsBucketCounts: make(map[string][]uint64),
+		reqServerDurationExpHistogram:        make(map[string]*structure.Histogram[float64]),
 		reqDurationBounds:                    bounds,
 		keyToMetric:                          make(map[string]metricSeries),
 		shutdownCh:                           make(chan any),
@@ -140,10 +157,10 @@ func newConnector(set component.TelemetrySettings, config component.Config, next
 	}, nil
 }
 
-func (p *serviceGraphConnector) Start(_ context.Context, _ component.Host) error {
+func (p *serviceGraphConnector) Start(ctx context.Context, _ component.Host) error {
 	p.store = store.NewStore(p.config.Store.TTL, p.config.Store.MaxItems, p.onComplete, p.onExpire)
 
-	go p.metricFlushLoop(p.config.MetricsFlushInterval)
+	go p.metricFlushLoop(ctx, *p.config.MetricsFlushInterval)
 
 	go p.cacheLoop(p.config.CacheLoop)
 
@@ -153,7 +170,7 @@ func (p *serviceGraphConnector) Start(_ context.Context, _ component.Host) error
 	return nil
 }
 
-func (p *serviceGraphConnector) metricFlushLoop(flushInterval time.Duration) {
+func (p *serviceGraphConnector) metricFlushLoop(ctx context.Context, flushInterval time.Duration) {
 	if flushInterval <= 0 {
 		return
 	}
@@ -164,7 +181,7 @@ func (p *serviceGraphConnector) metricFlushLoop(flushInterval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			if err := p.flushMetrics(context.Background()); err != nil {
+			if err := p.flushMetrics(ctx); err != nil {
 				p.logger.Error("failed to flush metrics", zap.Error(err))
 			}
 		case <-p.shutdownCh:
@@ -188,13 +205,13 @@ func (p *serviceGraphConnector) flushMetrics(ctx context.Context) error {
 	return p.metricsConsumer.ConsumeMetrics(ctx, md)
 }
 
-func (p *serviceGraphConnector) Shutdown(_ context.Context) error {
+func (p *serviceGraphConnector) Shutdown(context.Context) error {
 	p.logger.Info("Shutting down servicegraphconnector")
 	close(p.shutdownCh)
 	return nil
 }
 
-func (p *serviceGraphConnector) Capabilities() consumer.Capabilities {
+func (*serviceGraphConnector) Capabilities() consumer.Capabilities {
 	return consumer.Capabilities{MutatesData: false}
 }
 
@@ -204,7 +221,7 @@ func (p *serviceGraphConnector) ConsumeTraces(ctx context.Context, td ptrace.Tra
 	}
 
 	// If metricsFlushInterval is not set, flush metrics immediately.
-	if p.config.MetricsFlushInterval <= 0 {
+	if *p.config.MetricsFlushInterval <= 0 {
 		if err := p.flushMetrics(ctx); err != nil {
 			// Not return error here to avoid impacting traces.
 			p.logger.Error("failed to flush metrics", zap.Error(err))
@@ -238,46 +255,131 @@ func (p *serviceGraphConnector) aggregateMetrics(ctx context.Context, td ptrace.
 			for k := 0; k < spans.Len(); k++ {
 				span := spans.At(k)
 
-				connectionType := store.Unknown
-
 				switch span.Kind() {
 				case ptrace.SpanKindProducer:
-					// override connection type and continue processing as span kind client
-					connectionType = store.MessagingSystem
-					fallthrough
-				case ptrace.SpanKindClient:
 					traceID := span.TraceID()
 					key := store.NewKey(traceID, span.SpanID())
 					isNew, err = p.store.UpsertEdge(key, func(e *store.Edge) {
 						e.TraceID = traceID
-						e.ConnectionType = connectionType
+						e.ConnectionType = store.MessagingSystem
 						e.ClientService = serviceName
 						e.ClientLatencySec = spanDuration(span)
 						e.Failed = e.Failed || span.Status().Code() == ptrace.StatusCodeError
 						p.upsertDimensions(clientKind, e.Dimensions, rAttributes, span.Attributes())
 
-						if virtualNodeFeatureGate.IsEnabled() {
-							p.upsertPeerAttributes(p.config.VirtualNodePeerAttributes, e.Peer, span.Attributes())
-						}
+						p.upsertPeerAttributes(p.config.VirtualNodePeerAttributes, e.Peer, span.Attributes())
 
 						// A database request will only have one span, we don't wait for the server
 						// span but just copy details from the client span
-						if dbName, ok := findAttributeValue(p.config.DatabaseNameAttribute, rAttributes, span.Attributes()); ok {
+						if dbName, ok := getFirstMatchingValue(p.config.DatabaseNameAttributes, rAttributes, span.Attributes()); ok {
+							e.ConnectionType = store.Database
+							e.ServerService = dbName
+							e.ServerLatencySec = spanDuration(span)
+						}
+					})
+				case ptrace.SpanKindClient:
+					traceID := span.TraceID()
+					key := store.NewKey(traceID, span.SpanID())
+					isNew, err = p.store.UpsertEdge(key, func(e *store.Edge) {
+						e.TraceID = traceID
+						e.ConnectionType = store.Unknown
+						e.ClientService = serviceName
+						e.ClientLatencySec = spanDuration(span)
+						e.Failed = e.Failed || span.Status().Code() == ptrace.StatusCodeError
+						p.upsertDimensions(clientKind, e.Dimensions, rAttributes, span.Attributes())
+
+						p.upsertPeerAttributes(p.config.VirtualNodePeerAttributes, e.Peer, span.Attributes())
+
+						// A database request will only have one span, we don't wait for the server
+						// span but just copy details from the client span
+						if dbName, ok := getFirstMatchingValue(p.config.DatabaseNameAttributes, rAttributes, span.Attributes()); ok {
 							e.ConnectionType = store.Database
 							e.ServerService = dbName
 							e.ServerLatencySec = spanDuration(span)
 						}
 					})
 				case ptrace.SpanKindConsumer:
-					// override connection type and continue processing as span kind server
-					connectionType = store.MessagingSystem
-					fallthrough
+					// If Links are empty, fall back to parent-based correlation
+					// to preserve backward compatibility.
+					if span.Links().Len() == 0 {
+						traceID := span.TraceID()
+						key := store.NewKey(traceID, span.ParentSpanID())
+						isNew, err = p.store.UpsertEdge(key, func(e *store.Edge) {
+							e.TraceID = traceID
+							e.ConnectionType = store.MessagingSystem
+							e.ServerService = serviceName
+							e.ServerLatencySec = spanDuration(span)
+							e.Failed = e.Failed || span.Status().Code() == ptrace.StatusCodeError
+							p.upsertDimensions(serverKind, e.Dimensions, rAttributes, span.Attributes())
+						})
+
+						if errors.Is(err, store.ErrTooManyItems) {
+							totalDroppedSpans++
+							p.telemetryBuilder.ConnectorServicegraphDroppedSpans.Add(ctx, 1)
+							continue
+						}
+
+						if err != nil {
+							return err
+						}
+
+						if isNew {
+							p.telemetryBuilder.ConnectorServicegraphTotalEdges.Add(ctx, 1)
+						}
+
+						continue
+					}
+
+					// For Links-based correlation, create a consumer-keyed edge and
+					// set ProducerKey so the store can reconcile producer->many consumers.
+					for l := 0; l < span.Links().Len(); l++ {
+						link := span.Links().At(l)
+						if link.TraceID().IsEmpty() || link.SpanID().IsEmpty() {
+							continue
+						}
+						producerTraceID := link.TraceID()
+						producerSpanID := link.SpanID()
+						producerKey := store.NewKey(producerTraceID, producerSpanID)
+
+						consumerTraceID := span.TraceID()
+						consumerKey := store.NewLinkedConsumerKey(
+							span.TraceID(),
+							span.SpanID(),
+							producerTraceID,
+							producerSpanID,
+						)
+
+						isNew, err = p.store.UpsertEdge(consumerKey, func(e *store.Edge) {
+							e.TraceID = consumerTraceID
+							e.ConnectionType = store.MessagingSystem
+							e.ServerService = serviceName
+							e.ServerLatencySec = spanDuration(span)
+							e.ProducerKey = producerKey
+							e.Failed = e.Failed || span.Status().Code() == ptrace.StatusCodeError
+							p.upsertDimensions(serverKind, e.Dimensions, rAttributes, span.Attributes())
+						})
+
+						if errors.Is(err, store.ErrTooManyItems) {
+							totalDroppedSpans++
+							p.telemetryBuilder.ConnectorServicegraphDroppedSpans.Add(ctx, 1)
+							continue
+						}
+
+						if err != nil {
+							return err
+						}
+
+						if isNew {
+							p.telemetryBuilder.ConnectorServicegraphTotalEdges.Add(ctx, 1)
+						}
+					}
+					continue
 				case ptrace.SpanKindServer:
 					traceID := span.TraceID()
 					key := store.NewKey(traceID, span.ParentSpanID())
 					isNew, err = p.store.UpsertEdge(key, func(e *store.Edge) {
 						e.TraceID = traceID
-						e.ConnectionType = connectionType
+						e.ConnectionType = store.Unknown
 						e.ServerService = serviceName
 						e.ServerLatencySec = spanDuration(span)
 						e.Failed = e.Failed || span.Status().Code() == ptrace.StatusCodeError
@@ -308,17 +410,17 @@ func (p *serviceGraphConnector) aggregateMetrics(ctx context.Context, td ptrace.
 	return nil
 }
 
-func (p *serviceGraphConnector) upsertDimensions(kind string, m map[string]string, resourceAttr pcommon.Map, spanAttr pcommon.Map) {
+func (p *serviceGraphConnector) upsertDimensions(kind string, m map[string]string, resourceAttr, spanAttr pcommon.Map) {
 	for _, dim := range p.config.Dimensions {
-		if v, ok := findAttributeValue(dim, resourceAttr, spanAttr); ok {
+		if v, ok := pdatautil.GetAttributeValue(dim, resourceAttr, spanAttr); ok {
 			m[kind+"_"+dim] = v
 		}
 	}
 }
 
-func (p *serviceGraphConnector) upsertPeerAttributes(m []string, peers map[string]string, spanAttr pcommon.Map) {
+func (*serviceGraphConnector) upsertPeerAttributes(m []string, peers map[string]string, spanAttr pcommon.Map) {
 	for _, s := range m {
-		if v, ok := findAttributeValue(s, spanAttr); ok {
+		if v, ok := pdatautil.GetAttributeValue(s, spanAttr); ok {
 			peers[s] = v
 			break
 		}
@@ -344,12 +446,19 @@ func (p *serviceGraphConnector) onExpire(e *store.Edge) {
 		zap.String("connection_type", string(e.ConnectionType)),
 		zap.Stringer("trace_id", e.TraceID),
 	)
+	// Skip incrementing for completed producer edges.
+	if !e.IsMatched {
+		p.telemetryBuilder.ConnectorServicegraphExpiredEdges.Add(context.Background(), 1)
+	}
 
-	p.telemetryBuilder.ConnectorServicegraphExpiredEdges.Add(context.Background(), 1)
+	// Do not convert messaging system edges into virtual nodes on expiry.
+	if e.ConnectionType == store.MessagingSystem {
+		return
+	}
 
-	if virtualNodeFeatureGate.IsEnabled() && len(p.config.VirtualNodePeerAttributes) > 0 {
+	if len(p.config.VirtualNodePeerAttributes) > 0 {
 		e.ConnectionType = store.VirtualNode
-		if len(e.ClientService) == 0 && e.Key.SpanIDIsEmpty() {
+		if e.ClientService == "" && e.Key.SpanIDIsEmpty() {
 			e.ClientService = "user"
 			if p.config.VirtualNodeExtraLabel {
 				e.VirtualNodeLabel = store.ClientVirtualNode
@@ -357,7 +466,7 @@ func (p *serviceGraphConnector) onExpire(e *store.Edge) {
 			p.onComplete(e)
 		}
 
-		if len(e.ServerService) == 0 {
+		if e.ServerService == "" {
 			e.ServerService = p.getPeerHost(p.config.VirtualNodePeerAttributes, e.Peer)
 			if p.config.VirtualNodeExtraLabel {
 				e.VirtualNodeLabel = store.ServerVirtualNode
@@ -415,23 +524,53 @@ func (p *serviceGraphConnector) updateDurationMetrics(key string, serverDuration
 }
 
 func (p *serviceGraphConnector) updateServerDurationMetrics(key string, duration float64) {
-	index := sort.SearchFloat64s(p.reqDurationBounds, duration) // Search bucket index
-	if _, ok := p.reqServerDurationSecondsBucketCounts[key]; !ok {
-		p.reqServerDurationSecondsBucketCounts[key] = make([]uint64, len(p.reqDurationBounds)+1)
+	if p.reqDurationBounds == nil {
+		histogram, ok := p.reqServerDurationExpHistogram[key]
+		if !ok {
+			histogram = new(structure.Histogram[float64])
+			cfg := structure.NewConfig(
+				structure.WithMaxSize(p.config.ExponentialHistogramMaxSize),
+			)
+			histogram.Init(cfg)
+			p.reqServerDurationExpHistogram[key] = histogram
+		}
+
+		histogram.Update(duration)
+	} else {
+		index := sort.SearchFloat64s(p.reqDurationBounds, duration) // Search bucket index
+		if _, ok := p.reqServerDurationSecondsBucketCounts[key]; !ok {
+			p.reqServerDurationSecondsBucketCounts[key] = make([]uint64, len(p.reqDurationBounds)+1)
+		}
+
+		p.reqServerDurationSecondsSum[key] += duration
+		p.reqServerDurationSecondsCount[key]++
+		p.reqServerDurationSecondsBucketCounts[key][index]++
 	}
-	p.reqServerDurationSecondsSum[key] += duration
-	p.reqServerDurationSecondsCount[key]++
-	p.reqServerDurationSecondsBucketCounts[key][index]++
 }
 
 func (p *serviceGraphConnector) updateClientDurationMetrics(key string, duration float64) {
-	index := sort.SearchFloat64s(p.reqDurationBounds, duration) // Search bucket index
-	if _, ok := p.reqClientDurationSecondsBucketCounts[key]; !ok {
-		p.reqClientDurationSecondsBucketCounts[key] = make([]uint64, len(p.reqDurationBounds)+1)
+	if p.reqDurationBounds == nil {
+		histogram, ok := p.reqClientDurationExpHistogram[key]
+		if !ok {
+			histogram = new(structure.Histogram[float64])
+			cfg := structure.NewConfig(
+				structure.WithMaxSize(p.config.ExponentialHistogramMaxSize),
+			)
+			histogram.Init(cfg)
+			p.reqClientDurationExpHistogram[key] = histogram
+		}
+
+		histogram.Update(duration)
+	} else {
+		index := sort.SearchFloat64s(p.reqDurationBounds, duration) // Search bucket index
+		if _, ok := p.reqClientDurationSecondsBucketCounts[key]; !ok {
+			p.reqClientDurationSecondsBucketCounts[key] = make([]uint64, len(p.reqDurationBounds)+1)
+		}
+
+		p.reqClientDurationSecondsSum[key] += duration
+		p.reqClientDurationSecondsCount[key]++
+		p.reqClientDurationSecondsBucketCounts[key][index]++
 	}
-	p.reqClientDurationSecondsSum[key] += duration
-	p.reqClientDurationSecondsCount[key]++
-	p.reqClientDurationSecondsBucketCounts[key][index]++
 }
 
 func buildDimensions(e *store.Edge) pcommon.Map {
@@ -449,6 +588,11 @@ func buildDimensions(e *store.Edge) pcommon.Map {
 func addExtraLabel(dimensions pcommon.Map, label, value string) pcommon.Map {
 	dimensions.PutStr(label, value)
 	return dimensions
+}
+
+// nowWithOffset returns the current time minus the configured offset
+func (p *serviceGraphConnector) nowWithOffset() time.Time {
+	return time.Now().Add(-p.config.MetricsTimestampOffset)
 }
 
 func (p *serviceGraphConnector) buildMetrics() (pmetric.Metrics, error) {
@@ -482,7 +626,7 @@ func (p *serviceGraphConnector) collectCountMetrics(ilm pmetric.ScopeMetrics) er
 		for key, c := range p.reqTotal {
 			dpCalls := mCount.Sum().DataPoints().AppendEmpty()
 			dpCalls.SetStartTimestamp(pcommon.NewTimestampFromTime(p.startTime))
-			dpCalls.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			dpCalls.SetTimestamp(pcommon.NewTimestampFromTime(p.nowWithOffset()))
 			dpCalls.SetIntValue(c)
 
 			dimensions, ok := p.dimensionsForSeries(key)
@@ -504,7 +648,7 @@ func (p *serviceGraphConnector) collectCountMetrics(ilm pmetric.ScopeMetrics) er
 		for key, c := range p.reqFailedTotal {
 			dpCalls := mCount.Sum().DataPoints().AppendEmpty()
 			dpCalls.SetStartTimestamp(pcommon.NewTimestampFromTime(p.startTime))
-			dpCalls.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			dpCalls.SetTimestamp(pcommon.NewTimestampFromTime(p.nowWithOffset()))
 			dpCalls.SetIntValue(c)
 
 			dimensions, ok := p.dimensionsForSeries(key)
@@ -520,12 +664,7 @@ func (p *serviceGraphConnector) collectCountMetrics(ilm pmetric.ScopeMetrics) er
 }
 
 func (p *serviceGraphConnector) collectLatencyMetrics(ilm pmetric.ScopeMetrics) error {
-	// TODO: Remove this once legacy metric names are removed
-	if legacyMetricNamesFeatureGate.IsEnabled() {
-		return p.collectServerLatencyMetrics(ilm, "traces_service_graph_request_duration_seconds")
-	}
-
-	if err := p.collectServerLatencyMetrics(ilm, "traces_service_graph_request_server_seconds"); err != nil {
+	if err := p.collectServerLatencyMetrics(ilm, "traces_service_graph_request_server"); err != nil {
 		return err
 	}
 
@@ -533,12 +672,82 @@ func (p *serviceGraphConnector) collectLatencyMetrics(ilm pmetric.ScopeMetrics) 
 }
 
 func (p *serviceGraphConnector) collectClientLatencyMetrics(ilm pmetric.ScopeMetrics) error {
-	if len(p.reqServerDurationSecondsCount) > 0 {
-		mDuration := ilm.Metrics().AppendEmpty()
-		mDuration.SetName("traces_service_graph_request_client_seconds")
+	timestamp := pcommon.NewTimestampFromTime(p.nowWithOffset())
+	mDuration := pmetric.NewMetric()
+	mDuration.SetName("traces_service_graph_request_client")
+	mDuration.SetUnit(secondsUnit)
+
+	if p.reqDurationBounds == nil {
+		mDuration.SetEmptyExponentialHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		for key, expHistogram := range p.reqClientDurationExpHistogram {
+			dpDuration := mDuration.ExponentialHistogram().DataPoints().AppendEmpty()
+			dpDuration.SetTimestamp(timestamp)
+			dpDuration.SetStartTimestamp(pcommon.NewTimestampFromTime(p.startTime))
+			dimensions, ok := p.dimensionsForSeries(key)
+			if !ok {
+				return fmt.Errorf("failed to find dimensions for key %s", key)
+			}
+
+			dimensions.CopyTo(dpDuration.Attributes())
+			dpDuration.SetCount(expHistogram.Count())
+			dpDuration.SetSum(expHistogram.Sum())
+			pdatautil.ExpoHistToExponentialDataPoint(expHistogram, dpDuration)
+		}
+		mDuration.CopyTo(ilm.Metrics().AppendEmpty())
+	} else if len(p.reqClientDurationSecondsCount) > 0 {
 		// TODO: Support other aggregation temporalities
 		mDuration.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
-		timestamp := pcommon.NewTimestampFromTime(time.Now())
+		timestamp := pcommon.NewTimestampFromTime(p.nowWithOffset())
+
+		for key := range p.reqClientDurationSecondsCount {
+			dpDuration := mDuration.Histogram().DataPoints().AppendEmpty()
+			dpDuration.SetStartTimestamp(pcommon.NewTimestampFromTime(p.startTime))
+			dpDuration.SetTimestamp(timestamp)
+			dpDuration.ExplicitBounds().FromRaw(p.reqDurationBounds)
+			dpDuration.BucketCounts().FromRaw(p.reqClientDurationSecondsBucketCounts[key])
+			dpDuration.SetCount(p.reqClientDurationSecondsCount[key])
+			dpDuration.SetSum(p.reqClientDurationSecondsSum[key])
+
+			// TODO: Support exemplars
+			dimensions, ok := p.dimensionsForSeries(key)
+			if !ok {
+				return fmt.Errorf("failed to find dimensions for key %s", key)
+			}
+
+			dimensions.CopyTo(dpDuration.Attributes())
+		}
+		mDuration.CopyTo(ilm.Metrics().AppendEmpty())
+	}
+	return nil
+}
+
+func (p *serviceGraphConnector) collectServerLatencyMetrics(ilm pmetric.ScopeMetrics, mName string) error {
+	timestamp := pcommon.NewTimestampFromTime(time.Now())
+	mDuration := pmetric.NewMetric()
+	mDuration.SetName(mName)
+	mDuration.SetUnit(secondsUnit)
+
+	if p.reqDurationBounds == nil {
+		mDuration.SetEmptyExponentialHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		for key, expHistogram := range p.reqServerDurationExpHistogram {
+			dpDuration := mDuration.ExponentialHistogram().DataPoints().AppendEmpty()
+			dpDuration.SetTimestamp(timestamp)
+			dpDuration.SetStartTimestamp(pcommon.NewTimestampFromTime(p.startTime))
+			dimensions, ok := p.dimensionsForSeries(key)
+			if !ok {
+				return fmt.Errorf("failed to find dimensions for key %s", key)
+			}
+
+			dimensions.CopyTo(dpDuration.Attributes())
+			dpDuration.SetCount(expHistogram.Count())
+			dpDuration.SetSum(expHistogram.Sum())
+			pdatautil.ExpoHistToExponentialDataPoint(expHistogram, dpDuration)
+		}
+		mDuration.CopyTo(ilm.Metrics().AppendEmpty())
+	} else if len(p.reqServerDurationSecondsCount) > 0 {
+		// TODO: Support other aggregation temporalities
+		mDuration.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		timestamp := pcommon.NewTimestampFromTime(p.nowWithOffset())
 
 		for key := range p.reqServerDurationSecondsCount {
 			dpDuration := mDuration.Histogram().DataPoints().AppendEmpty()
@@ -557,36 +766,7 @@ func (p *serviceGraphConnector) collectClientLatencyMetrics(ilm pmetric.ScopeMet
 
 			dimensions.CopyTo(dpDuration.Attributes())
 		}
-	}
-	return nil
-}
-
-func (p *serviceGraphConnector) collectServerLatencyMetrics(ilm pmetric.ScopeMetrics, mName string) error {
-	if len(p.reqServerDurationSecondsCount) > 0 {
-		mDuration := ilm.Metrics().AppendEmpty()
-		mDuration.SetName(mName)
-		// TODO: Support other aggregation temporalities
-		mDuration.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
-		timestamp := pcommon.NewTimestampFromTime(time.Now())
-
-		for key := range p.reqServerDurationSecondsCount {
-
-			dpDuration := mDuration.Histogram().DataPoints().AppendEmpty()
-			dpDuration.SetStartTimestamp(pcommon.NewTimestampFromTime(p.startTime))
-			dpDuration.SetTimestamp(timestamp)
-			dpDuration.ExplicitBounds().FromRaw(p.reqDurationBounds)
-			dpDuration.BucketCounts().FromRaw(p.reqClientDurationSecondsBucketCounts[key])
-			dpDuration.SetCount(p.reqClientDurationSecondsCount[key])
-			dpDuration.SetSum(p.reqClientDurationSecondsSum[key])
-
-			// TODO: Support exemplars
-			dimensions, ok := p.dimensionsForSeries(key)
-			if !ok {
-				return fmt.Errorf("failed to find dimensions for key %s", key)
-			}
-
-			dimensions.CopyTo(dpDuration.Attributes())
-		}
+		mDuration.CopyTo(ilm.Metrics().AppendEmpty())
 	}
 	return nil
 }
@@ -596,11 +776,13 @@ func (p *serviceGraphConnector) buildMetricKey(clientName, serverName, connectio
 	metricKey.WriteString(clientName + metricKeySeparator + serverName + metricKeySeparator + connectionType + metricKeySeparator + failed)
 
 	for _, dimName := range p.config.Dimensions {
-		dim, ok := edgeDimensions[dimName]
-		if !ok {
-			continue
+		for _, kind := range []string{clientKind, serverKind} {
+			dim, ok := edgeDimensions[kind+"_"+dimName]
+			if !ok {
+				continue
+			}
+			metricKey.WriteString(metricKeySeparator + kind + "_" + dimName + "_" + dim)
 		}
-		metricKey.WriteString(metricKeySeparator + dim)
 	}
 
 	return metricKey.String()
@@ -619,7 +801,7 @@ func (p *serviceGraphConnector) storeExpirationLoop(d time.Duration) {
 	}
 }
 
-func (p *serviceGraphConnector) getPeerHost(m []string, peers map[string]string) string {
+func (*serviceGraphConnector) getPeerHost(m []string, peers map[string]string) string {
 	peerStr := "unknown"
 	for _, s := range m {
 		if peer, ok := peers[s]; ok {
@@ -641,7 +823,6 @@ func (p *serviceGraphConnector) cacheLoop(d time.Duration) {
 			return
 		}
 	}
-
 }
 
 // cleanCache removes series that have not been updated in 15 minutes
@@ -665,6 +846,8 @@ func (p *serviceGraphConnector) cleanCache() {
 		delete(p.reqServerDurationSecondsCount, key)
 		delete(p.reqServerDurationSecondsSum, key)
 		delete(p.reqServerDurationSecondsBucketCounts, key)
+		delete(p.reqServerDurationExpHistogram, key)
+		delete(p.reqClientDurationExpHistogram, key)
 	}
 	p.seriesMutex.Unlock()
 
@@ -677,24 +860,13 @@ func (p *serviceGraphConnector) cleanCache() {
 
 // spanDuration returns the duration of the given span in seconds (legacy ms).
 func spanDuration(span ptrace.Span) float64 {
-	if legacyLatencyUnitMsFeatureGate.IsEnabled() {
-		return float64(span.EndTimestamp()-span.StartTimestamp()) / float64(time.Millisecond.Nanoseconds())
-	}
 	return float64(span.EndTimestamp()-span.StartTimestamp()) / float64(time.Second.Nanoseconds())
-}
-
-// durationToFloat converts the given duration to the number of seconds (legacy ms) it represents.
-func durationToFloat(d time.Duration) float64 {
-	if legacyLatencyUnitMsFeatureGate.IsEnabled() {
-		return float64(d.Milliseconds())
-	}
-	return d.Seconds()
 }
 
 func mapDurationsToFloat(vs []time.Duration) []float64 {
 	vsm := make([]float64, len(vs))
 	for i, v := range vs {
-		vsm[i] = durationToFloat(v)
+		vsm[i] = v.Seconds()
 	}
 	return vsm
 }

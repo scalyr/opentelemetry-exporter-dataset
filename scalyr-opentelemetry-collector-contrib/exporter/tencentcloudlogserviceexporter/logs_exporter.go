@@ -21,11 +21,12 @@ func newLogsExporter(set exporter.Settings, cfg component.Config) (exporter.Logs
 
 	l.client = newLogServiceClient(cfg.(*Config), set.Logger)
 
-	return exporterhelper.NewLogsExporter(
+	return exporterhelper.NewLogs(
 		context.TODO(),
 		set,
 		cfg,
-		l.pushLogsData)
+		l.pushLogsData,
+	)
 }
 
 type logServiceLogsSender struct {
@@ -35,7 +36,8 @@ type logServiceLogsSender struct {
 
 func (s *logServiceLogsSender) pushLogsData(
 	_ context.Context,
-	md plog.Logs) error {
+	md plog.Logs,
+) error {
 	var err error
 	clsLogs := convertLogs(md)
 	if len(clsLogs) > 0 {

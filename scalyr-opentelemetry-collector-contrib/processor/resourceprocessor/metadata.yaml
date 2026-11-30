@@ -1,13 +1,16 @@
+display_name: Resource Processor
 type: resource
-scope_name: otelcol/resource
 
 status:
   class: processor
   stability:
+    development: [profiles]
     beta: [traces, metrics, logs]
-  distributions: [core, contrib]
+  distributions: [core, contrib, k8s]
+  warnings: [Identity Conflict]
   codeowners:
-    active: [dmitryax]
+    active: [jinja2, jkoronaAtCisco]
+    emeritus: [dmitryax]
 
 tests:
   config:

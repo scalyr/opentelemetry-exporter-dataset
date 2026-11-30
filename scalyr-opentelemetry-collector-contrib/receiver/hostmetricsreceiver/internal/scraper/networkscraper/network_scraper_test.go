@@ -14,8 +14,8 @@ import (
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
-	"go.opentelemetry.io/collector/receiver/receivertest"
-	"go.opentelemetry.io/collector/receiver/scrapererror"
+	"go.opentelemetry.io/collector/scraper/scrapererror"
+	"go.opentelemetry.io/collector/scraper/scrapertest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/filter/filterset"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver/internal"
@@ -37,14 +37,14 @@ func TestScrape(t *testing.T) {
 		initializationErr       string
 		expectedErr             string
 		expectedErrCount        int
-		mutateScraper           func(*scraper)
+		mutateScraper           func(*networkScraper)
 	}
 
 	testCases := []testCase{
 		{
 			name: "Standard",
 			config: &Config{
-				MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 			},
 			expectConntrakMetrics:   true,
 			expectConnectionsMetric: true,
@@ -52,7 +52,7 @@ func TestScrape(t *testing.T) {
 		{
 			name: "Standard with direction removed",
 			config: &Config{
-				MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 			},
 			expectConntrakMetrics:   true,
 			expectConnectionsMetric: true,
@@ -60,7 +60,7 @@ func TestScrape(t *testing.T) {
 		{
 			name: "Validate Start Time",
 			config: &Config{
-				MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 			},
 			bootTimeFunc:            func(context.Context) (uint64, error) { return 100, nil },
 			expectConntrakMetrics:   true,
@@ -70,7 +70,7 @@ func TestScrape(t *testing.T) {
 		{
 			name: "Include Filter that matches nothing",
 			config: &Config{
-				MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 				Include:              MatchConfig{filterset.Config{MatchType: "strict"}, []string{"@*^#&*$^#)"}},
 			},
 			expectConntrakMetrics:   false,
@@ -79,7 +79,7 @@ func TestScrape(t *testing.T) {
 		{
 			name: "Invalid Include Filter",
 			config: &Config{
-				MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 				Include:              MatchConfig{Interfaces: []string{"test"}},
 			},
 			newErrRegex:             "^error creating network interface include filters:",
@@ -88,7 +88,7 @@ func TestScrape(t *testing.T) {
 		{
 			name: "Invalid Exclude Filter",
 			config: &Config{
-				MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 				Exclude:              MatchConfig{Interfaces: []string{"test"}},
 			},
 			newErrRegex:             "^error creating network interface exclude filters:",
@@ -111,7 +111,7 @@ func TestScrape(t *testing.T) {
 		},
 		{
 			name:             "Connections Error",
-			config:           &Config{MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig()},
+			config:           &Config{MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig()},
 			connectionsFunc:  func(context.Context, string) ([]net.ConnectionStat, error) { return nil, errors.New("err3") },
 			expectedErr:      "failed to read TCP connections: err3",
 			expectedErrCount: connectionsMetricsLen,
@@ -119,7 +119,7 @@ func TestScrape(t *testing.T) {
 		{
 			name: "Conntrack error ignored if metric disabled",
 			config: &Config{
-				MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(), // conntrack metrics are disabled by default
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(), // conntrack metrics are disabled by default
 			},
 			conntrackFunc:           func(context.Context) ([]net.FilterStat, error) { return nil, errors.New("conntrack failed") },
 			expectConntrakMetrics:   true,
@@ -128,7 +128,7 @@ func TestScrape(t *testing.T) {
 		{
 			name: "Connections metrics is disabled",
 			config: func() *Config {
-				cfg := Config{MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig()}
+				cfg := Config{MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig()}
 				cfg.MetricsBuilderConfig.Metrics.SystemNetworkConnections.Enabled = false
 				return &cfg
 			}(),
@@ -141,7 +141,7 @@ func TestScrape(t *testing.T) {
 
 	for _, test := range testCases {
 		t.Run(test.name, func(t *testing.T) {
-			scraper, err := newNetworkScraper(context.Background(), receivertest.NewNopSettings(), test.config)
+			scraper, err := newNetworkScraper(t.Context(), scrapertest.NewNopSettings(metadata.Type), test.config)
 			if test.mutateScraper != nil {
 				test.mutateScraper(scraper)
 			}
@@ -165,14 +165,14 @@ func TestScrape(t *testing.T) {
 				scraper.conntrack = test.conntrackFunc
 			}
 
-			err = scraper.start(context.Background(), componenttest.NewNopHost())
+			err = scraper.start(t.Context(), componenttest.NewNopHost())
 			if test.initializationErr != "" {
 				assert.EqualError(t, err, test.initializationErr)
 				return
 			}
 			require.NoError(t, err, "Failed to initialize network scraper: %v", err)
 
-			md, err := scraper.scrape(context.Background())
+			md, err := scraper.scrape(t.Context())
 			if test.expectedErr != "" {
 				assert.EqualError(t, err, test.expectedErr)
 
@@ -227,11 +227,13 @@ func assertNetworkIOMetricValid(t *testing.T, metric pmetric.Metric, expectedNam
 }
 
 func assertNetworkConnectionsMetricValid(t *testing.T, metric pmetric.Metric) {
-	assert.Equal(t, metric.Name(), "system.network.connections")
+	assert.Equal(t, "system.network.connections", metric.Name())
 	internal.AssertSumMetricHasAttributeValue(t, metric, 0, "protocol",
-		pcommon.NewValueStr(metadata.AttributeProtocolTcp.String()))
+		pcommon.NewValueStr(metadata.AttributeProtocolTCP.String()))
 	internal.AssertSumMetricHasAttribute(t, metric, 0, "state")
-	// Flaky test gives 12 or 13, so bound it
-	assert.LessOrEqual(t, 12, metric.Sum().DataPoints().Len())
+	// allTCPStates has 11 entries on Linux (network_linux.go) and 12 on other
+	// platforms (network_others.go); flakiness can add one extra auto-vivified
+	// state on top of that, so bound to [11, 13].
+	assert.LessOrEqual(t, 11, metric.Sum().DataPoints().Len())
 	assert.GreaterOrEqual(t, 13, metric.Sum().DataPoints().Len())
 }

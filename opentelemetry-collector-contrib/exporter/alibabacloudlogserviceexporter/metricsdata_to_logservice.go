@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	sls "github.com/aliyun/aliyun-log-go-sdk"
-	"github.com/gogo/protobuf/proto"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.uber.org/zap"
@@ -26,26 +25,26 @@ const (
 	summaryLabelKey    = "quantile"
 )
 
-type KeyValue struct {
+type keyValue struct {
 	Key   string
 	Value string
 }
 
-type KeyValues struct {
-	keyValues []KeyValue
+type keyValues struct {
+	keyValues []keyValue
 }
 
-func (kv *KeyValues) Len() int { return len(kv.keyValues) }
-func (kv *KeyValues) Swap(i, j int) {
+func (kv *keyValues) Len() int { return len(kv.keyValues) }
+func (kv *keyValues) Swap(i, j int) {
 	kv.keyValues[i], kv.keyValues[j] = kv.keyValues[j], kv.keyValues[i]
 }
-func (kv *KeyValues) Less(i, j int) bool { return kv.keyValues[i].Key < kv.keyValues[j].Key }
+func (kv *keyValues) Less(i, j int) bool { return kv.keyValues[i].Key < kv.keyValues[j].Key }
 
-func (kv *KeyValues) Sort() {
+func (kv *keyValues) Sort() {
 	sort.Sort(kv)
 }
 
-func (kv *KeyValues) Replace(key, value string) {
+func (kv *keyValues) Replace(key, value string) {
 	key = sanitize(key)
 	findIndex := sort.Search(len(kv.keyValues), func(index int) bool {
 		return kv.keyValues[index].Key >= key
@@ -55,28 +54,28 @@ func (kv *KeyValues) Replace(key, value string) {
 	}
 }
 
-func (kv *KeyValues) Append(key, value string) {
+func (kv *keyValues) Append(key, value string) {
 	key = sanitize(key)
-	kv.keyValues = append(kv.keyValues, KeyValue{
+	kv.keyValues = append(kv.keyValues, keyValue{
 		key,
 		value,
 	})
 }
 
-func (kv *KeyValues) Clone() KeyValues {
-	var newKeyValues KeyValues
-	newKeyValues.keyValues = make([]KeyValue, len(kv.keyValues))
+func (kv *keyValues) Clone() keyValues {
+	var newKeyValues keyValues
+	newKeyValues.keyValues = make([]keyValue, len(kv.keyValues))
 	copy(newKeyValues.keyValues, kv.keyValues)
 	return newKeyValues
 }
 
-func (kv *KeyValues) String() string {
+func (kv *keyValues) String() string {
 	var builder strings.Builder
 	kv.labelToStringBuilder(&builder)
 	return builder.String()
 }
 
-func (kv *KeyValues) labelToStringBuilder(sb *strings.Builder) {
+func (kv *keyValues) labelToStringBuilder(sb *strings.Builder) {
 	for index, label := range kv.keyValues {
 		sb.WriteString(label.Key)
 		sb.WriteString("#$#")
@@ -111,57 +110,49 @@ func formatMetricName(name string) string {
 
 func newMetricLogFromRaw(
 	name string,
-	labels KeyValues,
+	labels keyValues,
 	nsec int64,
-	value float64) *sls.Log {
+	value float64,
+) *sls.Log {
 	labels.Sort()
 	return &sls.Log{
-		Time: proto.Uint32(uint32(nsec / 1e9)),
+		Time: new(uint32(nsec / 1e9)),
 		Contents: []*sls.LogContent{
 			{
-				Key:   proto.String(metricNameKey),
-				Value: proto.String(formatMetricName(name)),
+				Key:   new(metricNameKey),
+				Value: new(formatMetricName(name)),
 			},
 			{
-				Key:   proto.String(labelsKey),
-				Value: proto.String(labels.String()),
+				Key:   new(labelsKey),
+				Value: new(labels.String()),
 			},
 			{
-				Key:   proto.String(timeNanoKey),
-				Value: proto.String(strconv.FormatInt(nsec, 10)),
+				Key:   new(timeNanoKey),
+				Value: new(strconv.FormatInt(nsec, 10)),
 			},
 			{
-				Key:   proto.String(valueKey),
-				Value: proto.String(strconv.FormatFloat(value, 'g', -1, 64)),
+				Key:   new(valueKey),
+				Value: new(strconv.FormatFloat(value, 'g', -1, 64)),
 			},
 		},
 	}
 }
 
-func min(l, r int) int {
-	if l < r {
-		return l
-	}
-	return r
-}
-
-func resourceToMetricLabels(labels *KeyValues, resource pcommon.Resource) {
+func resourceToMetricLabels(labels *keyValues, resource pcommon.Resource) {
 	attrs := resource.Attributes()
-	attrs.Range(func(k string, v pcommon.Value) bool {
+	for k, v := range attrs.All() {
 		labels.Append(k, v.AsString())
-		return true
-	})
+	}
 }
 
-func numberMetricsToLogs(name string, data pmetric.NumberDataPointSlice, defaultLabels KeyValues) (logs []*sls.Log) {
+func numberMetricsToLogs(name string, data pmetric.NumberDataPointSlice, defaultLabels keyValues) (logs []*sls.Log) {
 	for i := 0; i < data.Len(); i++ {
 		dataPoint := data.At(i)
 		attributeMap := dataPoint.Attributes()
 		labels := defaultLabels.Clone()
-		attributeMap.Range(func(k string, v pcommon.Value) bool {
+		for k, v := range attributeMap.All() {
 			labels.Append(k, v.AsString())
-			return true
-		})
+		}
 		switch dataPoint.ValueType() {
 		case pmetric.NumberDataPointValueTypeInt:
 			logs = append(logs,
@@ -184,23 +175,23 @@ func numberMetricsToLogs(name string, data pmetric.NumberDataPointSlice, default
 	return logs
 }
 
-func doubleHistogramMetricsToLogs(name string, data pmetric.HistogramDataPointSlice, defaultLabels KeyValues) (logs []*sls.Log) {
+func doubleHistogramMetricsToLogs(name string, data pmetric.HistogramDataPointSlice, defaultLabels keyValues) (logs []*sls.Log) {
 	for i := 0; i < data.Len(); i++ {
 		dataPoint := data.At(i)
 		attributeMap := dataPoint.Attributes()
 		labels := defaultLabels.Clone()
-		attributeMap.Range(func(k string, v pcommon.Value) bool {
+		for k, v := range attributeMap.All() {
 			labels.Append(k, v.AsString())
-			return true
-		})
-		logs = append(logs, newMetricLogFromRaw(name+"_sum",
-			labels,
-			int64(dataPoint.Timestamp()),
-			dataPoint.Sum()))
-		logs = append(logs, newMetricLogFromRaw(name+"_count",
-			labels,
-			int64(dataPoint.Timestamp()),
-			float64(dataPoint.Count())))
+		}
+		logs = append(logs,
+			newMetricLogFromRaw(name+"_sum",
+				labels,
+				int64(dataPoint.Timestamp()),
+				dataPoint.Sum()),
+			newMetricLogFromRaw(name+"_count",
+				labels,
+				int64(dataPoint.Timestamp()),
+				float64(dataPoint.Count())))
 
 		bounds := dataPoint.ExplicitBounds()
 		boundsStr := make([]string, bounds.Len()+1)
@@ -214,7 +205,7 @@ func doubleHistogramMetricsToLogs(name string, data pmetric.HistogramDataPointSl
 		bucketLabels := labels.Clone()
 		bucketLabels.Append(bucketLabelKey, "")
 		bucketLabels.Sort()
-		for i := 0; i < bucketCount; i++ {
+		for i := range bucketCount {
 			bucket := dataPoint.BucketCounts().At(i)
 			bucketLabels.Replace(bucketLabelKey, boundsStr[i])
 
@@ -225,30 +216,30 @@ func doubleHistogramMetricsToLogs(name string, data pmetric.HistogramDataPointSl
 					bucketLabels,
 					int64(dataPoint.Timestamp()),
 					float64(bucket),
-				))
+				),
+			)
 		}
-
 	}
 	return logs
 }
 
-func doubleSummaryMetricsToLogs(name string, data pmetric.SummaryDataPointSlice, defaultLabels KeyValues) (logs []*sls.Log) {
+func doubleSummaryMetricsToLogs(name string, data pmetric.SummaryDataPointSlice, defaultLabels keyValues) (logs []*sls.Log) {
 	for i := 0; i < data.Len(); i++ {
 		dataPoint := data.At(i)
 		attributeMap := dataPoint.Attributes()
 		labels := defaultLabels.Clone()
-		attributeMap.Range(func(k string, v pcommon.Value) bool {
+		for k, v := range attributeMap.All() {
 			labels.Append(k, v.AsString())
-			return true
-		})
-		logs = append(logs, newMetricLogFromRaw(name+"_sum",
-			labels,
-			int64(dataPoint.Timestamp()),
-			dataPoint.Sum()))
-		logs = append(logs, newMetricLogFromRaw(name+"_count",
-			labels,
-			int64(dataPoint.Timestamp()),
-			float64(dataPoint.Count())))
+		}
+		logs = append(logs,
+			newMetricLogFromRaw(name+"_sum",
+				labels,
+				int64(dataPoint.Timestamp()),
+				dataPoint.Sum()),
+			newMetricLogFromRaw(name+"_count",
+				labels,
+				int64(dataPoint.Timestamp()),
+				float64(dataPoint.Count())))
 
 		// Adding the "quantile" dimension.
 		summaryLabels := labels.Clone()
@@ -268,7 +259,7 @@ func doubleSummaryMetricsToLogs(name string, data pmetric.SummaryDataPointSlice,
 	return logs
 }
 
-func metricDataToLogServiceData(md pmetric.Metric, defaultLabels KeyValues) (logs []*sls.Log) {
+func metricDataToLogServiceData(md pmetric.Metric, defaultLabels keyValues) (logs []*sls.Log) {
 	//exhaustive:enforce
 	switch md.Type() {
 	case pmetric.MetricTypeEmpty, pmetric.MetricTypeExponentialHistogram:
@@ -289,11 +280,10 @@ func metricsDataToLogServiceData(
 	_ *zap.Logger,
 	md pmetric.Metrics,
 ) (logs []*sls.Log) {
-
 	resMetrics := md.ResourceMetrics()
 	for i := 0; i < resMetrics.Len(); i++ {
 		resMetricSlice := resMetrics.At(i)
-		var defaultLabels KeyValues
+		var defaultLabels keyValues
 		resourceToMetricLabels(&defaultLabels, resMetricSlice.Resource())
 		insMetricSlice := resMetricSlice.ScopeMetrics()
 		for j := 0; j < insMetricSlice.Len(); j++ {

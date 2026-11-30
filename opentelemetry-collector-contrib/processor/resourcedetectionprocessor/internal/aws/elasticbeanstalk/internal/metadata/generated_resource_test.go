@@ -9,55 +9,66 @@ import (
 )
 
 func TestResourceBuilder(t *testing.T) {
-	for _, test := range []string{"default", "all_set", "none_set"} {
-		t.Run(test, func(t *testing.T) {
-			cfg := loadResourceAttributesConfig(t, test)
+	for _, tt := range []string{"default", "all_set", "none_set"} {
+		t.Run(tt, func(t *testing.T) {
+			cfg := loadResourceAttributesConfig(t, tt)
 			rb := NewResourceBuilder(cfg)
 			rb.SetCloudPlatform("cloud.platform-val")
 			rb.SetCloudProvider("cloud.provider-val")
 			rb.SetDeploymentEnvironment("deployment.environment-val")
+			rb.SetDeploymentEnvironmentName("deployment.environment.name-val")
+			rb.SetDeploymentID("deployment.id-val")
 			rb.SetServiceInstanceID("service.instance.id-val")
 			rb.SetServiceVersion("service.version-val")
 
 			res := rb.Emit()
 			assert.Equal(t, 0, rb.Emit().Attributes().Len()) // Second call should return empty Resource
 
-			switch test {
+			switch tt {
 			case "default":
-				assert.Equal(t, 5, res.Attributes().Len())
+				assert.Equal(t, 7, res.Attributes().Len())
 			case "all_set":
-				assert.Equal(t, 5, res.Attributes().Len())
+				assert.Equal(t, 7, res.Attributes().Len())
 			case "none_set":
 				assert.Equal(t, 0, res.Attributes().Len())
 				return
 			default:
-				assert.Failf(t, "unexpected test case: %s", test)
+				assert.Failf(t, "unexpected test case: %s", tt)
 			}
-
-			val, ok := res.Attributes().Get("cloud.platform")
+			cloudPlatformAttrVal, ok := res.Attributes().Get("cloud.platform")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "cloud.platform-val", val.Str())
+				assert.Equal(t, "cloud.platform-val", cloudPlatformAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("cloud.provider")
+			cloudProviderAttrVal, ok := res.Attributes().Get("cloud.provider")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "cloud.provider-val", val.Str())
+				assert.Equal(t, "cloud.provider-val", cloudProviderAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("deployment.environment")
+			deploymentEnvironmentAttrVal, ok := res.Attributes().Get("deployment.environment")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "deployment.environment-val", val.Str())
+				assert.Equal(t, "deployment.environment-val", deploymentEnvironmentAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("service.instance.id")
+			deploymentEnvironmentNameAttrVal, ok := res.Attributes().Get("deployment.environment.name")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "service.instance.id-val", val.Str())
+				assert.Equal(t, "deployment.environment.name-val", deploymentEnvironmentNameAttrVal.Str())
 			}
-			val, ok = res.Attributes().Get("service.version")
+			deploymentIDAttrVal, ok := res.Attributes().Get("deployment.id")
 			assert.True(t, ok)
 			if ok {
-				assert.EqualValues(t, "service.version-val", val.Str())
+				assert.Equal(t, "deployment.id-val", deploymentIDAttrVal.Str())
+			}
+			serviceInstanceIDAttrVal, ok := res.Attributes().Get("service.instance.id")
+			assert.True(t, ok)
+			if ok {
+				assert.Equal(t, "service.instance.id-val", serviceInstanceIDAttrVal.Str())
+			}
+			serviceVersionAttrVal, ok := res.Attributes().Get("service.version")
+			assert.True(t, ok)
+			if ok {
+				assert.Equal(t, "service.version-val", serviceVersionAttrVal.Str())
 			}
 		})
 	}

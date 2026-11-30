@@ -10,7 +10,7 @@ import (
 
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configopaque"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 	"go.uber.org/multierr"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/couchdbreceiver/internal/metadata"
@@ -29,11 +29,11 @@ var (
 
 // Config defines the configuration for the various elements of the receiver agent.
 type Config struct {
-	scraperhelper.ControllerConfig `mapstructure:",squash"`
-	confighttp.ClientConfig        `mapstructure:",squash"`
-	metadata.MetricsBuilderConfig  `mapstructure:",squash"`
-	Username                       string              `mapstructure:"username"`
-	Password                       configopaque.String `mapstructure:"password"`
+	ControllerConfig     scraperhelper.ControllerConfig `mapstructure:",squash"`
+	ClientConfig         confighttp.ClientConfig        `mapstructure:",squash"`
+	MetricsBuilderConfig metadata.MetricsBuilderConfig  `mapstructure:",squash"`
+	Username             string                         `mapstructure:"username"`
+	Password             configopaque.String            `mapstructure:"password"`
 }
 
 // Validate validates missing and invalid configuration fields.
@@ -46,7 +46,7 @@ func (cfg *Config) Validate() error {
 		err = multierr.Append(err, errMissingPassword)
 	}
 
-	_, parseErr := url.Parse(cfg.Endpoint)
+	_, parseErr := url.Parse(cfg.ClientConfig.Endpoint)
 	if parseErr != nil {
 		err = multierr.Append(err, fmt.Errorf(errInvalidEndpoint.Error(), parseErr))
 	}

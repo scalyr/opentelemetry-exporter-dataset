@@ -5,18 +5,22 @@ package servicegraphconnector // import "github.com/open-telemetry/opentelemetry
 
 import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
-	semconv "go.opentelemetry.io/collector/semconv/v1.9.0"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/pdatautil"
 )
 
-func findAttributeValue(key string, attributes ...pcommon.Map) (string, bool) {
-	for _, attr := range attributes {
-		if v, ok := attr.Get(key); ok {
-			return v.AsString(), true
+func findServiceName(attributes pcommon.Map) (string, bool) {
+	return pdatautil.GetAttributeValue(string(conventions.ServiceNameKey), attributes)
+}
+
+func getFirstMatchingValue(keys []string, attributes ...pcommon.Map) (string, bool) {
+	for _, key := range keys {
+		for _, attr := range attributes {
+			if v, ok := pdatautil.GetAttributeValue(key, attr); ok {
+				return v, true
+			}
 		}
 	}
 	return "", false
-}
-
-func findServiceName(attributes pcommon.Map) (string, bool) {
-	return findAttributeValue(semconv.AttributeServiceName, attributes)
 }

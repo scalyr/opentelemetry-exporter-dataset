@@ -24,15 +24,16 @@ import (
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
-	"go.opentelemetry.io/collector/extension/experimental/storage"
+	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 	"go.uber.org/zap/zaptest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/plogtest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/mongodbatlasreceiver/internal"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/mongodbatlasreceiver/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/mongodbatlasreceiver/internal/model"
 )
 
@@ -163,9 +164,8 @@ func TestPayloadToLogRecord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs, err := payloadToLogs(now, []byte(tc.payload))
 			if tc.expectedErr != "" {
-				require.Error(t, err)
 				require.Nil(t, logs)
-				require.Contains(t, err.Error(), tc.expectedErr)
+				require.ErrorContains(t, err, tc.expectedErr)
 			} else {
 				require.NoError(t, err)
 				require.NotNil(t, logs)
@@ -240,12 +240,10 @@ func TestVerifyHMACSignature(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := verifyHMACSignature(tc.secret, tc.payload, tc.signatureHeader)
 			if tc.expectedErr != "" {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.expectedErr)
+				require.ErrorContains(t, err, tc.expectedErr)
 			} else {
 				require.NoError(t, err)
 			}
-
 		})
 	}
 }
@@ -262,7 +260,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "No ContentLength set",
 			request: &http.Request{
 				ContentLength: -1,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 				Header: map[string][]string{
@@ -277,7 +275,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "ContentLength too large",
 			request: &http.Request{
 				ContentLength: maxContentLength + 1,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 				Header: map[string][]string{
@@ -292,7 +290,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "ContentLength is incorrect for payload",
 			request: &http.Request{
 				ContentLength: 1,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 				Header: map[string][]string{
@@ -307,7 +305,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "ContentLength is larger than actual payload",
 			request: &http.Request{
 				ContentLength: 32,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 				Header: map[string][]string{
@@ -322,7 +320,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "No HMAC signature",
 			request: &http.Request{
 				ContentLength: 15,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 			},
@@ -334,7 +332,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "Incorrect HMAC signature",
 			request: &http.Request{
 				ContentLength: 15,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 				Header: map[string][]string{
@@ -349,7 +347,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "Invalid payload",
 			request: &http.Request{
 				ContentLength: 14,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"`)),
 				Header: map[string][]string{
@@ -364,7 +362,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "Consumer fails",
 			request: &http.Request{
 				ContentLength: 15,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 				Header: map[string][]string{
@@ -379,7 +377,7 @@ func TestHandleRequest(t *testing.T) {
 			name: "Request succeeds",
 			request: &http.Request{
 				ContentLength: 15,
-				Method:        "POST",
+				Method:        http.MethodPost,
 				URL:           &url.URL{},
 				Body:          io.NopCloser(bytes.NewBufferString(`{"id": "an-id"}`)),
 				Header: map[string][]string{
@@ -401,7 +399,7 @@ func TestHandleRequest(t *testing.T) {
 				consumer = &consumertest.LogsSink{}
 			}
 
-			set := receivertest.NewNopSettings()
+			set := receivertest.NewNopSettings(metadata.Type)
 			set.Logger = zaptest.NewLogger(t)
 			ar, err := newAlertsReceiver(set, &Config{Alerts: AlertConfig{Secret: "some_secret"}}, consumer)
 			require.NoError(t, err, "Failed to create alerts receiver")
@@ -515,7 +513,7 @@ func TestAlertsRetrieval(t *testing.T) {
 				return testClient()
 			},
 			validateEntries: func(t *testing.T, logs plog.Logs) {
-				require.Equal(t, logs.LogRecordCount(), 1)
+				require.Equal(t, 1, logs.LogRecordCount())
 			},
 		},
 		{
@@ -568,11 +566,12 @@ func TestAlertsRetrieval(t *testing.T) {
 							MetricThreshold: &mongodbatlas.MetricThreshold{},
 							Notifications:   []mongodbatlas.Notification{},
 						},
-					}, false, nil)
+					}, false, nil,
+				)
 				return tc
 			},
 			validateEntries: func(t *testing.T, l plog.Logs) {
-				require.Equal(t, l.LogRecordCount(), 1)
+				require.Equal(t, 1, l.LogRecordCount())
 				rl := l.ResourceLogs().At(0)
 				sl := rl.ScopeLogs().At(0)
 				lr := sl.LogRecords().At(0)
@@ -585,22 +584,21 @@ func TestAlertsRetrieval(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			logSink := &consumertest.LogsSink{}
-			alertsRcvr, err := newAlertsReceiver(receivertest.NewNopSettings(), tc.config(), logSink)
+			alertsRcvr, err := newAlertsReceiver(receivertest.NewNopSettings(metadata.Type), tc.config(), logSink)
 			require.NoError(t, err)
 			alertsRcvr.client = tc.client()
 
-			err = alertsRcvr.Start(context.Background(), componenttest.NewNopHost(), storage.NewNopClient())
+			err = alertsRcvr.Start(t.Context(), componenttest.NewNopHost(), storage.NewNopClient())
 			require.NoError(t, err)
 
 			require.Eventually(t, func() bool {
 				return logSink.LogRecordCount() > 0
 			}, 10*time.Second, 10*time.Millisecond)
 
-			require.NoError(t, alertsRcvr.Shutdown(context.Background()))
+			require.NoError(t, alertsRcvr.Shutdown(t.Context()))
 			logs := logSink.AllLogs()[0]
 
 			tc.validateEntries(t, logs)
@@ -610,7 +608,7 @@ func TestAlertsRetrieval(t *testing.T) {
 
 func TestAlertPollingExclusions(t *testing.T) {
 	logSink := &consumertest.LogsSink{}
-	alertsRcvr, err := newAlertsReceiver(receivertest.NewNopSettings(), &Config{
+	alertsRcvr, err := newAlertsReceiver(receivertest.NewNopSettings(metadata.Type), &Config{
 		Alerts: AlertConfig{
 			Enabled: true,
 			Mode:    alertModePoll,
@@ -628,14 +626,14 @@ func TestAlertPollingExclusions(t *testing.T) {
 	require.NoError(t, err)
 	alertsRcvr.client = testClient()
 
-	err = alertsRcvr.Start(context.Background(), componenttest.NewNopHost(), storage.NewNopClient())
+	err = alertsRcvr.Start(t.Context(), componenttest.NewNopHost(), storage.NewNopClient())
 	require.NoError(t, err)
 
 	require.Never(t, func() bool {
 		return logSink.LogRecordCount() > 0
 	}, 3*time.Second, 10*time.Millisecond)
 
-	require.NoError(t, alertsRcvr.Shutdown(context.Background()))
+	require.NoError(t, alertsRcvr.Shutdown(t.Context()))
 }
 
 func testClient() *mockAlertsClient {
@@ -650,7 +648,8 @@ func testClient() *mockAlertsClient {
 		[]mongodbatlas.Alert{
 			testAlert(),
 		},
-		false, nil)
+		false, nil,
+	)
 	return ac
 }
 

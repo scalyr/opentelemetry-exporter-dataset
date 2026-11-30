@@ -4,7 +4,6 @@
 package splunkhecreceiver
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,16 +23,16 @@ func TestCreateDefaultConfig(t *testing.T) {
 
 func TestCreateReceiver(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = "localhost:1" // Endpoint is required, not going to be used here.
+	cfg.ServerConfig.NetAddr.Endpoint = "localhost:1" // Endpoint is required, not going to be used here.
 
 	mockLogsConsumer := consumertest.NewNop()
-	lReceiver, err := createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockLogsConsumer)
-	assert.Nil(t, err, "receiver creation failed")
+	lReceiver, err := createLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockLogsConsumer)
+	assert.NoError(t, err, "receiver creation failed")
 	assert.NotNil(t, lReceiver, "receiver creation failed")
 
 	mockMetricsConsumer := consumertest.NewNop()
-	mReceiver, err := createMetricsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockMetricsConsumer)
-	assert.Nil(t, err, "receiver creation failed")
+	mReceiver, err := createMetricsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockMetricsConsumer)
+	assert.NoError(t, err, "receiver creation failed")
 	assert.NotNil(t, mReceiver, "receiver creation failed")
 }
 
@@ -41,48 +40,30 @@ func TestFactoryType(t *testing.T) {
 	assert.Equal(t, metadata.Type, NewFactory().Type())
 }
 
-func TestCreateNilNextConsumerMetrics(t *testing.T) {
-	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = "localhost:1"
-
-	mReceiver, err := createMetricsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-	assert.EqualError(t, err, "nil metricsConsumer")
-	assert.Nil(t, mReceiver, "receiver creation failed")
-}
-
-func TestCreateNilNextConsumerLogs(t *testing.T) {
-	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = "localhost:1"
-
-	mReceiver, err := createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-	assert.EqualError(t, err, "nil logsConsumer")
-	assert.Nil(t, mReceiver, "receiver creation failed")
-}
-
 func TestMultipleLogsReceivers(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = "localhost:1"
+	cfg.ServerConfig.NetAddr.Endpoint = "localhost:1"
 	mockLogsConsumer := consumertest.NewNop()
-	mReceiver, _ := createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockLogsConsumer)
-	mReceiver2, _ := createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockLogsConsumer)
+	mReceiver, _ := createLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockLogsConsumer)
+	mReceiver2, _ := createLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockLogsConsumer)
 	assert.Equal(t, mReceiver, mReceiver2)
 }
 
 func TestMultipleMetricsReceivers(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = "localhost:1"
+	cfg.ServerConfig.NetAddr.Endpoint = "localhost:1"
 	mockMetricsConsumer := consumertest.NewNop()
-	mReceiver, _ := createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockMetricsConsumer)
-	mReceiver2, _ := createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockMetricsConsumer)
+	mReceiver, _ := createLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockMetricsConsumer)
+	mReceiver2, _ := createLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockMetricsConsumer)
 	assert.Equal(t, mReceiver, mReceiver2)
 }
 
 func TestReuseLogsAndMetricsReceivers(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = "localhost:1"
+	cfg.ServerConfig.NetAddr.Endpoint = "localhost:1"
 	mockMetricsConsumer := consumertest.NewNop()
-	mReceiver, _ := createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockMetricsConsumer)
-	mReceiver2, _ := createMetricsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mockMetricsConsumer)
+	mReceiver, _ := createLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockMetricsConsumer)
+	mReceiver2, _ := createMetricsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mockMetricsConsumer)
 	assert.Equal(t, mReceiver, mReceiver2)
 	assert.NotNil(t, mReceiver.(*sharedcomponent.SharedComponent).Component.(*splunkReceiver).metricsConsumer)
 	assert.NotNil(t, mReceiver.(*sharedcomponent.SharedComponent).Component.(*splunkReceiver).logsConsumer)

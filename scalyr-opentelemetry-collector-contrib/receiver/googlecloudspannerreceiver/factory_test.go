@@ -4,7 +4,6 @@
 package googlecloudspannerreceiver
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,14 +24,14 @@ func TestType(t *testing.T) {
 	assert.Equal(t, metadata.Type, factory.Type())
 }
 
-func TestCreateMetricsReceiver(t *testing.T) {
+func TestCreateMetrics(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	receiverConfig := cfg.(*Config)
 
-	receiver, err := factory.CreateMetricsReceiver(
-		context.Background(),
-		receivertest.NewNopSettings(),
+	receiver, err := factory.CreateMetrics(
+		t.Context(),
+		receivertest.NewNopSettings(metadata.Type),
 		receiverConfig,
 		consumertest.NewNop(),
 	)

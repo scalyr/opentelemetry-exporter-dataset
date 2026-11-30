@@ -80,37 +80,47 @@ server:
 
 # Keys with boolean true/false values that enable a particular
 # OpAMP capability.
-# The Supervisor will accept remote configuration from the Server.
-# If enabled the Supervisor will also report RemoteConfig status
-# to the Server.
 capabilities:
+  # The Supervisor will accept remote configuration from the Server and
+  # report remote configuration status to the Server. Enables both the
+  # AcceptsRemoteConfig and ReportsRemoteConfig OpAMP capabilities.
   accepts_remote_config: # false if unspecified
+
+  # The Supervisor will accept restart requests.
+  accepts_restart_command: # false if unspecified
+
+  # The Supervisor will accept connections settings for OpAMP from the Server.
+  accepts_opamp_connection_settings: # false if unspecified
+
+  # The Supervisor can accept Collector executable package updates.
+  # Enables both the AcceptsPackages and ReportsPackageStatuses OpAMP
+  # capabilities.
+  # NOTE: This capability is not yet fully implemented.
+  accepts_packages: # false if unspecified
 
   # The Supervisor will report EffectiveConfig to the Server.
   reports_effective_config: # true if unspecified
-  
-  # The Supervisor can accept Collector executable package updates.
-  # If enabled the Supervisor will also report package status to the
-  # Server.
-  accepts_packages: # false if unspecified
-  
+
   # The Collector will report own metrics to the destination specified by
   # the Server.
   reports_own_metrics: # true if unspecified
-  
+
   # The Collector will report own logs to the destination specified by
   # the Server.
-  reports_own_logs: # true if unspecified
-  
-  # The Collector will accept connections settings for exporters
-  # from the Server.
-  accepts_other_connection_settings: # false if unspecified
-  
-  # The Supervisor will accept restart requests.
-  accepts_restart_command: # true if unspecified
-  
+  reports_own_logs: # false if unspecified
+
+  # The Collector will report own traces to the destination specified by
+  # the Server.
+  reports_own_traces: # false if unspecified
+
   # The Collector will report Health.
   reports_health: # true if unspecified
+
+  # The Supervisor will report available Collector components to the Server.
+  reports_available_components: # false if unspecified
+
+  # The Supervisor will report OpAMP heartbeats to the Server.
+  reports_heartbeat: # true if unspecified
 
 storage:
   # A writable directory where the Supervisor can store data
@@ -126,18 +136,30 @@ agent:
   # The interval on which the Collector checks to see if it's been orphaned.
   orphan_detection_interval: 5s
 
+  # The maximum wait duration for retrieving bootstrapping information from the agent
+  bootstrap_timeout: 3s
+
+  # How long the Supervisor waits for the Collector to exit after sending it the
+  # graceful shutdown signal before killing it forcibly. Must be positive.
+  stop_grace_period: 10s
+
   # Extra command line flags to pass to the Collector executable.
   args:
 
   # Extra environment variables to set when executing the Collector.
   env:
-  
+
   # Optional user name to drop the privileges to when running the
   # Collector process.
   run_as: myuser
-  # Path to optional local Collector config file to be merged with the
-  # config provided by the OpAMP server.
-  config_file: /etc/otelcol/config.yaml
+  # List of configuration files to be merged to build the Collector's effective
+  # configuration. It includes a few "special" files. Read the "Config Files" section
+  # below for more details.
+  config_files:
+    - $OPAMP_EXTENSION_CONFIG
+    - $OWN_TELEMETRY_CONFIG
+    - $REMOTE_CONFIG
+
   # Optional directories that are allowed to be read/written by the
   # Collector.
   # If unspecified then NO access to the filesystem is allowed.
@@ -147,25 +169,277 @@ agent:
       deny: \[/var/log/secret_logs\]
     write:
       allow: \[/var/otelcol\]
-  
+
   # Optional key-value pairs to add to either the identifying attributes or
   # non-identifying attributes of the agent description sent to the OpAMP server.
   # Values here override the values in the agent description retrieved from the collector's
   # OpAMP extension (self-reported by the Collector).
   description:
+    # Passed to the Supervisor-injected OpAMP extension to copy the collector's 
+    # resource attributes into the non-identifying attributes.
+    include_resource_attributes: true
+    # Adds the Supervisor's service.instance.id to the Collector's own telemetry
+    # as `supervisor.service.instance.id`. Defaults to false.
+    include_supervisor_instance_id: true
     identifying_attributes:
       client.id: "01HWWSK84BMT7J45663MBJMTPJ"
     non_identifying_attributes:
       custom.attribute: "custom-value"
-      
+
+  # The port the Supervisor will start its OpAmp server on and the Collector's
+  # OpAmp extension will connect to
+  opamp_server_port:
+
+  # Optional configuration for how collector executable updates are identified
+  # and verified. The archive format is not configured here; the supervisor
+  # detects it from the download URL and Content-Type header.
+  # NOTE: This functionality is not yet fully implemented.
+  package:
+    # Name of the collector binary as it appears inside the archive the supervisor
+    # downloads. Used to locate the binary in archives that bundle multiple files.
+    agent_binary: "otelcol-contrib"
+
+  # List of paths to fallback configuration files to use when the OpAMP server is
+  # unreachable. If more than one path is specified, they are merged in order.
+  # Together, these must be complete, standalone Collector configuration.
+  # The fallback configs are intentionally not merged with config_files to ensure
+  # predictable fallback behavior.
+  startup_fallback_configs:
+  - /etc/otelcol/fallback.yaml
+
+# Supervisor's internal telemetry settings.
+telemetry:
+  # Logs configuration.
+  logs:
+    # Minimum enabled logging level.
+    # Defaults to info.
+    level: debug
+    # URLs or file paths to write logging output to.
+    # Defaults to stderr.
+    output_paths:
+      - stderr
+      - supervisor.log
+    # Log processors to emit logs.
+    processors:
+      - batch:
+          exporter:
+            otlp:
+              protocol: http/protobuf
+              endpoint: https://backend:4318
+  # Metrics configuration.
+  metrics:
+    # Verbosity of the metrics output.
+    level: detailed
+    # Metric readers to emit metrics.
+    readers:
+      - periodic:
+          exporter:
+            otlp:
+              protocol: http/protobuf
+              endpoint: https://backend:4318
+  # Traces configuration.
+  traces:
+    # Verbosity of the spans emitted.
+    level: detailed
+    # Enabled context propagators.
+    propagators:
+      - tracecontext
+    # Span processors to emit spans.
+    processors:
+      - batch:
+          exporter:
+            otlp:
+              protocol: http/protobuf
+              endpoint: https://backend:4318
+  # Resource attributes.
+  resource:
+    service.namespace: otel-demo
+
+# Supervisor-side extensions. See "Supervisor Extensions" below.
+# Requires the `opampsupervisor.Extensions` feature gate (alpha).
+extensions:
+  # Single instance of an extension with default settings.
+  nop:
+  # Named instance with custom settings.
+  extension_a/primary:
+    option_a: value
 ```
+
+#### Notes on `agent::config_files`, `agent::args`, and `agent::env`
+
+Please be aware that when using the `agent::config_files` parameter,
+the configuration files specified are applied in the order they are specified.
+In other words, configuration files are merged from the top of the list to the bottom.
+Configuration added by files at the top of the list may be overwritten by the later ones.
+
+The indicated configuration files are merged in memory and the resulting configuration
+is written to `<storage::directory>/effective.yaml`.
+
+There are a few "special" configuration files that can be used to completely
+customize final configuration given to the Collector. Below are the available
+values and what they represent:
+
+- `$OPAMP_EXTENSION_CONFIG`: configuration for the OpAMP extension to connect to the Supervisor.
+- `$OWN_TELEMETRY_CONFIG`: configuration for the agent to report its own telemetry.
+- `$REMOTE_CONFIG`: remote configuration received by the Supervisor.
+
+**NOTE**: These configuration snippets, particularly `$OPAMP_EXTENSION_CONFIG`, are essential for the Supervisor and Collector to work together. Overriding values in these may result in the Supervisor failing to properly start the Collector and should be done with caution.
+
+These special files can be mixed with user-provided configuration files to create complex
+configuration merge orders, for instance, creating base-layer configuration at the
+lowest priority while keeping compliance configuration at the highest priority:
+
+```yaml
+agent:
+  config_files:
+    - base_config.yaml
+    - $OWN_TELEMETRY_CONFIG
+    - $OPAMP_EXTENSION_CONFIG
+    - $REMOTE_CONFIG
+    - compliance_config.yaml
+```
+
+If **one or more** of the special files are not specified, they are automatically
+added at predetermined positions in the list. The order is as follows:
+
+- `$OWN_TELEMETRY_CONFIG`
+- <USER_PROVIDED_CONFIG_FILES>
+- `$OPAMP_EXTENSION_CONFIG`
+- `$REMOTE_CONFIG`
+
+Arguments present in `agent::args` are passed to the executable binary **after** the configuration files.
+The environment variables specified in `agent::env` are set in the Collector process environment.
+
+Take the configuration below as an example:
+
+```yaml
+agent:
+  executable: ./otel-binary
+  config_files:
+    - './custom-config.yaml'
+    - './another-custom-config.yaml'
+  args:
+    - '--feature-gates'
+    - 'service.AllowNoPipelines'
+  env:
+    HOME: '/dev/home'
+    GO_HOME: '~/go'
+```
+
+This results in the following Collector process invocation:
+
+```shell
+./otel-binary --config /var/lib/otelcol/supervisor/effective.yaml --feature-gates service.AllowNoPipelines
+```
+
+### Supervisor Extensions
+
+**Note:** This functionality is experimental and only a subset of extensions have support.
+If you want to see support for an extension added, open an issue.
+
+**Note:** This capability is experimental and must be manually enabled via the
+`opampsupervisor.Extensions` feature gate (alpha, introduced in v0.153.0).
+If `extensions` are configured but the gate is disabled, the Supervisor
+will not start and the error message names the gate to enable.
+
+These are instances of extensions specific to the Supervisor and are
+distinct from any extensions configured to run inside the managed
+Collector configuration. Supervisor extensions are loaded and managed by the
+Supervisor process itself.
+
+Supervisor extensions are configured under a top-level `extensions:` key
+using the same `type` or `type/name` component ID form used by the
+Collector:
+
+```yaml
+extensions:
+  # Single instance, default settings.
+  nop:
+  # Named instance with custom settings.
+  some_extension/primary:
+    option_a: value
+```
+
+Only extensions bundled with the Supervisor binary are
+supported. The allowlist is intentionally narrow and extensions are
+added on a case-by-case basis as their functionality is integrated.
+Referencing an unknown extension type, or providing invalid configuration
+for a known one, produces a startup error.
+
+The list of available extensions is below:
+
+- [Bearer Token Authenticator Extension](../../../extension/bearertokenauthextension/README.md)
+- [Basic Auth Authenticator Extension](../../../extension/basicauthextension/README.md)
+- [OAuth2 Client Credentials Authenticator Extension](../../../extension/oauth2clientauthextension/README.md)
+
+#### Lifecycle
+
+1. On startup, each configured extension is parsed and validated
+   against its factory's config schema. Validation errors are reported
+   before any extension instance is created.
+2. Extensions are started in a deterministic order based on the
+   lexicographic ordering of their component IDs. If any extension
+   fails to start, previously started extensions are shut down in
+   reverse order before the failure is reported.
+3. On Supervisor shutdown, extensions are stopped in reverse start
+   order. Shutdown errors from individual extensions are aggregated
+   and reported together rather than aborting the shutdown sequence.
 
 ### Operation When OpAMP Server is Unavailable
 
 When the supervisor cannot connect to the OpAMP server, the collector will
-be run with the last known configuration, or with a "noop" configuration 
-if no previous configuration is persisted. The supervisor will continually 
-attempt to reconnect to the OpAMP server with exponential backoff.
+be run with the last known configuration if a previous configuration is persisted.
+If no previous configuration has been persisted, the collector does not run.
+The supervisor will continually attempt to reconnect to the OpAMP server with exponential backoff.
+
+#### Fallback Configuration
+
+For enhanced resilience, the Supervisor supports a startup fallback configuration mechanism.
+When configured, the Supervisor can automatically switch to this startup fallback configuration
+if the OpAMP server is unreachable or unavailable.
+
+To enable this feature, the user must set the `agent::startup_fallback_configs`
+configuration option. The Supervisor will validate the configurations
+using the binary indicated by the `agent::executable` via the `validate` subcommand
+to ensure that they are valid configurations.
+
+If more than one startup fallback configurations are specified, the Supervisor
+will merge them in order.
+
+**Recovery**: When the connection to the OpAMP server is restored after using the
+fallback configurations, the Supervisor automatically switches back to the regular
+configuration (indicated by `agent::config_files`) and any potential remote configuration
+received from the OpAMP server.
+
+Note that the fallback configurations are intentionally a standalone configuration files
+and is not merged with the `agent::config_files` setting. This ensures predictable fallback
+behavior without dependencies on other configuration files. The OpAMP extension
+configuration is automatically added to maintain Supervisor-Collector communication.
+
+### Automatic Remote Configuration Rollback
+
+The Supervisor supports automatic rollback when a remote configuration received from
+the OpAMP backend causes the Collector to fail to start correctly. This feature is
+disabled by default and can be enabled in the Supervisor configuration file:
+
+```yaml
+agent:
+  automatic_config_rollback: true
+```
+
+When enabled, the Supervisor will watch the health of the Collector after applying remote
+configurations received from the OpAMP backend and it will cache the last working one in
+disk, besides the last received. If a remote configurations causes the Collector
+to fail to start correctly, the Supervisor will automatically swap to the last working one
+and restart the Collector.
+
+If the Collector becomes healthy again, a new "APPLIED" status
+will be reported for the last working configuration. In case it fails to start the last
+working remote configuration, the Supervisor will continue to retry to start it following
+its normal retry strategy.
+
+This helps to avoid the Collector being stuck in a non-working state due to issues with the
+remote configuration received from the OpAMP backend.
 
 ### Executing Collector
 
@@ -201,6 +475,10 @@ Configuration*](https://github.com/open-telemetry/opamp-spec/blob/main/specifica
 from the OpAMP Backend, merges it with an optional local config file and
 writes it to the Collector's config file, then restarts the Collector.
 
+If the remote configuration from the OpAMP Backend contains an empty config map,
+the collector will be stopped and will not be run again until a non-empty config map
+is received from the OpAMP Backend.
+
 In the future once config file watching is implemented the Collector can
 reload the config without the need for the Supervisor to restart the
 Collector process.
@@ -213,7 +491,7 @@ operations via RemoteConfigStatus message.
 The Supervisor will sanitize the configuration of the components that
 access the local filesystem according to the access_dirs config setting
 to only allow specified directories and their subdirectories. This
-applies for example to \`include\` setting of the \`filelog\` receiver
+applies for example to \`include\` setting of the \`file_log\` receiver
 or to \`directory\` setting of the \`file_storage\` extension.
 
 The Supervisor will locate all such entries while building the Collector
@@ -241,13 +519,13 @@ configuration.
 To overcome this problem the Supervisor starts the Collector with an
 "noop" configuration that collects nothing but allows the opamp
 extension to be started. The "noop" configuration is a single pipeline
-with an OTLP receiver that listens on a random port and a debug
-exporter, and the opamp extension. The purpose of the "noop"
-configuration is to make sure the Collector starts and the opamp
-extension communicates with the Supervisor.
+with an nop receiver, a nop exporter, and the opamp extension.
+The purpose of the "noop" configuration is to make sure the Collector starts
+and the opamp extension communicates with the Supervisor. The Collector is stopped
+after the AgentDescription is received from the Collector.
 
 Once the initial Collector launch is successful and the remote
-configuration is received by the Supervisor the Supervisor restarts the
+configuration is received by the Supervisor the Supervisor starts the
 Collector with the new config. The new config is also cached by the
 Supervisor in a local file, so that subsequent restarts no longer need
 to start the Collector using the "noop" configuration. Caching of the
@@ -370,6 +648,27 @@ the next Collector start (at the minimum the version number to be
 included in AgentDescription is expected to change after the executable
 is updated).
 
+> **Note:** The collector executable update flow is not yet fully implemented.
+> The `accepts_packages` capability (which enables both the AcceptsPackages and
+> ReportsPackageStatuses OpAMP capabilities) is accepted
+> in configuration but is currently disabled at runtime. See
+> [#47272](https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/47272)
+> for implementation progress.
+
+More detail on the specific format and end-to-end flow can
+be found in the [Collector Executable Updates Flow](#collector-executable-updates-flow)
+section.
+
+### OpAMP Heartbeats
+
+OpAMP heartbeats are enabled by default in the Supervisor. They can be
+disabled by setting `capabilities.reports_heartbeat` to `false`. The
+default interval is 30 seconds, but this can be changed by the OpAMP
+server sending a ServerToAgent message with the appropriate field set.
+This causes the Supervisor to periodically send an empty OpAMP
+AgentToServer message in order to keep the connection alive.
+For more information see the [OpAMP specification](https://github.com/open-telemetry/opamp-spec/blob/main/specification.md#opampconnectionsettingsheartbeat_interval_seconds).
+
 ### Addons Management
 
 The Collector currently does not have a concept of addons so this OpAMP
@@ -385,7 +684,7 @@ will populate exporter settings from OpAMP ConnectionSettings message
 the following way:
 
 | **ConnectionSettings**    | **Exporter setting** |
-|---------------------------|----------------------|
+| ------------------------- | -------------------- |
 | destination_endpoint      | endpoint             |
 | headers                   | headers              |
 | certificate.public_key    | tls.cert_file        |
@@ -432,7 +731,7 @@ extensions:
   opamp:
     # OpAMP server URL. Supports WS or plain http transport,
     # based on the scheme of the URL (ws,wss,http,https).
-    # Any other settings defined in ClientConfig, squashed. This
+    # Any other settings defined in ClientConfig is squashed. This
     # includes ability to specify an "auth" setting that refers
     # to an extension that implements the Authentication interface.
     endpoint:
@@ -448,7 +747,7 @@ extensions:
 The extension uses an OpAMP connection to the Supervisor when used with
 the Supervisor model.
 
-The extensions' configuration cannot be overridden by the remote
+The extension's configuration cannot be overridden by the remote
 configuration.
 
 The same extension can be used to connect directly to the OpAMP Server,
@@ -469,6 +768,216 @@ to allow this.
 *Open Question: when used with Supervisor do we want the Supervisor to
 actively periodically query the health of the Collector or we can rely
 on opamp extension to report the health when it changes?*
+
+## Collector Executable Updates Flow
+
+> **Note:** The functionality described in this section is not yet fully implemented.
+> It is included here for design review purposes. See
+> [#47272](https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/47272)
+> for progress.
+
+The Supervisor will download Collector package updates when offered to
+by the OpAMP Server, if the AcceptsPackages capability is enabled.
+
+When using the default configuration, the Supervisor expects the AvailablePackages
+message to contain an OpenTelemetry Contrib collector binary generated by the
+[OpenTelemetry Collector Releases repository](https://github.com/open-telemetry/opentelemetry-collector-releases).
+
+This repository uses [Cosign](https://docs.sigstore.dev/cosign/signing/overview/) to sign the collector binaries.
+Cosign is a part of the [Sigstore](https://docs.sigstore.dev/about/overview/) framework - an open source supply
+chain security project. By default the Supervisor will use Cosign to verify the collector binaries received
+via the AvailablePackages message.
+
+### Configuration
+
+The following parameters are used to configure the Supervisor's behavior when updating the collector.
+This configuration and the upgrade behavior is only used when the `accepts_packages` capability is set.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `agent.package.agent_binary` | string | `"otelcol-contrib"` (Linux/macOS), `"otelcol-contrib.exe"` (Windows) | Name of the collector binary as it appears inside the archive the supervisor downloads. Used to locate the binary in archives that bundle multiple files. The archive format itself is detected from the download URL and Content-Type header, not configured. |
+| `agent.package.verifier.type` | string | `"cosign"` | Specifies which verification type should be used. Specific verifier configuration options are defined below. |
+
+The Supervisor configuration allows for other verification mechanisms to be added in the future. The list of
+supported verification methods include:
+
+- `cosign`: The default verification and the method used for verifying binaries generated by the OpenTelemetry Collector Releases repository.
+- `none`: **NOT RECOMMENDED** The supervisor will do no verification of the binary received via OpAMP. Set the verifier type parameter to `""`. No additional configuration needed.
+
+### Cosign Overview
+
+This is the verification method compatible with collector binaries generated by the [OpenTelemetry Collector Releases repository](https://github.com/open-telemetry/opentelemetry-collector-releases).
+It can be used with any release workflow that uses [Cosign](https://github.com/sigstore/cosign) to sign collector binaries.
+
+![Supervisor architecture diagram](agent-upgrades-e2e.png)
+
+1. During the release workflow, Cosign is used to sign the build artifacts.
+2. Cosign gets a signed certificate from [Fulcio](https://github.com/sigstore/fulcio).
+3. Cosign writes the artifact digest, computed signature, and certificate to the public
+    [Rekor](https://github.com/sigstore/rekor) instance.
+4. The release workflow adds the release artifacts and their Cosign
+    bundles (`.sigstore.json` files) to the release.
+5. An OpAMP server is made aware of the release through some mechanism
+    (e.g. manually through user intervention, through polling the GitHub API,
+    etc)
+6. The OpAMP server sends a PackagesAvailable message with the new agent
+    release specified. See the [Expected PackagesAvailable Format](#expected-packagesavailable-format)
+    section for more information.
+7. The supervisor, on startup, has retrieved the Sigstore trusted root (Fulcio, Rekor,
+    certificate transparency log, and timestamp authority keys) from the Sigstore TUF repository.
+8. The supervisor downloads the agent binary from the release using
+    the URL that the OpAMP server gave it for downloading. Verifies the content hash matches
+    the server provided content hash.
+9. The supervisor verifies the signature, certificate, and artifact digest in the bundle using the trusted root
+    downloaded in step 7. The Rekor transparency log entry and signed timestamp included in the bundle are
+    verified offline against the same trusted root; no Sigstore service is contacted at update time.
+10. The supervisor replaces and restarts the agent, and the new agent is now running.
+    The new agent will give its new AgentDescription and will report its new version.
+
+#### Cosign Configuration
+
+In order to use the Cosign verification process, the `agent.package.verifier.type` parameter must be set to `cosign`.
+The following table contains the available configuration options for Cosign verification.
+
+| Parameter | Type | Default | Description |
+| ----------- | ------ | --------- | ------------- |
+| `agent.package.verifier.cosign.github_workflow_repository` | string | `"open-telemetry/opentelemetry-collector-releases"` | The GitHub repository that generated & signed the collector binary in a workflow. Can be set to empty string to skip verifying the repository field in the certificate. |
+| `agent.package.verifier.cosign.identities` | array | See below | A list of identities to verify the signature matches against. Each identity must specify one of (`issuer` OR `issuer_regex`) AND one of (`subject` OR `subject_regex`). Only one identity needs to match for verification to pass. |
+| `agent.package.verifier.cosign.identities.issuer` | string | `"https://token.actions.githubusercontent.com"` | The exact OIDC Issuer for the identity. Cannot be used with `issuer_regex`. |
+| `agent.package.verifier.cosign.identities.issuer_regex` | string | N/A | A regular expression for matching the OIDC Issuer. Cannot be used with `issuer`. |
+| `agent.package.verifier.cosign.identities.subject` | string | N/A | The exact OIDC Subject for the identity. Cannot be used with `subject_regex`. |
+| `agent.package.verifier.cosign.identities.subject_regex` | string | `^https://github.com/open-telemetry/opentelemetry-collector-releases/.github/workflows/base-release.yaml@refs/tags/[^/]*$` | A regular expression for matching the OIDC Subject. Cannot be used with `subject`. |
+
+#### Expected PackagesAvailable Format
+
+The PackagesAvailable message is expected to contain a single
+package.
+
+- This package MUST have an empty name.
+- The type of the package MUST be top level.
+- The version field SHOULD be the version of the agent. (e.g. `v0.158.0`)
+- The download URL MUST point to a supported archive format, containing a file matching
+    the binary name the supervisor is configured to expect. This file will be used as the agent binary.
+- The content hash MUST be the sha256 sum of the artifact.
+- The signature field MUST be a Sigstore bundle, as described in the
+    [Signature Format](#signature-format) section.
+
+Example:
+
+```go
+&protobufs.PackagesAvailable{
+    Packages: map[string]*protobufs.PackageAvailable{
+        "": {
+            Type:    protobufs.PackageType_PackageType_TopLevel,
+            Version: "v0.158.0",
+            Hash: packageHash
+            File: &protobufs.DownloadableFile{
+                DownloadUrl: "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.158.0/otelcol-contrib_0.158.0_linux_amd64.tar.gz",
+                ContentHash: "7623348c295ec7b00d86c30040a30730f7e3537e813b34c880c1d5abb9bbe8d5",
+                // contents of otelcol-contrib_0.158.0_linux_amd64.tar.gz.sigstore.json
+                Signature:   sigstoreBundle,
+            },
+        },
+    },
+    AllPackagesHash: allPackagesHash,
+}
+```
+
+#### Signing
+
+In order for an agent package to be accepted by the supervisor, the
+package MUST be signed. By default, the supervisor expects the agent tarball to be signed
+using [Cosign](https://github.com/sigstore/cosign) keyless signing, which produces a
+[Sigstore bundle](https://docs.sigstore.dev/about/bundle/) per artifact.
+
+The bundle is used as the file's signature in the PackagesAvailable message.
+
+#### Signing Flow
+
+During release, the [opentelemetry-collector-releases](https://github.com/open-telemetry/opentelemetry-collector-releases)
+repository uses Cosign to sign artifacts. Cosign generates a public and private key pair, using the private key to sign
+the release artifact (the agent tarball).
+
+Cosign will use an OpenID Connect identity token to request a certificate from
+[Fulcio](https://github.com/sigstore/fulcio). The identity token is issued by GitHub actions and the token identifies as
+the GitHub repository action running the release.
+
+After Fulcio verifies the token, it signs a short-lived x509 certificate for
+the release workflow.
+
+The certificate signed by Fulcio is bound to the identity token and the public key. This certificate can be used
+to verify the identity of the signer and verify the artifacts have not been tampered with.
+
+Cosign then writes the Fulcio issued certificate, artifact signature, and artifact digest to
+[Rekor](https://github.com/sigstore/rekor), a public transparency log, and obtains a signed timestamp
+from the Sigstore timestamp authority. Afterwards, the certificate, signature, Rekor log entry, and
+timestamp are packaged into a Sigstore bundle and included in the release as a `.sigstore.json` file
+for the given artifact.
+
+As a result, the bundle alone can be used to verify the identity of the signer, verify that the
+artifact that was downloaded is the same artifact that was signed, and verify the certificate/signature
+was not tampered with via its inclusion in Rekor.
+
+For more information on keyless signing and Cosign, see the
+[Cosign docs](https://docs.sigstore.dev/cosign/signing/overview/).
+
+#### Signature Format
+
+In the PackagesAvailable message, the signature MUST be the contents of the
+Sigstore bundle generated by Cosign for the artifact, unmodified. This is the
+content of `.sigstore.json` file with a name matching the release artifact (e.g.
+`otelcol-contrib_0.158.0_linux_amd64.tar.gz.sigstore.json`). The bundle is a
+JSON document with media type `application/vnd.dev.sigstore.bundle.v0.3+json`
+containing the signing certificate, the artifact signature, the Rekor
+transparency log entry, and a signed timestamp.
+
+OpenTelemetry Collector releases prior to `v0.158.0` published separate `.sig`
+and `.pem` files instead of a bundle. The supervisor does not accept those files
+directly. To deliver such a release, the OpAMP server can combine the artifact,
+`.sig`, and `.pem` files into an equivalent bundle with
+`cosign bundle create --artifact <file> --signature <file>.sig --certificate <file>.pem --rekor-url https://rekor.sigstore.dev`
+and send the resulting `.sigstore.json` as the signature. The resulting bundle
+carries the Rekor transparency log entry but no signed timestamp; the log entry's
+integration time is used in its place during verification.
+
+#### Signature Verification
+
+After receiving the PackagesAvailable message, the supervisor will verify the package's integrity.
+
+The signature on the artifact is verified using the public key bound to the Fulcio certificate to ensure
+the package has not been tampered with. Additionally the identity on the certificate is verified and checked
+against an expected identity. The certificate is also verified to be an authentic certificate generated by Fulcio.
+
+The [Rekor](https://github.com/sigstore/rekor) transparency log entry and signed timestamp carried in the bundle are
+also verified to ensure the given artifact signature, artifact digest, and certificate were logged while the
+certificate was valid. This ensures the package matches the package that was generated at release.
+
+This process of signature verification requires several things.
+
+A list of configurable options include:
+
+- A set of identities (issuer/subject pairs) to verify the signature against.
+  - By default, this will be issuer/subject used to sign the agent release
+        from the [opentelemetry-collector-releases](https://github.com/open-telemetry/opentelemetry-collector-releases)
+        repository.
+- (optional) the name of the github repository that generated the artifact.
+  - By default, this is "open-telemetry/opentelemetry-collector-releases".
+  - This field may be explicitly set empty to skip verifying the repository field
+        in the certificate
+
+Additionally the Sigstore trusted root is needed. It is retrieved by the supervisor at startup from the
+public Sigstore TUF repository, "<https://tuf-repo-cdn.sigstore.dev>", and contains:
+
+- The [Fulcio](https://github.com/sigstore/fulcio) root and intermediate certificates.
+- The trusted [Rekor](https://github.com/sigstore/rekor) public keys.
+- The trusted certificate transparency (CT) log public keys.
+- The trusted timestamp authority certificates.
+
+Verification itself is performed offline using the bundle and the trusted root; no Sigstore service
+is contacted at update time.
+
+For a more in depth explanation of how Cosign/Sigstore works, see
+[Sigstore's docs](https://docs.sigstore.dev/about/overview/#how-sigstore-works).
 
 ## Future Work
 

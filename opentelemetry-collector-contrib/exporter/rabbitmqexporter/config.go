@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/config/configtls"
 )
@@ -28,6 +29,7 @@ type ConnectionConfig struct {
 	ConnectionTimeout          time.Duration           `mapstructure:"connection_timeout"`
 	Heartbeat                  time.Duration           `mapstructure:"heartbeat"`
 	PublishConfirmationTimeout time.Duration           `mapstructure:"publish_confirmation_timeout"`
+	Name                       string                  `mapstructure:"name"`
 }
 
 type RoutingConfig struct {
@@ -37,11 +39,13 @@ type RoutingConfig struct {
 
 type AuthConfig struct {
 	Plain PlainAuth `mapstructure:"plain"`
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 type PlainAuth struct {
-	Username string `mapstructure:"username"`
-	Password string `mapstructure:"password"`
+	Username string              `mapstructure:"username"`
+	Password configopaque.String `mapstructure:"password"`
 }
 
 var _ component.Config = (*Config)(nil)

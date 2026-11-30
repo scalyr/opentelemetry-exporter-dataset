@@ -8,19 +8,18 @@
 package kubeletstatsreceiver
 
 import (
-	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/consumer/consumertest"
+	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/k8sconfig"
@@ -32,7 +31,7 @@ import (
 func TestType(t *testing.T) {
 	factory := NewFactory()
 	ft := factory.Type()
-	require.EqualValues(t, metadata.Type, ft)
+	require.Equal(t, metadata.Type, ft)
 }
 
 func TestValidConfig(t *testing.T) {
@@ -41,23 +40,23 @@ func TestValidConfig(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestCreateTracesReceiver(t *testing.T) {
+func TestCreateTraces(t *testing.T) {
 	factory := NewFactory()
-	traceReceiver, err := factory.CreateTracesReceiver(
-		context.Background(),
-		receivertest.NewNopSettings(),
+	traceReceiver, err := factory.CreateTraces(
+		t.Context(),
+		receivertest.NewNopSettings(metadata.Type),
 		factory.CreateDefaultConfig(),
 		nil,
 	)
-	require.ErrorIs(t, err, component.ErrDataTypeIsNotSupported)
+	require.ErrorIs(t, err, pipeline.ErrSignalNotSupported)
 	require.Nil(t, traceReceiver)
 }
 
-func TestCreateMetricsReceiver(t *testing.T) {
+func TestCreateMetrics(t *testing.T) {
 	factory := NewFactory()
-	metricsReceiver, err := factory.CreateMetricsReceiver(
-		context.Background(),
-		receivertest.NewNopSettings(),
+	metricsReceiver, err := factory.CreateMetrics(
+		t.Context(),
+		receivertest.NewNopSettings(metadata.Type),
 		tlsConfig(),
 		consumertest.NewNop(),
 	)
@@ -70,9 +69,9 @@ func TestFactoryInvalidExtraMetadataLabels(t *testing.T) {
 	cfg := Config{
 		ExtraMetadataLabels: []kubelet.MetadataLabel{kubelet.MetadataLabel("invalid-label")},
 	}
-	metricsReceiver, err := factory.CreateMetricsReceiver(
-		context.Background(),
-		receivertest.NewNopSettings(),
+	metricsReceiver, err := factory.CreateMetrics(
+		t.Context(),
+		receivertest.NewNopSettings(metadata.Type),
 		&cfg,
 		consumertest.NewNop(),
 	)
@@ -90,9 +89,9 @@ func TestFactoryBadAuthType(t *testing.T) {
 			},
 		},
 	}
-	_, err := factory.CreateMetricsReceiver(
-		context.Background(),
-		receivertest.NewNopSettings(),
+	_, err := factory.CreateMetrics(
+		t.Context(),
+		receivertest.NewNopSettings(metadata.Type),
 		cfg,
 		consumertest.NewNop(),
 	)

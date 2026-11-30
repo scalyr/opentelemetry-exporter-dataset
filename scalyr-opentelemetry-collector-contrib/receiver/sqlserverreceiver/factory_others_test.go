@@ -6,22 +6,23 @@
 package sqlserverreceiver
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/sqlserverreceiver/internal/metadata"
 )
 
-func TestCreateMetricsReceiverOtherOS(t *testing.T) {
+func TestFactoryOtherOS(t *testing.T) {
 	testCases := []struct {
 		desc     string
 		testFunc func(*testing.T)
 	}{
 		{
-			desc: "Test direct connection with instance name",
+			desc: "[metrics] Test direct connection with instance name",
 			testFunc: func(t *testing.T) {
 				factory := NewFactory()
 				cfg := factory.CreateDefaultConfig().(*Config)
@@ -30,23 +31,23 @@ func TestCreateMetricsReceiverOtherOS(t *testing.T) {
 				cfg.Server = "0.0.0.0"
 				cfg.Port = 1433
 				cfg.InstanceName = "instanceName"
-				cfg.Metrics.SqlserverDatabaseLatency.Enabled = true
+				cfg.MetricsBuilderConfig.Metrics.SqlserverDatabaseLatency.Enabled = true
 				require.NoError(t, cfg.Validate())
 
-				require.True(t, directDBConnectionEnabled(cfg))
+				require.True(t, cfg.isDirectDBConnectionEnabled)
 				require.Equal(t, "server=0.0.0.0;user id=sa;password=password;port=1433", getDBConnectionString(cfg))
 
-				params := receivertest.NewNopSettings()
-				scrapers, err := setupScrapers(params, cfg)
+				params := receivertest.NewNopSettings(metadata.Type)
+				scrapers, _, err := setupScrapers(params, cfg)
 				require.NoError(t, err)
 				require.NotEmpty(t, scrapers)
 
-				sqlScrapers := setupSQLServerScrapers(params, cfg)
+				sqlScrapers, _ := setupSQLServerScrapers(params, cfg)
 				require.NotEmpty(t, sqlScrapers)
 
 				databaseIOScraperFound := false
 				for _, scraper := range sqlScrapers {
-					if scraper.sqlQuery == getSQLServerDatabaseIOQuery(cfg.InstanceName) {
+					if scraper.sqlQuery == getSQLServerDatabaseIOQuery() {
 						databaseIOScraperFound = true
 						break
 					}
@@ -54,15 +55,69 @@ func TestCreateMetricsReceiverOtherOS(t *testing.T) {
 
 				require.True(t, databaseIOScraperFound)
 
-				r, err := factory.CreateMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+				r, err := factory.CreateMetrics(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)
 				require.NoError(t, err)
-				require.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
-				require.NoError(t, r.Shutdown(context.Background()))
+				require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+				require.NoError(t, r.Shutdown(t.Context()))
+			},
+		},
+		{
+			desc: "[logs] Test direct connection",
+			testFunc: func(t *testing.T) {
+				factory := NewFactory()
+				cfg := factory.CreateDefaultConfig().(*Config)
+				cfg.Username = "sa"
+				cfg.Password = "password"
+				cfg.Server = "0.0.0.0"
+				cfg.Port = 1433
+				require.NoError(t, cfg.Validate())
+
+				require.True(t, cfg.isDirectDBConnectionEnabled)
+				require.Equal(t, "server=0.0.0.0;user id=sa;password=password;port=1433", getDBConnectionString(cfg))
+
+				params := receivertest.NewNopSettings(metadata.Type)
+				scrapers, _, err := setupLogsScrapers(params, cfg)
+				require.NoError(t, err)
+				require.Empty(t, scrapers)
+
+				sqlScrapers, _ := setupSQLServerLogsScrapers(params, cfg)
+				require.Empty(t, sqlScrapers)
+
+				cfg.InstanceName = "instanceName"
+				cfg.LogsBuilderConfig.Events.DbServerTopQuery.Enabled = true
+				scrapers, _, err = setupLogsScrapers(params, cfg)
+				require.NoError(t, err)
+				require.NotEmpty(t, scrapers)
+
+				sqlScrapers, _ = setupSQLServerLogsScrapers(params, cfg)
+				require.NotEmpty(t, sqlScrapers)
+
+				q := getSQLServerQueryTextAndPlanQuery()
+
+				databaseTopQueryScraperFound := false
+				for _, scraper := range sqlScrapers {
+					if scraper.sqlQuery == q {
+						databaseTopQueryScraperFound = true
+						break
+					}
+				}
+
+				require.True(t, databaseTopQueryScraperFound)
+
+				r, err := factory.CreateLogs(
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
+					cfg,
+					consumertest.NewNop(),
+				)
+				require.NoError(t, err)
+				require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+				require.NoError(t, r.Shutdown(t.Context()))
 			},
 		},
 	}

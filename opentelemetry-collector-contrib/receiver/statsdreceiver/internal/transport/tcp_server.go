@@ -15,14 +15,17 @@ import (
 	"go.opentelemetry.io/collector/consumer"
 )
 
-var errTCPServerDone = errors.New("server stopped")
+// maxLineSize bounds how many bytes handleTCPConn buffers while waiting for
+// a newline. It matches the max UDP/UDS packet body size the packet-based
+// transports already treat as one message's ceiling (see packet_server.go),
+// so a TCP client that never sends '\n' can't grow the per-connection
+// remainder buffer without limit.
+const maxLineSize = 65527
 
 type tcpServer struct {
 	listener  net.Listener
-	reporter  Reporter
 	wg        sync.WaitGroup
 	transport Transport
-	stopChan  chan struct{}
 }
 
 // Ensure that Server is implemented on TCP Server.
@@ -43,7 +46,6 @@ func NewTCPServer(transport Transport, address string) (Server, error) {
 		return nil, fmt.Errorf("starting to listen %s socket: %w", transport.String(), err)
 	}
 
-	tsrv.stopChan = make(chan struct{})
 	return &tsrv, nil
 }
 
@@ -53,56 +55,55 @@ func (t *tcpServer) ListenAndServe(nextConsumer consumer.Metrics, reporter Repor
 		return errNilListenAndServeParameters
 	}
 
-	t.reporter = reporter
-LOOP:
 	for {
-		connChan := make(chan net.Conn, 1)
-		go func() {
-			c, err := t.listener.Accept()
-			if err != nil {
-				t.reporter.OnDebugf("TCP Transport - Accept error: %v",
-					err)
-			} else {
-				connChan <- c
+		conn, err := t.listener.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return err
 			}
-		}()
-
-		select {
-		case conn := <-connChan:
-			t.wg.Add(1)
-			go t.handleConn(conn, transferChan)
-		case <-t.stopChan:
-			break LOOP
+			reporter.OnDebugf("TCP Transport - Accept error: %v", err)
+			continue
 		}
+
+		t.wg.Go(func() {
+			handleTCPConn(conn, reporter, transferChan)
+		})
 	}
-	return errTCPServerDone
 }
 
-// handleConn is helper that parses the buffer and split it line by line to be parsed upstream.
-func (t *tcpServer) handleConn(c net.Conn, transferChan chan<- Metric) {
+// handleTCPConn is helper that parses the buffer and split it line by line to be parsed upstream.
+func handleTCPConn(c net.Conn, reporter Reporter, transferChan chan<- Metric) {
+	defer c.Close()
 	payload := make([]byte, 4096)
 	var remainder []byte
 	for {
 		n, err := c.Read(payload)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				t.reporter.OnDebugf("TCP transport (%s) Error reading payload: %v", c.LocalAddr(), err)
+				reporter.OnDebugf("TCP transport (%s) Error reading payload: %v", c.LocalAddr(), err)
 			}
-			t.wg.Done()
 			return
 		}
 		buf := bytes.NewBuffer(append(remainder, payload[0:n]...))
 		for {
-			bytes, err := buf.ReadBytes((byte)('\n'))
+			bytes, err := buf.ReadBytes(byte('\n'))
 			if errors.Is(err, io.EOF) {
-				if len(bytes) != 0 {
-					remainder = bytes
+				if len(bytes) > maxLineSize {
+					reporter.OnDebugf("TCP transport (%s): line exceeded %d bytes without a newline, closing connection", c.LocalAddr(), maxLineSize)
+					return
 				}
+				// Always replace remainder with what ReadBytes returned on this
+				// EOF, including when it's empty. If the buffer's last line ended
+				// exactly at a '\n', bytes is empty here and remainder must be
+				// cleared to nil - otherwise a stale partial line from an earlier
+				// read would survive and get re-prepended (and duplicated) on the
+				// next outer iteration.
+				remainder = bytes
 				break
 			}
 			line := strings.TrimSpace(string(bytes))
 			if line != "" {
-				transferChan <- Metric{line, c.LocalAddr()}
+				transferChan <- Metric{line, c.RemoteAddr()}
 			}
 		}
 	}
@@ -110,7 +111,7 @@ func (t *tcpServer) handleConn(c net.Conn, transferChan chan<- Metric) {
 
 // Close closes the server.
 func (t *tcpServer) Close() error {
-	close(t.stopChan)
+	err := t.listener.Close()
 	t.wg.Wait()
-	return t.listener.Close()
+	return err
 }

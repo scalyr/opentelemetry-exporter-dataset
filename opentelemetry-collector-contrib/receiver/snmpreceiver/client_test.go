@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/gosnmp/gosnmp"
@@ -16,13 +15,50 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
-	"go.opentelemetry.io/collector/receiver/scrapererror"
+	"go.opentelemetry.io/collector/scraper/scrapererror"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/snmpreceiver/internal/mocks"
 )
 
 func TestNewClient(t *testing.T) {
+	factory := NewFactory()
+
+	defaultV2cCfg := factory.CreateDefaultConfig().(*Config)
+	defaultV2cCfg.Endpoint = "udp://localhost:161"
+	defaultV2cCfg.Community = "public"
+
+	defaultV3Cfg := factory.CreateDefaultConfig().(*Config)
+	defaultV3Cfg.Version = "v3"
+	defaultV3Cfg.Endpoint = "tcp://localhost:161"
+	defaultV3Cfg.User = "user"
+	defaultV3Cfg.SecurityLevel = "auth_priv"
+	defaultV3Cfg.AuthType = "MD5"
+	defaultV3Cfg.AuthPassword = "authpass"
+	defaultV3Cfg.PrivacyType = "DES"
+	defaultV3Cfg.PrivacyPassword = "privacypass"
+
+	customMaxRepetitionsCfg := factory.CreateDefaultConfig().(*Config)
+	customMaxRepetitionsCfg.Endpoint = "udp://localhost:161"
+	customMaxRepetitionsCfg.Community = "public"
+	customMaxRepetitionsCfg.MaxRepetitions = 10
+
+	maxInt32V2cCfg := factory.CreateDefaultConfig().(*Config)
+	maxInt32V2cCfg.Endpoint = "udp://localhost:161"
+	maxInt32V2cCfg.Community = "public"
+	maxInt32V2cCfg.MaxRepetitions = math.MaxInt32
+
+	maxInt32V3Cfg := factory.CreateDefaultConfig().(*Config)
+	maxInt32V3Cfg.Version = "v3"
+	maxInt32V3Cfg.Endpoint = "tcp://localhost:161"
+	maxInt32V3Cfg.User = "user"
+	maxInt32V3Cfg.SecurityLevel = "auth_priv"
+	maxInt32V3Cfg.AuthType = "MD5"
+	maxInt32V3Cfg.AuthPassword = "authpass"
+	maxInt32V3Cfg.PrivacyType = "DES"
+	maxInt32V3Cfg.PrivacyPassword = "privacypass"
+	maxInt32V3Cfg.MaxRepetitions = math.MaxInt32
+
 	testCase := []struct {
 		desc        string
 		cfg         *Config
@@ -32,29 +68,40 @@ func TestNewClient(t *testing.T) {
 		expectError error
 	}{
 		{
-			desc: "Valid v2c configuration",
-			cfg: &Config{
-				Version:   "v2c",
-				Endpoint:  "udp://localhost:161",
-				Community: "public",
-			},
+			desc:        "Valid v2c configuration",
+			cfg:         defaultV2cCfg,
 			host:        componenttest.NewNopHost(),
 			settings:    componenttest.NewNopTelemetrySettings(),
 			logger:      zap.NewNop(),
 			expectError: nil,
 		},
 		{
-			desc: "Valid v3 configuration",
-			cfg: &Config{
-				Version:         "v3",
-				Endpoint:        "tcp://localhost:161",
-				User:            "user",
-				SecurityLevel:   "auth_priv",
-				AuthType:        "MD5",
-				AuthPassword:    "authpass",
-				PrivacyType:     "DES",
-				PrivacyPassword: "privacypass",
-			},
+			desc:        "Valid v3 configuration",
+			cfg:         defaultV3Cfg,
+			host:        componenttest.NewNopHost(),
+			settings:    componenttest.NewNopTelemetrySettings(),
+			logger:      zap.NewNop(),
+			expectError: nil,
+		},
+		{
+			desc:        "Valid v2c configuration with custom max_repetitions",
+			cfg:         customMaxRepetitionsCfg,
+			host:        componenttest.NewNopHost(),
+			settings:    componenttest.NewNopTelemetrySettings(),
+			logger:      zap.NewNop(),
+			expectError: nil,
+		},
+		{
+			desc:        "Valid v2c configuration with max_repetitions at maxInt32",
+			cfg:         maxInt32V2cCfg,
+			host:        componenttest.NewNopHost(),
+			settings:    componenttest.NewNopTelemetrySettings(),
+			logger:      zap.NewNop(),
+			expectError: nil,
+		},
+		{
+			desc:        "Valid v3 configuration with max_repetitions at maxInt32",
+			cfg:         maxInt32V3Cfg,
 			host:        componenttest.NewNopHost(),
 			settings:    componenttest.NewNopTelemetrySettings(),
 			logger:      zap.NewNop(),
@@ -67,7 +114,7 @@ func TestNewClient(t *testing.T) {
 			ac, err := newClient(tc.cfg, tc.logger)
 			if tc.expectError != nil {
 				require.Nil(t, ac)
-				require.Contains(t, err.Error(), tc.expectError.Error())
+				require.ErrorContains(t, err, tc.expectError.Error())
 			} else {
 				require.NoError(t, err)
 
@@ -83,16 +130,17 @@ func TestNewClient(t *testing.T) {
 func compareConfigToClient(t *testing.T, client *snmpClient, cfg *Config) {
 	t.Helper()
 
-	require.True(t, strings.Contains(cfg.Endpoint, client.client.GetTarget()))
-	require.True(t, strings.Contains(cfg.Endpoint, strconv.FormatInt(int64(client.client.GetPort()), 10)))
-	require.True(t, strings.Contains(cfg.Endpoint, client.client.GetTransport()))
+	require.Contains(t, cfg.Endpoint, client.client.GetTarget())
+	require.Contains(t, cfg.Endpoint, strconv.FormatInt(int64(client.client.GetPort()), 10))
+	require.Contains(t, cfg.Endpoint, client.client.GetTransport())
+	require.Equal(t, cfg.MaxRepetitions, client.client.GetMaxRepetitions())
 	switch cfg.Version {
 	case "v1":
 		require.Equal(t, gosnmp.Version1, client.client.GetVersion())
-		require.Equal(t, cfg.Community, client.client.GetCommunity())
+		require.Equal(t, string(cfg.Community), client.client.GetCommunity())
 	case "v2c":
 		require.Equal(t, gosnmp.Version2c, client.client.GetVersion())
-		require.Equal(t, cfg.Community, client.client.GetCommunity())
+		require.Equal(t, string(cfg.Community), client.client.GetCommunity())
 	case "v3":
 		require.Equal(t, gosnmp.Version3, client.client.GetVersion())
 		securityParams := client.client.GetSecurityParameters().(*gosnmp.UsmSecurityParameters)
@@ -204,7 +252,7 @@ func TestGetScalarData(t *testing.T) {
 		{
 			desc: "No OIDs does nothing",
 			testFunc: func(t *testing.T) {
-				var expectedSNMPData []SNMPData
+				var expectedSNMPData []snmpData
 				mockGoSNMP := new(mocks.MockGoSNMPWrapper)
 				client := &snmpClient{
 					logger: zap.NewNop(),
@@ -238,7 +286,7 @@ func TestGetScalarData(t *testing.T) {
 		{
 			desc: "GoSNMP Client timeout failures tries to reset connection",
 			testFunc: func(t *testing.T) {
-				var expectedSNMPData []SNMPData
+				var expectedSNMPData []snmpData
 				getError := errors.New("request timeout (after 0 retries)")
 				mockGoSNMP := new(mocks.MockGoSNMPWrapper)
 				mockGoSNMP.On("Get", []string{"1"}).Return(nil, getError)
@@ -276,7 +324,7 @@ func TestGetScalarData(t *testing.T) {
 				returnedSNMPData := client.GetScalarData(oidSlice, &scraperErrors)
 				expectedErr1 := fmt.Errorf("problem with getting scalar data: problem with SNMP GET for OIDs '%v': %w", oidSlice, getError)
 				expectedErr2 := fmt.Errorf("problem with getting scalar data: problem connecting while trying to reset connection: %w", connectErr)
-				expectedErr := fmt.Errorf(expectedErr1.Error() + "; " + expectedErr2.Error())
+				expectedErr := errors.New(expectedErr1.Error() + "; " + expectedErr2.Error())
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -284,7 +332,7 @@ func TestGetScalarData(t *testing.T) {
 		{
 			desc: "GoSNMP Client partial failures still return successes",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						oid:       "2",
 						value:     int64(1),
@@ -369,7 +417,7 @@ func TestGetScalarData(t *testing.T) {
 		{
 			desc: "Large amount of OIDs handled in chunks",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						oid:       "1",
 						value:     int64(1),
@@ -429,7 +477,7 @@ func TestGetScalarData(t *testing.T) {
 		{
 			desc: "GoSNMP Client float data type properly converted",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						oid:       "1",
 						value:     1.0,
@@ -473,7 +521,7 @@ func TestGetScalarData(t *testing.T) {
 				var scraperErrors scrapererror.ScrapeErrors
 				oidSlice := []string{"1"}
 				returnedSNMPData := client.GetScalarData(oidSlice, &scraperErrors)
-				expectedErr := fmt.Errorf("problem with getting scalar data: data for OID '1' not a supported type")
+				expectedErr := errors.New("problem with getting scalar data: data for OID '1' not a supported type")
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -496,7 +544,7 @@ func TestGetScalarData(t *testing.T) {
 				var scraperErrors scrapererror.ScrapeErrors
 				oidSlice := []string{"1"}
 				returnedSNMPData := client.GetScalarData(oidSlice, &scraperErrors)
-				expectedErr := fmt.Errorf("problem with getting scalar data: data for OID '1' not a supported type")
+				expectedErr := errors.New("problem with getting scalar data: data for OID '1' not a supported type")
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -519,7 +567,7 @@ func TestGetScalarData(t *testing.T) {
 				var scraperErrors scrapererror.ScrapeErrors
 				oidSlice := []string{"1"}
 				returnedSNMPData := client.GetScalarData(oidSlice, &scraperErrors)
-				expectedErr := fmt.Errorf("problem with getting scalar data: data for OID '1' not a supported type")
+				expectedErr := errors.New("problem with getting scalar data: data for OID '1' not a supported type")
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -527,7 +575,7 @@ func TestGetScalarData(t *testing.T) {
 		{
 			desc: "GoSNMP Client string data type properly converted",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						oid:       "1",
 						value:     "test",
@@ -638,7 +686,7 @@ func TestGetIndexedData(t *testing.T) {
 				returnedSNMPData := client.GetIndexedData(oidSlice, &scraperErrors)
 				expectedErr1 := fmt.Errorf("problem with getting indexed data: problem with SNMP WALK for OID '1': %w", walkError)
 				expectedErr2 := fmt.Errorf("problem with getting indexed data: problem connecting while trying to reset connection: %w", connectErr)
-				expectedErr := fmt.Errorf(expectedErr1.Error() + "; " + expectedErr2.Error())
+				expectedErr := errors.New(expectedErr1.Error() + "; " + expectedErr2.Error())
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -646,7 +694,7 @@ func TestGetIndexedData(t *testing.T) {
 		{
 			desc: "GoSNMP Client partial failures still returns successes",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						columnOID: "2",
 						oid:       "2.1",
@@ -727,7 +775,7 @@ func TestGetIndexedData(t *testing.T) {
 		{
 			desc: "Return multiple good values",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						columnOID: "1",
 						oid:       "1.1",
@@ -791,7 +839,7 @@ func TestGetIndexedData(t *testing.T) {
 		{
 			desc: "GoSNMP Client float data type properly converted",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						columnOID: "1",
 						oid:       "1.1",
@@ -834,7 +882,7 @@ func TestGetIndexedData(t *testing.T) {
 				}
 				var scraperErrors scrapererror.ScrapeErrors
 				returnedSNMPData := client.GetIndexedData([]string{"1"}, &scraperErrors)
-				expectedErr := fmt.Errorf("problem with getting indexed data: data for OID '1.1' not a supported type")
+				expectedErr := errors.New("problem with getting indexed data: data for OID '1.1' not a supported type")
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -856,7 +904,7 @@ func TestGetIndexedData(t *testing.T) {
 				}
 				var scraperErrors scrapererror.ScrapeErrors
 				returnedSNMPData := client.GetIndexedData([]string{"1"}, &scraperErrors)
-				expectedErr := fmt.Errorf("problem with getting indexed data: data for OID '1.1' not a supported type")
+				expectedErr := errors.New("problem with getting indexed data: data for OID '1.1' not a supported type")
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -878,7 +926,7 @@ func TestGetIndexedData(t *testing.T) {
 				}
 				var scraperErrors scrapererror.ScrapeErrors
 				returnedSNMPData := client.GetIndexedData([]string{"1"}, &scraperErrors)
-				expectedErr := fmt.Errorf("problem with getting indexed data: data for OID '1.1' not a supported type")
+				expectedErr := errors.New("problem with getting indexed data: data for OID '1.1' not a supported type")
 				require.EqualError(t, scraperErrors.Combine(), expectedErr.Error())
 				require.Nil(t, returnedSNMPData)
 			},
@@ -886,7 +934,7 @@ func TestGetIndexedData(t *testing.T) {
 		{
 			desc: "GoSNMP Client string data type properly converted",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						columnOID: "1",
 						oid:       "1.1",
@@ -915,7 +963,7 @@ func TestGetIndexedData(t *testing.T) {
 		{
 			desc: "GoSNMP Client v1 uses normal Walk function",
 			testFunc: func(t *testing.T) {
-				expectedSNMPData := []SNMPData{
+				expectedSNMPData := []snmpData{
 					{
 						columnOID: "1",
 						oid:       "1.1",

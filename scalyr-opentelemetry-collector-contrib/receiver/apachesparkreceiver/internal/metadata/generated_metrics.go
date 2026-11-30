@@ -3,16 +3,34 @@
 package metadata
 
 import (
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/filter"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/strmatch"
 )
 
-// AttributeDirection specifies the a value direction attribute.
+const (
+	AggregationStrategySum = "sum"
+	AggregationStrategyAvg = "avg"
+	AggregationStrategyMin = "min"
+	AggregationStrategyMax = "max"
+)
+
+// dataPointKey hashes dp's attributes and timestamps for O(1) dedup lookup.
+func dataPointKey(dp pmetric.NumberDataPoint) uint64 {
+	return xhash.Hash64(
+		xhash.WithMap(dp.Attributes()),
+		xhash.WithUint64(uint64(dp.StartTimestamp())),
+		xhash.WithUint64(uint64(dp.Timestamp())),
+	)
+}
+
+// AttributeDirection specifies the value direction attribute.
 type AttributeDirection int
 
 const (
@@ -38,7 +56,7 @@ var MapAttributeDirection = map[string]AttributeDirection{
 	"out": AttributeDirectionOut,
 }
 
-// AttributeExecutorTaskResult specifies the a value executor_task_result attribute.
+// AttributeExecutorTaskResult specifies the value executor_task_result attribute.
 type AttributeExecutorTaskResult int
 
 const (
@@ -64,7 +82,7 @@ var MapAttributeExecutorTaskResult = map[string]AttributeExecutorTaskResult{
 	"failed":    AttributeExecutorTaskResultFailed,
 }
 
-// AttributeGcType specifies the a value gc_type attribute.
+// AttributeGcType specifies the value gc_type attribute.
 type AttributeGcType int
 
 const (
@@ -90,7 +108,7 @@ var MapAttributeGcType = map[string]AttributeGcType{
 	"minor": AttributeGcTypeMinor,
 }
 
-// AttributeJobResult specifies the a value job_result attribute.
+// AttributeJobResult specifies the value job_result attribute.
 type AttributeJobResult int
 
 const (
@@ -120,7 +138,7 @@ var MapAttributeJobResult = map[string]AttributeJobResult{
 	"skipped":   AttributeJobResultSkipped,
 }
 
-// AttributeLocation specifies the a value location attribute.
+// AttributeLocation specifies the value location attribute.
 type AttributeLocation int
 
 const (
@@ -146,7 +164,7 @@ var MapAttributeLocation = map[string]AttributeLocation{
 	"off_heap": AttributeLocationOffHeap,
 }
 
-// AttributePoolMemoryType specifies the a value pool_memory_type attribute.
+// AttributePoolMemoryType specifies the value pool_memory_type attribute.
 type AttributePoolMemoryType int
 
 const (
@@ -172,7 +190,7 @@ var MapAttributePoolMemoryType = map[string]AttributePoolMemoryType{
 	"mapped": AttributePoolMemoryTypeMapped,
 }
 
-// AttributeSchedulerStatus specifies the a value scheduler_status attribute.
+// AttributeSchedulerStatus specifies the value scheduler_status attribute.
 type AttributeSchedulerStatus int
 
 const (
@@ -198,7 +216,7 @@ var MapAttributeSchedulerStatus = map[string]AttributeSchedulerStatus{
 	"running": AttributeSchedulerStatusRunning,
 }
 
-// AttributeSource specifies the a value source attribute.
+// AttributeSource specifies the value source attribute.
 type AttributeSource int
 
 const (
@@ -224,7 +242,7 @@ var MapAttributeSource = map[string]AttributeSource{
 	"remote": AttributeSourceRemote,
 }
 
-// AttributeStageTaskResult specifies the a value stage_task_result attribute.
+// AttributeStageTaskResult specifies the value stage_task_result attribute.
 type AttributeStageTaskResult int
 
 const (
@@ -254,7 +272,7 @@ var MapAttributeStageTaskResult = map[string]AttributeStageTaskResult{
 	"killed":    AttributeStageTaskResultKilled,
 }
 
-// AttributeState specifies the a value state attribute.
+// AttributeState specifies the value state attribute.
 type AttributeState int
 
 const (
@@ -280,17 +298,300 @@ var MapAttributeState = map[string]AttributeState{
 	"free": AttributeStateFree,
 }
 
+var MetricsInfo = metricsInfo{
+	SparkDriverBlockManagerDiskUsage: metricInfo{
+		Name: "spark.driver.block_manager.disk.usage",
+	},
+	SparkDriverBlockManagerMemoryUsage: metricInfo{
+		Name:       "spark.driver.block_manager.memory.usage",
+		Attributes: []string{"location", "state"},
+	},
+	SparkDriverCodeGeneratorCompilationAverageTime: metricInfo{
+		Name: "spark.driver.code_generator.compilation.average_time",
+	},
+	SparkDriverCodeGeneratorCompilationCount: metricInfo{
+		Name: "spark.driver.code_generator.compilation.count",
+	},
+	SparkDriverCodeGeneratorGeneratedClassAverageSize: metricInfo{
+		Name: "spark.driver.code_generator.generated_class.average_size",
+	},
+	SparkDriverCodeGeneratorGeneratedClassCount: metricInfo{
+		Name: "spark.driver.code_generator.generated_class.count",
+	},
+	SparkDriverCodeGeneratorGeneratedMethodAverageSize: metricInfo{
+		Name: "spark.driver.code_generator.generated_method.average_size",
+	},
+	SparkDriverCodeGeneratorGeneratedMethodCount: metricInfo{
+		Name: "spark.driver.code_generator.generated_method.count",
+	},
+	SparkDriverCodeGeneratorSourceCodeAverageSize: metricInfo{
+		Name: "spark.driver.code_generator.source_code.average_size",
+	},
+	SparkDriverCodeGeneratorSourceCodeOperations: metricInfo{
+		Name: "spark.driver.code_generator.source_code.operations",
+	},
+	SparkDriverDagSchedulerJobActive: metricInfo{
+		Name: "spark.driver.dag_scheduler.job.active",
+	},
+	SparkDriverDagSchedulerJobCount: metricInfo{
+		Name: "spark.driver.dag_scheduler.job.count",
+	},
+	SparkDriverDagSchedulerStageCount: metricInfo{
+		Name:       "spark.driver.dag_scheduler.stage.count",
+		Attributes: []string{"scheduler_status"},
+	},
+	SparkDriverDagSchedulerStageFailed: metricInfo{
+		Name: "spark.driver.dag_scheduler.stage.failed",
+	},
+	SparkDriverExecutorGcOperations: metricInfo{
+		Name:       "spark.driver.executor.gc.operations",
+		Attributes: []string{"gc_type"},
+	},
+	SparkDriverExecutorGcTime: metricInfo{
+		Name:       "spark.driver.executor.gc.time",
+		Attributes: []string{"gc_type"},
+	},
+	SparkDriverExecutorMemoryExecution: metricInfo{
+		Name:       "spark.driver.executor.memory.execution",
+		Attributes: []string{"location"},
+	},
+	SparkDriverExecutorMemoryJvm: metricInfo{
+		Name:       "spark.driver.executor.memory.jvm",
+		Attributes: []string{"location"},
+	},
+	SparkDriverExecutorMemoryPool: metricInfo{
+		Name:       "spark.driver.executor.memory.pool",
+		Attributes: []string{"pool_memory_type"},
+	},
+	SparkDriverExecutorMemoryStorage: metricInfo{
+		Name:       "spark.driver.executor.memory.storage",
+		Attributes: []string{"location"},
+	},
+	SparkDriverHiveExternalCatalogFileCacheHits: metricInfo{
+		Name: "spark.driver.hive_external_catalog.file_cache_hits",
+	},
+	SparkDriverHiveExternalCatalogFilesDiscovered: metricInfo{
+		Name: "spark.driver.hive_external_catalog.files_discovered",
+	},
+	SparkDriverHiveExternalCatalogHiveClientCalls: metricInfo{
+		Name: "spark.driver.hive_external_catalog.hive_client_calls",
+	},
+	SparkDriverHiveExternalCatalogParallelListingJobs: metricInfo{
+		Name: "spark.driver.hive_external_catalog.parallel_listing_jobs",
+	},
+	SparkDriverHiveExternalCatalogPartitionsFetched: metricInfo{
+		Name: "spark.driver.hive_external_catalog.partitions_fetched",
+	},
+	SparkDriverJvmCPUTime: metricInfo{
+		Name: "spark.driver.jvm_cpu_time",
+	},
+	SparkDriverLiveListenerBusDropped: metricInfo{
+		Name: "spark.driver.live_listener_bus.dropped",
+	},
+	SparkDriverLiveListenerBusPosted: metricInfo{
+		Name: "spark.driver.live_listener_bus.posted",
+	},
+	SparkDriverLiveListenerBusProcessingTimeAverage: metricInfo{
+		Name: "spark.driver.live_listener_bus.processing_time.average",
+	},
+	SparkDriverLiveListenerBusQueueSize: metricInfo{
+		Name: "spark.driver.live_listener_bus.queue_size",
+	},
+	SparkExecutorDiskUsage: metricInfo{
+		Name: "spark.executor.disk.usage",
+	},
+	SparkExecutorGcTime: metricInfo{
+		Name: "spark.executor.gc_time",
+	},
+	SparkExecutorInputSize: metricInfo{
+		Name: "spark.executor.input_size",
+	},
+	SparkExecutorMemoryUsage: metricInfo{
+		Name: "spark.executor.memory.usage",
+	},
+	SparkExecutorShuffleIoSize: metricInfo{
+		Name:       "spark.executor.shuffle.io.size",
+		Attributes: []string{"direction"},
+	},
+	SparkExecutorStorageMemoryUsage: metricInfo{
+		Name:       "spark.executor.storage_memory.usage",
+		Attributes: []string{"location", "state"},
+	},
+	SparkExecutorTaskActive: metricInfo{
+		Name: "spark.executor.task.active",
+	},
+	SparkExecutorTaskLimit: metricInfo{
+		Name: "spark.executor.task.limit",
+	},
+	SparkExecutorTaskResult: metricInfo{
+		Name:       "spark.executor.task.result",
+		Attributes: []string{"executor_task_result"},
+	},
+	SparkExecutorTime: metricInfo{
+		Name: "spark.executor.time",
+	},
+	SparkJobStageActive: metricInfo{
+		Name: "spark.job.stage.active",
+	},
+	SparkJobStageResult: metricInfo{
+		Name:       "spark.job.stage.result",
+		Attributes: []string{"job_result"},
+	},
+	SparkJobTaskActive: metricInfo{
+		Name: "spark.job.task.active",
+	},
+	SparkJobTaskResult: metricInfo{
+		Name:       "spark.job.task.result",
+		Attributes: []string{"job_result"},
+	},
+	SparkStageDiskSpilled: metricInfo{
+		Name: "spark.stage.disk.spilled",
+	},
+	SparkStageExecutorCPUTime: metricInfo{
+		Name: "spark.stage.executor.cpu_time",
+	},
+	SparkStageExecutorRunTime: metricInfo{
+		Name: "spark.stage.executor.run_time",
+	},
+	SparkStageIoRecords: metricInfo{
+		Name:       "spark.stage.io.records",
+		Attributes: []string{"direction"},
+	},
+	SparkStageIoSize: metricInfo{
+		Name:       "spark.stage.io.size",
+		Attributes: []string{"direction"},
+	},
+	SparkStageJvmGcTime: metricInfo{
+		Name: "spark.stage.jvm_gc_time",
+	},
+	SparkStageMemoryPeak: metricInfo{
+		Name: "spark.stage.memory.peak",
+	},
+	SparkStageMemorySpilled: metricInfo{
+		Name: "spark.stage.memory.spilled",
+	},
+	SparkStageShuffleBlocksFetched: metricInfo{
+		Name:       "spark.stage.shuffle.blocks_fetched",
+		Attributes: []string{"source"},
+	},
+	SparkStageShuffleFetchWaitTime: metricInfo{
+		Name: "spark.stage.shuffle.fetch_wait_time",
+	},
+	SparkStageShuffleIoDisk: metricInfo{
+		Name: "spark.stage.shuffle.io.disk",
+	},
+	SparkStageShuffleIoReadSize: metricInfo{
+		Name:       "spark.stage.shuffle.io.read.size",
+		Attributes: []string{"source"},
+	},
+	SparkStageShuffleIoRecords: metricInfo{
+		Name:       "spark.stage.shuffle.io.records",
+		Attributes: []string{"direction"},
+	},
+	SparkStageShuffleIoWriteSize: metricInfo{
+		Name: "spark.stage.shuffle.io.write.size",
+	},
+	SparkStageShuffleWriteTime: metricInfo{
+		Name: "spark.stage.shuffle.write_time",
+	},
+	SparkStageStatus: metricInfo{
+		Name:       "spark.stage.status",
+		Attributes: []string{"stage_active", "stage_complete", "stage_pending", "stage_failed"},
+	},
+	SparkStageTaskActive: metricInfo{
+		Name: "spark.stage.task.active",
+	},
+	SparkStageTaskResult: metricInfo{
+		Name:       "spark.stage.task.result",
+		Attributes: []string{"stage_task_result"},
+	},
+	SparkStageTaskResultSize: metricInfo{
+		Name: "spark.stage.task.result_size",
+	},
+}
+
+type metricsInfo struct {
+	SparkDriverBlockManagerDiskUsage                   metricInfo
+	SparkDriverBlockManagerMemoryUsage                 metricInfo
+	SparkDriverCodeGeneratorCompilationAverageTime     metricInfo
+	SparkDriverCodeGeneratorCompilationCount           metricInfo
+	SparkDriverCodeGeneratorGeneratedClassAverageSize  metricInfo
+	SparkDriverCodeGeneratorGeneratedClassCount        metricInfo
+	SparkDriverCodeGeneratorGeneratedMethodAverageSize metricInfo
+	SparkDriverCodeGeneratorGeneratedMethodCount       metricInfo
+	SparkDriverCodeGeneratorSourceCodeAverageSize      metricInfo
+	SparkDriverCodeGeneratorSourceCodeOperations       metricInfo
+	SparkDriverDagSchedulerJobActive                   metricInfo
+	SparkDriverDagSchedulerJobCount                    metricInfo
+	SparkDriverDagSchedulerStageCount                  metricInfo
+	SparkDriverDagSchedulerStageFailed                 metricInfo
+	SparkDriverExecutorGcOperations                    metricInfo
+	SparkDriverExecutorGcTime                          metricInfo
+	SparkDriverExecutorMemoryExecution                 metricInfo
+	SparkDriverExecutorMemoryJvm                       metricInfo
+	SparkDriverExecutorMemoryPool                      metricInfo
+	SparkDriverExecutorMemoryStorage                   metricInfo
+	SparkDriverHiveExternalCatalogFileCacheHits        metricInfo
+	SparkDriverHiveExternalCatalogFilesDiscovered      metricInfo
+	SparkDriverHiveExternalCatalogHiveClientCalls      metricInfo
+	SparkDriverHiveExternalCatalogParallelListingJobs  metricInfo
+	SparkDriverHiveExternalCatalogPartitionsFetched    metricInfo
+	SparkDriverJvmCPUTime                              metricInfo
+	SparkDriverLiveListenerBusDropped                  metricInfo
+	SparkDriverLiveListenerBusPosted                   metricInfo
+	SparkDriverLiveListenerBusProcessingTimeAverage    metricInfo
+	SparkDriverLiveListenerBusQueueSize                metricInfo
+	SparkExecutorDiskUsage                             metricInfo
+	SparkExecutorGcTime                                metricInfo
+	SparkExecutorInputSize                             metricInfo
+	SparkExecutorMemoryUsage                           metricInfo
+	SparkExecutorShuffleIoSize                         metricInfo
+	SparkExecutorStorageMemoryUsage                    metricInfo
+	SparkExecutorTaskActive                            metricInfo
+	SparkExecutorTaskLimit                             metricInfo
+	SparkExecutorTaskResult                            metricInfo
+	SparkExecutorTime                                  metricInfo
+	SparkJobStageActive                                metricInfo
+	SparkJobStageResult                                metricInfo
+	SparkJobTaskActive                                 metricInfo
+	SparkJobTaskResult                                 metricInfo
+	SparkStageDiskSpilled                              metricInfo
+	SparkStageExecutorCPUTime                          metricInfo
+	SparkStageExecutorRunTime                          metricInfo
+	SparkStageIoRecords                                metricInfo
+	SparkStageIoSize                                   metricInfo
+	SparkStageJvmGcTime                                metricInfo
+	SparkStageMemoryPeak                               metricInfo
+	SparkStageMemorySpilled                            metricInfo
+	SparkStageShuffleBlocksFetched                     metricInfo
+	SparkStageShuffleFetchWaitTime                     metricInfo
+	SparkStageShuffleIoDisk                            metricInfo
+	SparkStageShuffleIoReadSize                        metricInfo
+	SparkStageShuffleIoRecords                         metricInfo
+	SparkStageShuffleIoWriteSize                       metricInfo
+	SparkStageShuffleWriteTime                         metricInfo
+	SparkStageStatus                                   metricInfo
+	SparkStageTaskActive                               metricInfo
+	SparkStageTaskResult                               metricInfo
+	SparkStageTaskResultSize                           metricInfo
+}
+
+type metricInfo struct {
+	Name       string
+	Attributes []string
+}
+
 type metricSparkDriverBlockManagerDiskUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                               // data buffer for generated metric.
+	config   SparkDriverBlockManagerDiskUsageMetricConfig // metric config provided by user.
+	capacity int                                          // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.block_manager.disk.usage metric with initial data.
 func (m *metricSparkDriverBlockManagerDiskUsage) init() {
 	m.data.SetName("spark.driver.block_manager.disk.usage")
 	m.data.SetDescription("Disk space used by the BlockManager.")
-	m.data.SetUnit("mb")
+	m.data.SetUnit("MBy")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -322,8 +623,9 @@ func (m *metricSparkDriverBlockManagerDiskUsage) emit(metrics pmetric.MetricSlic
 	}
 }
 
-func newMetricSparkDriverBlockManagerDiskUsage(cfg MetricConfig) metricSparkDriverBlockManagerDiskUsage {
+func newMetricSparkDriverBlockManagerDiskUsage(cfg SparkDriverBlockManagerDiskUsageMetricConfig) metricSparkDriverBlockManagerDiskUsage {
 	m := metricSparkDriverBlockManagerDiskUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -332,32 +634,68 @@ func newMetricSparkDriverBlockManagerDiskUsage(cfg MetricConfig) metricSparkDriv
 }
 
 type metricSparkDriverBlockManagerMemoryUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                 // data buffer for generated metric.
+	config        SparkDriverBlockManagerMemoryUsageMetricConfig // metric config provided by user.
+	capacity      int                                            // max observed number of data points added to the metric.
+	aggDataPoints []int64                                        // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.block_manager.memory.usage metric with initial data.
 func (m *metricSparkDriverBlockManagerMemoryUsage) init() {
 	m.data.SetName("spark.driver.block_manager.memory.usage")
 	m.data.SetDescription("Memory usage for the driver's BlockManager.")
-	m.data.SetUnit("mb")
+	m.data.SetUnit("MBy")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverBlockManagerMemoryUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, locationAttributeValue string, stateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverBlockManagerMemoryUsageMetricAttributeKeyLocation) {
+		dp.Attributes().PutStr("location", locationAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverBlockManagerMemoryUsageMetricAttributeKeyState) {
+		dp.Attributes().PutStr("state", stateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("location", locationAttributeValue)
-	dp.Attributes().PutStr("state", stateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -370,14 +708,20 @@ func (m *metricSparkDriverBlockManagerMemoryUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverBlockManagerMemoryUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverBlockManagerMemoryUsage(cfg MetricConfig) metricSparkDriverBlockManagerMemoryUsage {
+func newMetricSparkDriverBlockManagerMemoryUsage(cfg SparkDriverBlockManagerMemoryUsageMetricConfig) metricSparkDriverBlockManagerMemoryUsage {
 	m := metricSparkDriverBlockManagerMemoryUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -386,9 +730,9 @@ func newMetricSparkDriverBlockManagerMemoryUsage(cfg MetricConfig) metricSparkDr
 }
 
 type metricSparkDriverCodeGeneratorCompilationAverageTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                             // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorCompilationAverageTimeMetricConfig // metric config provided by user.
+	capacity int                                                        // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.compilation.average_time metric with initial data.
@@ -425,8 +769,9 @@ func (m *metricSparkDriverCodeGeneratorCompilationAverageTime) emit(metrics pmet
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorCompilationAverageTime(cfg MetricConfig) metricSparkDriverCodeGeneratorCompilationAverageTime {
+func newMetricSparkDriverCodeGeneratorCompilationAverageTime(cfg SparkDriverCodeGeneratorCompilationAverageTimeMetricConfig) metricSparkDriverCodeGeneratorCompilationAverageTime {
 	m := metricSparkDriverCodeGeneratorCompilationAverageTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -435,9 +780,9 @@ func newMetricSparkDriverCodeGeneratorCompilationAverageTime(cfg MetricConfig) m
 }
 
 type metricSparkDriverCodeGeneratorCompilationCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                       // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorCompilationCountMetricConfig // metric config provided by user.
+	capacity int                                                  // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.compilation.count metric with initial data.
@@ -476,8 +821,9 @@ func (m *metricSparkDriverCodeGeneratorCompilationCount) emit(metrics pmetric.Me
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorCompilationCount(cfg MetricConfig) metricSparkDriverCodeGeneratorCompilationCount {
+func newMetricSparkDriverCodeGeneratorCompilationCount(cfg SparkDriverCodeGeneratorCompilationCountMetricConfig) metricSparkDriverCodeGeneratorCompilationCount {
 	m := metricSparkDriverCodeGeneratorCompilationCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -486,16 +832,16 @@ func newMetricSparkDriverCodeGeneratorCompilationCount(cfg MetricConfig) metricS
 }
 
 type metricSparkDriverCodeGeneratorGeneratedClassAverageSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                                // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorGeneratedClassAverageSizeMetricConfig // metric config provided by user.
+	capacity int                                                           // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.generated_class.average_size metric with initial data.
 func (m *metricSparkDriverCodeGeneratorGeneratedClassAverageSize) init() {
 	m.data.SetName("spark.driver.code_generator.generated_class.average_size")
 	m.data.SetDescription("Average class size of the classes generated by the CodeGenerator.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 }
 
@@ -525,8 +871,9 @@ func (m *metricSparkDriverCodeGeneratorGeneratedClassAverageSize) emit(metrics p
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorGeneratedClassAverageSize(cfg MetricConfig) metricSparkDriverCodeGeneratorGeneratedClassAverageSize {
+func newMetricSparkDriverCodeGeneratorGeneratedClassAverageSize(cfg SparkDriverCodeGeneratorGeneratedClassAverageSizeMetricConfig) metricSparkDriverCodeGeneratorGeneratedClassAverageSize {
 	m := metricSparkDriverCodeGeneratorGeneratedClassAverageSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -535,9 +882,9 @@ func newMetricSparkDriverCodeGeneratorGeneratedClassAverageSize(cfg MetricConfig
 }
 
 type metricSparkDriverCodeGeneratorGeneratedClassCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                          // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorGeneratedClassCountMetricConfig // metric config provided by user.
+	capacity int                                                     // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.generated_class.count metric with initial data.
@@ -576,8 +923,9 @@ func (m *metricSparkDriverCodeGeneratorGeneratedClassCount) emit(metrics pmetric
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorGeneratedClassCount(cfg MetricConfig) metricSparkDriverCodeGeneratorGeneratedClassCount {
+func newMetricSparkDriverCodeGeneratorGeneratedClassCount(cfg SparkDriverCodeGeneratorGeneratedClassCountMetricConfig) metricSparkDriverCodeGeneratorGeneratedClassCount {
 	m := metricSparkDriverCodeGeneratorGeneratedClassCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -586,16 +934,16 @@ func newMetricSparkDriverCodeGeneratorGeneratedClassCount(cfg MetricConfig) metr
 }
 
 type metricSparkDriverCodeGeneratorGeneratedMethodAverageSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                                 // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorGeneratedMethodAverageSizeMetricConfig // metric config provided by user.
+	capacity int                                                            // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.generated_method.average_size metric with initial data.
 func (m *metricSparkDriverCodeGeneratorGeneratedMethodAverageSize) init() {
 	m.data.SetName("spark.driver.code_generator.generated_method.average_size")
 	m.data.SetDescription("Average method size of the classes generated by the CodeGenerator.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 }
 
@@ -625,8 +973,9 @@ func (m *metricSparkDriverCodeGeneratorGeneratedMethodAverageSize) emit(metrics 
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorGeneratedMethodAverageSize(cfg MetricConfig) metricSparkDriverCodeGeneratorGeneratedMethodAverageSize {
+func newMetricSparkDriverCodeGeneratorGeneratedMethodAverageSize(cfg SparkDriverCodeGeneratorGeneratedMethodAverageSizeMetricConfig) metricSparkDriverCodeGeneratorGeneratedMethodAverageSize {
 	m := metricSparkDriverCodeGeneratorGeneratedMethodAverageSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -635,9 +984,9 @@ func newMetricSparkDriverCodeGeneratorGeneratedMethodAverageSize(cfg MetricConfi
 }
 
 type metricSparkDriverCodeGeneratorGeneratedMethodCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                           // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorGeneratedMethodCountMetricConfig // metric config provided by user.
+	capacity int                                                      // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.generated_method.count metric with initial data.
@@ -676,8 +1025,9 @@ func (m *metricSparkDriverCodeGeneratorGeneratedMethodCount) emit(metrics pmetri
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorGeneratedMethodCount(cfg MetricConfig) metricSparkDriverCodeGeneratorGeneratedMethodCount {
+func newMetricSparkDriverCodeGeneratorGeneratedMethodCount(cfg SparkDriverCodeGeneratorGeneratedMethodCountMetricConfig) metricSparkDriverCodeGeneratorGeneratedMethodCount {
 	m := metricSparkDriverCodeGeneratorGeneratedMethodCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -686,16 +1036,16 @@ func newMetricSparkDriverCodeGeneratorGeneratedMethodCount(cfg MetricConfig) met
 }
 
 type metricSparkDriverCodeGeneratorSourceCodeAverageSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                            // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorSourceCodeAverageSizeMetricConfig // metric config provided by user.
+	capacity int                                                       // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.source_code.average_size metric with initial data.
 func (m *metricSparkDriverCodeGeneratorSourceCodeAverageSize) init() {
 	m.data.SetName("spark.driver.code_generator.source_code.average_size")
 	m.data.SetDescription("Average size of the source code generated by a CodeGenerator code generation operation.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptyGauge()
 }
 
@@ -725,8 +1075,9 @@ func (m *metricSparkDriverCodeGeneratorSourceCodeAverageSize) emit(metrics pmetr
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorSourceCodeAverageSize(cfg MetricConfig) metricSparkDriverCodeGeneratorSourceCodeAverageSize {
+func newMetricSparkDriverCodeGeneratorSourceCodeAverageSize(cfg SparkDriverCodeGeneratorSourceCodeAverageSizeMetricConfig) metricSparkDriverCodeGeneratorSourceCodeAverageSize {
 	m := metricSparkDriverCodeGeneratorSourceCodeAverageSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -735,9 +1086,9 @@ func newMetricSparkDriverCodeGeneratorSourceCodeAverageSize(cfg MetricConfig) me
 }
 
 type metricSparkDriverCodeGeneratorSourceCodeOperations struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                           // data buffer for generated metric.
+	config   SparkDriverCodeGeneratorSourceCodeOperationsMetricConfig // metric config provided by user.
+	capacity int                                                      // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.code_generator.source_code.operations metric with initial data.
@@ -776,8 +1127,9 @@ func (m *metricSparkDriverCodeGeneratorSourceCodeOperations) emit(metrics pmetri
 	}
 }
 
-func newMetricSparkDriverCodeGeneratorSourceCodeOperations(cfg MetricConfig) metricSparkDriverCodeGeneratorSourceCodeOperations {
+func newMetricSparkDriverCodeGeneratorSourceCodeOperations(cfg SparkDriverCodeGeneratorSourceCodeOperationsMetricConfig) metricSparkDriverCodeGeneratorSourceCodeOperations {
 	m := metricSparkDriverCodeGeneratorSourceCodeOperations{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -786,9 +1138,9 @@ func newMetricSparkDriverCodeGeneratorSourceCodeOperations(cfg MetricConfig) met
 }
 
 type metricSparkDriverDagSchedulerJobActive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                               // data buffer for generated metric.
+	config   SparkDriverDagSchedulerJobActiveMetricConfig // metric config provided by user.
+	capacity int                                          // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.dag_scheduler.job.active metric with initial data.
@@ -827,8 +1179,9 @@ func (m *metricSparkDriverDagSchedulerJobActive) emit(metrics pmetric.MetricSlic
 	}
 }
 
-func newMetricSparkDriverDagSchedulerJobActive(cfg MetricConfig) metricSparkDriverDagSchedulerJobActive {
+func newMetricSparkDriverDagSchedulerJobActive(cfg SparkDriverDagSchedulerJobActiveMetricConfig) metricSparkDriverDagSchedulerJobActive {
 	m := metricSparkDriverDagSchedulerJobActive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -837,9 +1190,9 @@ func newMetricSparkDriverDagSchedulerJobActive(cfg MetricConfig) metricSparkDriv
 }
 
 type metricSparkDriverDagSchedulerJobCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                              // data buffer for generated metric.
+	config   SparkDriverDagSchedulerJobCountMetricConfig // metric config provided by user.
+	capacity int                                         // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.dag_scheduler.job.count metric with initial data.
@@ -878,8 +1231,9 @@ func (m *metricSparkDriverDagSchedulerJobCount) emit(metrics pmetric.MetricSlice
 	}
 }
 
-func newMetricSparkDriverDagSchedulerJobCount(cfg MetricConfig) metricSparkDriverDagSchedulerJobCount {
+func newMetricSparkDriverDagSchedulerJobCount(cfg SparkDriverDagSchedulerJobCountMetricConfig) metricSparkDriverDagSchedulerJobCount {
 	m := metricSparkDriverDagSchedulerJobCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -888,9 +1242,11 @@ func newMetricSparkDriverDagSchedulerJobCount(cfg MetricConfig) metricSparkDrive
 }
 
 type metricSparkDriverDagSchedulerStageCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                // data buffer for generated metric.
+	config        SparkDriverDagSchedulerStageCountMetricConfig // metric config provided by user.
+	capacity      int                                           // max observed number of data points added to the metric.
+	aggDataPoints []int64                                       // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.dag_scheduler.stage.count metric with initial data.
@@ -902,17 +1258,49 @@ func (m *metricSparkDriverDagSchedulerStageCount) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverDagSchedulerStageCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, schedulerStatusAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverDagSchedulerStageCountMetricAttributeKeySchedulerStatus) {
+		dp.Attributes().PutStr("status", schedulerStatusAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("status", schedulerStatusAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -925,14 +1313,20 @@ func (m *metricSparkDriverDagSchedulerStageCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverDagSchedulerStageCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverDagSchedulerStageCount(cfg MetricConfig) metricSparkDriverDagSchedulerStageCount {
+func newMetricSparkDriverDagSchedulerStageCount(cfg SparkDriverDagSchedulerStageCountMetricConfig) metricSparkDriverDagSchedulerStageCount {
 	m := metricSparkDriverDagSchedulerStageCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -941,9 +1335,9 @@ func newMetricSparkDriverDagSchedulerStageCount(cfg MetricConfig) metricSparkDri
 }
 
 type metricSparkDriverDagSchedulerStageFailed struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                 // data buffer for generated metric.
+	config   SparkDriverDagSchedulerStageFailedMetricConfig // metric config provided by user.
+	capacity int                                            // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.dag_scheduler.stage.failed metric with initial data.
@@ -982,8 +1376,9 @@ func (m *metricSparkDriverDagSchedulerStageFailed) emit(metrics pmetric.MetricSl
 	}
 }
 
-func newMetricSparkDriverDagSchedulerStageFailed(cfg MetricConfig) metricSparkDriverDagSchedulerStageFailed {
+func newMetricSparkDriverDagSchedulerStageFailed(cfg SparkDriverDagSchedulerStageFailedMetricConfig) metricSparkDriverDagSchedulerStageFailed {
 	m := metricSparkDriverDagSchedulerStageFailed{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -992,9 +1387,11 @@ func newMetricSparkDriverDagSchedulerStageFailed(cfg MetricConfig) metricSparkDr
 }
 
 type metricSparkDriverExecutorGcOperations struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                              // data buffer for generated metric.
+	config        SparkDriverExecutorGcOperationsMetricConfig // metric config provided by user.
+	capacity      int                                         // max observed number of data points added to the metric.
+	aggDataPoints []int64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                              // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.executor.gc.operations metric with initial data.
@@ -1006,17 +1403,49 @@ func (m *metricSparkDriverExecutorGcOperations) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverExecutorGcOperations) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, gcTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverExecutorGcOperationsMetricAttributeKeyGcType) {
+		dp.Attributes().PutStr("gc_type", gcTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("gc_type", gcTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1029,14 +1458,20 @@ func (m *metricSparkDriverExecutorGcOperations) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverExecutorGcOperations) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverExecutorGcOperations(cfg MetricConfig) metricSparkDriverExecutorGcOperations {
+func newMetricSparkDriverExecutorGcOperations(cfg SparkDriverExecutorGcOperationsMetricConfig) metricSparkDriverExecutorGcOperations {
 	m := metricSparkDriverExecutorGcOperations{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1045,9 +1480,11 @@ func newMetricSparkDriverExecutorGcOperations(cfg MetricConfig) metricSparkDrive
 }
 
 type metricSparkDriverExecutorGcTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                        // data buffer for generated metric.
+	config        SparkDriverExecutorGcTimeMetricConfig // metric config provided by user.
+	capacity      int                                   // max observed number of data points added to the metric.
+	aggDataPoints []int64                               // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                        // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.executor.gc.time metric with initial data.
@@ -1059,17 +1496,49 @@ func (m *metricSparkDriverExecutorGcTime) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverExecutorGcTime) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, gcTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverExecutorGcTimeMetricAttributeKeyGcType) {
+		dp.Attributes().PutStr("gc_type", gcTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("gc_type", gcTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1082,14 +1551,20 @@ func (m *metricSparkDriverExecutorGcTime) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverExecutorGcTime) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverExecutorGcTime(cfg MetricConfig) metricSparkDriverExecutorGcTime {
+func newMetricSparkDriverExecutorGcTime(cfg SparkDriverExecutorGcTimeMetricConfig) metricSparkDriverExecutorGcTime {
 	m := metricSparkDriverExecutorGcTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1098,31 +1573,65 @@ func newMetricSparkDriverExecutorGcTime(cfg MetricConfig) metricSparkDriverExecu
 }
 
 type metricSparkDriverExecutorMemoryExecution struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                 // data buffer for generated metric.
+	config        SparkDriverExecutorMemoryExecutionMetricConfig // metric config provided by user.
+	capacity      int                                            // max observed number of data points added to the metric.
+	aggDataPoints []int64                                        // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.executor.memory.execution metric with initial data.
 func (m *metricSparkDriverExecutorMemoryExecution) init() {
 	m.data.SetName("spark.driver.executor.memory.execution")
 	m.data.SetDescription("Amount of execution memory currently used by the driver.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverExecutorMemoryExecution) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, locationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverExecutorMemoryExecutionMetricAttributeKeyLocation) {
+		dp.Attributes().PutStr("location", locationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("location", locationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1135,14 +1644,20 @@ func (m *metricSparkDriverExecutorMemoryExecution) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverExecutorMemoryExecution) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverExecutorMemoryExecution(cfg MetricConfig) metricSparkDriverExecutorMemoryExecution {
+func newMetricSparkDriverExecutorMemoryExecution(cfg SparkDriverExecutorMemoryExecutionMetricConfig) metricSparkDriverExecutorMemoryExecution {
 	m := metricSparkDriverExecutorMemoryExecution{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1151,31 +1666,65 @@ func newMetricSparkDriverExecutorMemoryExecution(cfg MetricConfig) metricSparkDr
 }
 
 type metricSparkDriverExecutorMemoryJvm struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        SparkDriverExecutorMemoryJvmMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []int64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.executor.memory.jvm metric with initial data.
 func (m *metricSparkDriverExecutorMemoryJvm) init() {
 	m.data.SetName("spark.driver.executor.memory.jvm")
 	m.data.SetDescription("Amount of memory used by the driver's JVM.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverExecutorMemoryJvm) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, locationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverExecutorMemoryJvmMetricAttributeKeyLocation) {
+		dp.Attributes().PutStr("location", locationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("location", locationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1188,14 +1737,20 @@ func (m *metricSparkDriverExecutorMemoryJvm) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverExecutorMemoryJvm) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverExecutorMemoryJvm(cfg MetricConfig) metricSparkDriverExecutorMemoryJvm {
+func newMetricSparkDriverExecutorMemoryJvm(cfg SparkDriverExecutorMemoryJvmMetricConfig) metricSparkDriverExecutorMemoryJvm {
 	m := metricSparkDriverExecutorMemoryJvm{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1204,31 +1759,65 @@ func newMetricSparkDriverExecutorMemoryJvm(cfg MetricConfig) metricSparkDriverEx
 }
 
 type metricSparkDriverExecutorMemoryPool struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                            // data buffer for generated metric.
+	config        SparkDriverExecutorMemoryPoolMetricConfig // metric config provided by user.
+	capacity      int                                       // max observed number of data points added to the metric.
+	aggDataPoints []int64                                   // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                            // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.executor.memory.pool metric with initial data.
 func (m *metricSparkDriverExecutorMemoryPool) init() {
 	m.data.SetName("spark.driver.executor.memory.pool")
 	m.data.SetDescription("Amount of pool memory currently used by the driver.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverExecutorMemoryPool) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, poolMemoryTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverExecutorMemoryPoolMetricAttributeKeyPoolMemoryType) {
+		dp.Attributes().PutStr("type", poolMemoryTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", poolMemoryTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1241,14 +1830,20 @@ func (m *metricSparkDriverExecutorMemoryPool) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverExecutorMemoryPool) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverExecutorMemoryPool(cfg MetricConfig) metricSparkDriverExecutorMemoryPool {
+func newMetricSparkDriverExecutorMemoryPool(cfg SparkDriverExecutorMemoryPoolMetricConfig) metricSparkDriverExecutorMemoryPool {
 	m := metricSparkDriverExecutorMemoryPool{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1257,31 +1852,65 @@ func newMetricSparkDriverExecutorMemoryPool(cfg MetricConfig) metricSparkDriverE
 }
 
 type metricSparkDriverExecutorMemoryStorage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        SparkDriverExecutorMemoryStorageMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.driver.executor.memory.storage metric with initial data.
 func (m *metricSparkDriverExecutorMemoryStorage) init() {
 	m.data.SetName("spark.driver.executor.memory.storage")
 	m.data.SetDescription("Amount of storage memory currently used by the driver.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkDriverExecutorMemoryStorage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, locationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkDriverExecutorMemoryStorageMetricAttributeKeyLocation) {
+		dp.Attributes().PutStr("location", locationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("location", locationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -1294,14 +1923,20 @@ func (m *metricSparkDriverExecutorMemoryStorage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkDriverExecutorMemoryStorage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkDriverExecutorMemoryStorage(cfg MetricConfig) metricSparkDriverExecutorMemoryStorage {
+func newMetricSparkDriverExecutorMemoryStorage(cfg SparkDriverExecutorMemoryStorageMetricConfig) metricSparkDriverExecutorMemoryStorage {
 	m := metricSparkDriverExecutorMemoryStorage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1310,9 +1945,9 @@ func newMetricSparkDriverExecutorMemoryStorage(cfg MetricConfig) metricSparkDriv
 }
 
 type metricSparkDriverHiveExternalCatalogFileCacheHits struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                          // data buffer for generated metric.
+	config   SparkDriverHiveExternalCatalogFileCacheHitsMetricConfig // metric config provided by user.
+	capacity int                                                     // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.hive_external_catalog.file_cache_hits metric with initial data.
@@ -1351,8 +1986,9 @@ func (m *metricSparkDriverHiveExternalCatalogFileCacheHits) emit(metrics pmetric
 	}
 }
 
-func newMetricSparkDriverHiveExternalCatalogFileCacheHits(cfg MetricConfig) metricSparkDriverHiveExternalCatalogFileCacheHits {
+func newMetricSparkDriverHiveExternalCatalogFileCacheHits(cfg SparkDriverHiveExternalCatalogFileCacheHitsMetricConfig) metricSparkDriverHiveExternalCatalogFileCacheHits {
 	m := metricSparkDriverHiveExternalCatalogFileCacheHits{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1361,9 +1997,9 @@ func newMetricSparkDriverHiveExternalCatalogFileCacheHits(cfg MetricConfig) metr
 }
 
 type metricSparkDriverHiveExternalCatalogFilesDiscovered struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                            // data buffer for generated metric.
+	config   SparkDriverHiveExternalCatalogFilesDiscoveredMetricConfig // metric config provided by user.
+	capacity int                                                       // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.hive_external_catalog.files_discovered metric with initial data.
@@ -1402,8 +2038,9 @@ func (m *metricSparkDriverHiveExternalCatalogFilesDiscovered) emit(metrics pmetr
 	}
 }
 
-func newMetricSparkDriverHiveExternalCatalogFilesDiscovered(cfg MetricConfig) metricSparkDriverHiveExternalCatalogFilesDiscovered {
+func newMetricSparkDriverHiveExternalCatalogFilesDiscovered(cfg SparkDriverHiveExternalCatalogFilesDiscoveredMetricConfig) metricSparkDriverHiveExternalCatalogFilesDiscovered {
 	m := metricSparkDriverHiveExternalCatalogFilesDiscovered{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1412,9 +2049,9 @@ func newMetricSparkDriverHiveExternalCatalogFilesDiscovered(cfg MetricConfig) me
 }
 
 type metricSparkDriverHiveExternalCatalogHiveClientCalls struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                            // data buffer for generated metric.
+	config   SparkDriverHiveExternalCatalogHiveClientCallsMetricConfig // metric config provided by user.
+	capacity int                                                       // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.hive_external_catalog.hive_client_calls metric with initial data.
@@ -1453,8 +2090,9 @@ func (m *metricSparkDriverHiveExternalCatalogHiveClientCalls) emit(metrics pmetr
 	}
 }
 
-func newMetricSparkDriverHiveExternalCatalogHiveClientCalls(cfg MetricConfig) metricSparkDriverHiveExternalCatalogHiveClientCalls {
+func newMetricSparkDriverHiveExternalCatalogHiveClientCalls(cfg SparkDriverHiveExternalCatalogHiveClientCallsMetricConfig) metricSparkDriverHiveExternalCatalogHiveClientCalls {
 	m := metricSparkDriverHiveExternalCatalogHiveClientCalls{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1463,9 +2101,9 @@ func newMetricSparkDriverHiveExternalCatalogHiveClientCalls(cfg MetricConfig) me
 }
 
 type metricSparkDriverHiveExternalCatalogParallelListingJobs struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                                // data buffer for generated metric.
+	config   SparkDriverHiveExternalCatalogParallelListingJobsMetricConfig // metric config provided by user.
+	capacity int                                                           // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.hive_external_catalog.parallel_listing_jobs metric with initial data.
@@ -1504,8 +2142,9 @@ func (m *metricSparkDriverHiveExternalCatalogParallelListingJobs) emit(metrics p
 	}
 }
 
-func newMetricSparkDriverHiveExternalCatalogParallelListingJobs(cfg MetricConfig) metricSparkDriverHiveExternalCatalogParallelListingJobs {
+func newMetricSparkDriverHiveExternalCatalogParallelListingJobs(cfg SparkDriverHiveExternalCatalogParallelListingJobsMetricConfig) metricSparkDriverHiveExternalCatalogParallelListingJobs {
 	m := metricSparkDriverHiveExternalCatalogParallelListingJobs{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1514,9 +2153,9 @@ func newMetricSparkDriverHiveExternalCatalogParallelListingJobs(cfg MetricConfig
 }
 
 type metricSparkDriverHiveExternalCatalogPartitionsFetched struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                              // data buffer for generated metric.
+	config   SparkDriverHiveExternalCatalogPartitionsFetchedMetricConfig // metric config provided by user.
+	capacity int                                                         // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.hive_external_catalog.partitions_fetched metric with initial data.
@@ -1555,8 +2194,9 @@ func (m *metricSparkDriverHiveExternalCatalogPartitionsFetched) emit(metrics pme
 	}
 }
 
-func newMetricSparkDriverHiveExternalCatalogPartitionsFetched(cfg MetricConfig) metricSparkDriverHiveExternalCatalogPartitionsFetched {
+func newMetricSparkDriverHiveExternalCatalogPartitionsFetched(cfg SparkDriverHiveExternalCatalogPartitionsFetchedMetricConfig) metricSparkDriverHiveExternalCatalogPartitionsFetched {
 	m := metricSparkDriverHiveExternalCatalogPartitionsFetched{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1565,9 +2205,9 @@ func newMetricSparkDriverHiveExternalCatalogPartitionsFetched(cfg MetricConfig) 
 }
 
 type metricSparkDriverJvmCPUTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                    // data buffer for generated metric.
+	config   SparkDriverJvmCPUTimeMetricConfig // metric config provided by user.
+	capacity int                               // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.jvm_cpu_time metric with initial data.
@@ -1606,8 +2246,9 @@ func (m *metricSparkDriverJvmCPUTime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkDriverJvmCPUTime(cfg MetricConfig) metricSparkDriverJvmCPUTime {
+func newMetricSparkDriverJvmCPUTime(cfg SparkDriverJvmCPUTimeMetricConfig) metricSparkDriverJvmCPUTime {
 	m := metricSparkDriverJvmCPUTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1616,9 +2257,9 @@ func newMetricSparkDriverJvmCPUTime(cfg MetricConfig) metricSparkDriverJvmCPUTim
 }
 
 type metricSparkDriverLiveListenerBusDropped struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                // data buffer for generated metric.
+	config   SparkDriverLiveListenerBusDroppedMetricConfig // metric config provided by user.
+	capacity int                                           // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.live_listener_bus.dropped metric with initial data.
@@ -1657,8 +2298,9 @@ func (m *metricSparkDriverLiveListenerBusDropped) emit(metrics pmetric.MetricSli
 	}
 }
 
-func newMetricSparkDriverLiveListenerBusDropped(cfg MetricConfig) metricSparkDriverLiveListenerBusDropped {
+func newMetricSparkDriverLiveListenerBusDropped(cfg SparkDriverLiveListenerBusDroppedMetricConfig) metricSparkDriverLiveListenerBusDropped {
 	m := metricSparkDriverLiveListenerBusDropped{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1667,9 +2309,9 @@ func newMetricSparkDriverLiveListenerBusDropped(cfg MetricConfig) metricSparkDri
 }
 
 type metricSparkDriverLiveListenerBusPosted struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                               // data buffer for generated metric.
+	config   SparkDriverLiveListenerBusPostedMetricConfig // metric config provided by user.
+	capacity int                                          // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.live_listener_bus.posted metric with initial data.
@@ -1708,8 +2350,9 @@ func (m *metricSparkDriverLiveListenerBusPosted) emit(metrics pmetric.MetricSlic
 	}
 }
 
-func newMetricSparkDriverLiveListenerBusPosted(cfg MetricConfig) metricSparkDriverLiveListenerBusPosted {
+func newMetricSparkDriverLiveListenerBusPosted(cfg SparkDriverLiveListenerBusPostedMetricConfig) metricSparkDriverLiveListenerBusPosted {
 	m := metricSparkDriverLiveListenerBusPosted{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1718,9 +2361,9 @@ func newMetricSparkDriverLiveListenerBusPosted(cfg MetricConfig) metricSparkDriv
 }
 
 type metricSparkDriverLiveListenerBusProcessingTimeAverage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                              // data buffer for generated metric.
+	config   SparkDriverLiveListenerBusProcessingTimeAverageMetricConfig // metric config provided by user.
+	capacity int                                                         // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.live_listener_bus.processing_time.average metric with initial data.
@@ -1757,8 +2400,9 @@ func (m *metricSparkDriverLiveListenerBusProcessingTimeAverage) emit(metrics pme
 	}
 }
 
-func newMetricSparkDriverLiveListenerBusProcessingTimeAverage(cfg MetricConfig) metricSparkDriverLiveListenerBusProcessingTimeAverage {
+func newMetricSparkDriverLiveListenerBusProcessingTimeAverage(cfg SparkDriverLiveListenerBusProcessingTimeAverageMetricConfig) metricSparkDriverLiveListenerBusProcessingTimeAverage {
 	m := metricSparkDriverLiveListenerBusProcessingTimeAverage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1767,9 +2411,9 @@ func newMetricSparkDriverLiveListenerBusProcessingTimeAverage(cfg MetricConfig) 
 }
 
 type metricSparkDriverLiveListenerBusQueueSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                  // data buffer for generated metric.
+	config   SparkDriverLiveListenerBusQueueSizeMetricConfig // metric config provided by user.
+	capacity int                                             // max observed number of data points added to the metric.
 }
 
 // init fills spark.driver.live_listener_bus.queue_size metric with initial data.
@@ -1808,8 +2452,9 @@ func (m *metricSparkDriverLiveListenerBusQueueSize) emit(metrics pmetric.MetricS
 	}
 }
 
-func newMetricSparkDriverLiveListenerBusQueueSize(cfg MetricConfig) metricSparkDriverLiveListenerBusQueueSize {
+func newMetricSparkDriverLiveListenerBusQueueSize(cfg SparkDriverLiveListenerBusQueueSizeMetricConfig) metricSparkDriverLiveListenerBusQueueSize {
 	m := metricSparkDriverLiveListenerBusQueueSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1818,16 +2463,16 @@ func newMetricSparkDriverLiveListenerBusQueueSize(cfg MetricConfig) metricSparkD
 }
 
 type metricSparkExecutorDiskUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   SparkExecutorDiskUsageMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills spark.executor.disk.usage metric with initial data.
 func (m *metricSparkExecutorDiskUsage) init() {
 	m.data.SetName("spark.executor.disk.usage")
 	m.data.SetDescription("Disk space used by this executor for RDD storage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -1859,8 +2504,9 @@ func (m *metricSparkExecutorDiskUsage) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkExecutorDiskUsage(cfg MetricConfig) metricSparkExecutorDiskUsage {
+func newMetricSparkExecutorDiskUsage(cfg SparkExecutorDiskUsageMetricConfig) metricSparkExecutorDiskUsage {
 	m := metricSparkExecutorDiskUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1869,9 +2515,9 @@ func newMetricSparkExecutorDiskUsage(cfg MetricConfig) metricSparkExecutorDiskUs
 }
 
 type metricSparkExecutorGcTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                  // data buffer for generated metric.
+	config   SparkExecutorGcTimeMetricConfig // metric config provided by user.
+	capacity int                             // max observed number of data points added to the metric.
 }
 
 // init fills spark.executor.gc_time metric with initial data.
@@ -1910,8 +2556,9 @@ func (m *metricSparkExecutorGcTime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkExecutorGcTime(cfg MetricConfig) metricSparkExecutorGcTime {
+func newMetricSparkExecutorGcTime(cfg SparkExecutorGcTimeMetricConfig) metricSparkExecutorGcTime {
 	m := metricSparkExecutorGcTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1920,16 +2567,16 @@ func newMetricSparkExecutorGcTime(cfg MetricConfig) metricSparkExecutorGcTime {
 }
 
 type metricSparkExecutorInputSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   SparkExecutorInputSizeMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills spark.executor.input_size metric with initial data.
 func (m *metricSparkExecutorInputSize) init() {
 	m.data.SetName("spark.executor.input_size")
 	m.data.SetDescription("Amount of data input for this executor.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -1961,8 +2608,9 @@ func (m *metricSparkExecutorInputSize) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkExecutorInputSize(cfg MetricConfig) metricSparkExecutorInputSize {
+func newMetricSparkExecutorInputSize(cfg SparkExecutorInputSizeMetricConfig) metricSparkExecutorInputSize {
 	m := metricSparkExecutorInputSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1971,16 +2619,16 @@ func newMetricSparkExecutorInputSize(cfg MetricConfig) metricSparkExecutorInputS
 }
 
 type metricSparkExecutorMemoryUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   SparkExecutorMemoryUsageMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
 }
 
 // init fills spark.executor.memory.usage metric with initial data.
 func (m *metricSparkExecutorMemoryUsage) init() {
 	m.data.SetName("spark.executor.memory.usage")
 	m.data.SetDescription("Storage memory used by this executor.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -2012,8 +2660,9 @@ func (m *metricSparkExecutorMemoryUsage) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkExecutorMemoryUsage(cfg MetricConfig) metricSparkExecutorMemoryUsage {
+func newMetricSparkExecutorMemoryUsage(cfg SparkExecutorMemoryUsageMetricConfig) metricSparkExecutorMemoryUsage {
 	m := metricSparkExecutorMemoryUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2022,31 +2671,65 @@ func newMetricSparkExecutorMemoryUsage(cfg MetricConfig) metricSparkExecutorMemo
 }
 
 type metricSparkExecutorShuffleIoSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        SparkExecutorShuffleIoSizeMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []int64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.executor.shuffle.io.size metric with initial data.
 func (m *metricSparkExecutorShuffleIoSize) init() {
 	m.data.SetName("spark.executor.shuffle.io.size")
 	m.data.SetDescription("Amount of data written and read during shuffle operations for this executor.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkExecutorShuffleIoSize) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, directionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkExecutorShuffleIoSizeMetricAttributeKeyDirection) {
+		dp.Attributes().PutStr("direction", directionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", directionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2059,14 +2742,20 @@ func (m *metricSparkExecutorShuffleIoSize) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkExecutorShuffleIoSize) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkExecutorShuffleIoSize(cfg MetricConfig) metricSparkExecutorShuffleIoSize {
+func newMetricSparkExecutorShuffleIoSize(cfg SparkExecutorShuffleIoSizeMetricConfig) metricSparkExecutorShuffleIoSize {
 	m := metricSparkExecutorShuffleIoSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2075,32 +2764,68 @@ func newMetricSparkExecutorShuffleIoSize(cfg MetricConfig) metricSparkExecutorSh
 }
 
 type metricSparkExecutorStorageMemoryUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                              // data buffer for generated metric.
+	config        SparkExecutorStorageMemoryUsageMetricConfig // metric config provided by user.
+	capacity      int                                         // max observed number of data points added to the metric.
+	aggDataPoints []int64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                              // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.executor.storage_memory.usage metric with initial data.
 func (m *metricSparkExecutorStorageMemoryUsage) init() {
 	m.data.SetName("spark.executor.storage_memory.usage")
 	m.data.SetDescription("The executor's storage memory usage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkExecutorStorageMemoryUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, locationAttributeValue string, stateAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkExecutorStorageMemoryUsageMetricAttributeKeyLocation) {
+		dp.Attributes().PutStr("location", locationAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SparkExecutorStorageMemoryUsageMetricAttributeKeyState) {
+		dp.Attributes().PutStr("state", stateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("location", locationAttributeValue)
-	dp.Attributes().PutStr("state", stateAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2113,14 +2838,20 @@ func (m *metricSparkExecutorStorageMemoryUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkExecutorStorageMemoryUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkExecutorStorageMemoryUsage(cfg MetricConfig) metricSparkExecutorStorageMemoryUsage {
+func newMetricSparkExecutorStorageMemoryUsage(cfg SparkExecutorStorageMemoryUsageMetricConfig) metricSparkExecutorStorageMemoryUsage {
 	m := metricSparkExecutorStorageMemoryUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2129,9 +2860,9 @@ func newMetricSparkExecutorStorageMemoryUsage(cfg MetricConfig) metricSparkExecu
 }
 
 type metricSparkExecutorTaskActive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   SparkExecutorTaskActiveMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills spark.executor.task.active metric with initial data.
@@ -2170,8 +2901,9 @@ func (m *metricSparkExecutorTaskActive) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkExecutorTaskActive(cfg MetricConfig) metricSparkExecutorTaskActive {
+func newMetricSparkExecutorTaskActive(cfg SparkExecutorTaskActiveMetricConfig) metricSparkExecutorTaskActive {
 	m := metricSparkExecutorTaskActive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2180,9 +2912,9 @@ func newMetricSparkExecutorTaskActive(cfg MetricConfig) metricSparkExecutorTaskA
 }
 
 type metricSparkExecutorTaskLimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   SparkExecutorTaskLimitMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills spark.executor.task.limit metric with initial data.
@@ -2221,8 +2953,9 @@ func (m *metricSparkExecutorTaskLimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkExecutorTaskLimit(cfg MetricConfig) metricSparkExecutorTaskLimit {
+func newMetricSparkExecutorTaskLimit(cfg SparkExecutorTaskLimitMetricConfig) metricSparkExecutorTaskLimit {
 	m := metricSparkExecutorTaskLimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2231,9 +2964,11 @@ func newMetricSparkExecutorTaskLimit(cfg MetricConfig) metricSparkExecutorTaskLi
 }
 
 type metricSparkExecutorTaskResult struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        SparkExecutorTaskResultMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.executor.task.result metric with initial data.
@@ -2245,17 +2980,49 @@ func (m *metricSparkExecutorTaskResult) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkExecutorTaskResult) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, executorTaskResultAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkExecutorTaskResultMetricAttributeKeyExecutorTaskResult) {
+		dp.Attributes().PutStr("result", executorTaskResultAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("result", executorTaskResultAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2268,14 +3035,20 @@ func (m *metricSparkExecutorTaskResult) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkExecutorTaskResult) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkExecutorTaskResult(cfg MetricConfig) metricSparkExecutorTaskResult {
+func newMetricSparkExecutorTaskResult(cfg SparkExecutorTaskResultMetricConfig) metricSparkExecutorTaskResult {
 	m := metricSparkExecutorTaskResult{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2284,9 +3057,9 @@ func newMetricSparkExecutorTaskResult(cfg MetricConfig) metricSparkExecutorTaskR
 }
 
 type metricSparkExecutorTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                // data buffer for generated metric.
+	config   SparkExecutorTimeMetricConfig // metric config provided by user.
+	capacity int                           // max observed number of data points added to the metric.
 }
 
 // init fills spark.executor.time metric with initial data.
@@ -2325,8 +3098,9 @@ func (m *metricSparkExecutorTime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkExecutorTime(cfg MetricConfig) metricSparkExecutorTime {
+func newMetricSparkExecutorTime(cfg SparkExecutorTimeMetricConfig) metricSparkExecutorTime {
 	m := metricSparkExecutorTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2335,9 +3109,9 @@ func newMetricSparkExecutorTime(cfg MetricConfig) metricSparkExecutorTime {
 }
 
 type metricSparkJobStageActive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                  // data buffer for generated metric.
+	config   SparkJobStageActiveMetricConfig // metric config provided by user.
+	capacity int                             // max observed number of data points added to the metric.
 }
 
 // init fills spark.job.stage.active metric with initial data.
@@ -2376,8 +3150,9 @@ func (m *metricSparkJobStageActive) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkJobStageActive(cfg MetricConfig) metricSparkJobStageActive {
+func newMetricSparkJobStageActive(cfg SparkJobStageActiveMetricConfig) metricSparkJobStageActive {
 	m := metricSparkJobStageActive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2386,9 +3161,11 @@ func newMetricSparkJobStageActive(cfg MetricConfig) metricSparkJobStageActive {
 }
 
 type metricSparkJobStageResult struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                  // data buffer for generated metric.
+	config        SparkJobStageResultMetricConfig // metric config provided by user.
+	capacity      int                             // max observed number of data points added to the metric.
+	aggDataPoints []int64                         // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                  // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.job.stage.result metric with initial data.
@@ -2400,17 +3177,49 @@ func (m *metricSparkJobStageResult) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkJobStageResult) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, jobResultAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkJobStageResultMetricAttributeKeyJobResult) {
+		dp.Attributes().PutStr("result", jobResultAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("result", jobResultAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2423,14 +3232,20 @@ func (m *metricSparkJobStageResult) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkJobStageResult) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkJobStageResult(cfg MetricConfig) metricSparkJobStageResult {
+func newMetricSparkJobStageResult(cfg SparkJobStageResultMetricConfig) metricSparkJobStageResult {
 	m := metricSparkJobStageResult{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2439,9 +3254,9 @@ func newMetricSparkJobStageResult(cfg MetricConfig) metricSparkJobStageResult {
 }
 
 type metricSparkJobTaskActive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                 // data buffer for generated metric.
+	config   SparkJobTaskActiveMetricConfig // metric config provided by user.
+	capacity int                            // max observed number of data points added to the metric.
 }
 
 // init fills spark.job.task.active metric with initial data.
@@ -2480,8 +3295,9 @@ func (m *metricSparkJobTaskActive) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkJobTaskActive(cfg MetricConfig) metricSparkJobTaskActive {
+func newMetricSparkJobTaskActive(cfg SparkJobTaskActiveMetricConfig) metricSparkJobTaskActive {
 	m := metricSparkJobTaskActive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2490,9 +3306,11 @@ func newMetricSparkJobTaskActive(cfg MetricConfig) metricSparkJobTaskActive {
 }
 
 type metricSparkJobTaskResult struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                 // data buffer for generated metric.
+	config        SparkJobTaskResultMetricConfig // metric config provided by user.
+	capacity      int                            // max observed number of data points added to the metric.
+	aggDataPoints []int64                        // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.job.task.result metric with initial data.
@@ -2504,17 +3322,49 @@ func (m *metricSparkJobTaskResult) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkJobTaskResult) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, jobResultAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkJobTaskResultMetricAttributeKeyJobResult) {
+		dp.Attributes().PutStr("result", jobResultAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("result", jobResultAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2527,14 +3377,20 @@ func (m *metricSparkJobTaskResult) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkJobTaskResult) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkJobTaskResult(cfg MetricConfig) metricSparkJobTaskResult {
+func newMetricSparkJobTaskResult(cfg SparkJobTaskResultMetricConfig) metricSparkJobTaskResult {
 	m := metricSparkJobTaskResult{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2543,16 +3399,16 @@ func newMetricSparkJobTaskResult(cfg MetricConfig) metricSparkJobTaskResult {
 }
 
 type metricSparkStageDiskSpilled struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                    // data buffer for generated metric.
+	config   SparkStageDiskSpilledMetricConfig // metric config provided by user.
+	capacity int                               // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.disk.spilled metric with initial data.
 func (m *metricSparkStageDiskSpilled) init() {
 	m.data.SetName("spark.stage.disk.spilled")
 	m.data.SetDescription("The amount of disk space used for storing portions of overly large data chunks that couldn't fit in memory in this stage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -2584,8 +3440,9 @@ func (m *metricSparkStageDiskSpilled) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageDiskSpilled(cfg MetricConfig) metricSparkStageDiskSpilled {
+func newMetricSparkStageDiskSpilled(cfg SparkStageDiskSpilledMetricConfig) metricSparkStageDiskSpilled {
 	m := metricSparkStageDiskSpilled{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2594,9 +3451,9 @@ func newMetricSparkStageDiskSpilled(cfg MetricConfig) metricSparkStageDiskSpille
 }
 
 type metricSparkStageExecutorCPUTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   SparkStageExecutorCPUTimeMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.executor.cpu_time metric with initial data.
@@ -2635,8 +3492,9 @@ func (m *metricSparkStageExecutorCPUTime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageExecutorCPUTime(cfg MetricConfig) metricSparkStageExecutorCPUTime {
+func newMetricSparkStageExecutorCPUTime(cfg SparkStageExecutorCPUTimeMetricConfig) metricSparkStageExecutorCPUTime {
 	m := metricSparkStageExecutorCPUTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2645,9 +3503,9 @@ func newMetricSparkStageExecutorCPUTime(cfg MetricConfig) metricSparkStageExecut
 }
 
 type metricSparkStageExecutorRunTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   SparkStageExecutorRunTimeMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.executor.run_time metric with initial data.
@@ -2686,8 +3544,9 @@ func (m *metricSparkStageExecutorRunTime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageExecutorRunTime(cfg MetricConfig) metricSparkStageExecutorRunTime {
+func newMetricSparkStageExecutorRunTime(cfg SparkStageExecutorRunTimeMetricConfig) metricSparkStageExecutorRunTime {
 	m := metricSparkStageExecutorRunTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2696,9 +3555,11 @@ func newMetricSparkStageExecutorRunTime(cfg MetricConfig) metricSparkStageExecut
 }
 
 type metricSparkStageIoRecords struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                  // data buffer for generated metric.
+	config        SparkStageIoRecordsMetricConfig // metric config provided by user.
+	capacity      int                             // max observed number of data points added to the metric.
+	aggDataPoints []int64                         // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                  // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.stage.io.records metric with initial data.
@@ -2710,17 +3571,49 @@ func (m *metricSparkStageIoRecords) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkStageIoRecords) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, directionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkStageIoRecordsMetricAttributeKeyDirection) {
+		dp.Attributes().PutStr("direction", directionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", directionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2733,14 +3626,20 @@ func (m *metricSparkStageIoRecords) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkStageIoRecords) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkStageIoRecords(cfg MetricConfig) metricSparkStageIoRecords {
+func newMetricSparkStageIoRecords(cfg SparkStageIoRecordsMetricConfig) metricSparkStageIoRecords {
 	m := metricSparkStageIoRecords{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2749,31 +3648,65 @@ func newMetricSparkStageIoRecords(cfg MetricConfig) metricSparkStageIoRecords {
 }
 
 type metricSparkStageIoSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric               // data buffer for generated metric.
+	config        SparkStageIoSizeMetricConfig // metric config provided by user.
+	capacity      int                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.stage.io.size metric with initial data.
 func (m *metricSparkStageIoSize) init() {
 	m.data.SetName("spark.stage.io.size")
 	m.data.SetDescription("Amount of data written and read at this stage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkStageIoSize) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, directionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkStageIoSizeMetricAttributeKeyDirection) {
+		dp.Attributes().PutStr("direction", directionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", directionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2786,14 +3719,20 @@ func (m *metricSparkStageIoSize) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkStageIoSize) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkStageIoSize(cfg MetricConfig) metricSparkStageIoSize {
+func newMetricSparkStageIoSize(cfg SparkStageIoSizeMetricConfig) metricSparkStageIoSize {
 	m := metricSparkStageIoSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2802,9 +3741,9 @@ func newMetricSparkStageIoSize(cfg MetricConfig) metricSparkStageIoSize {
 }
 
 type metricSparkStageJvmGcTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                  // data buffer for generated metric.
+	config   SparkStageJvmGcTimeMetricConfig // metric config provided by user.
+	capacity int                             // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.jvm_gc_time metric with initial data.
@@ -2843,8 +3782,9 @@ func (m *metricSparkStageJvmGcTime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageJvmGcTime(cfg MetricConfig) metricSparkStageJvmGcTime {
+func newMetricSparkStageJvmGcTime(cfg SparkStageJvmGcTimeMetricConfig) metricSparkStageJvmGcTime {
 	m := metricSparkStageJvmGcTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2853,16 +3793,16 @@ func newMetricSparkStageJvmGcTime(cfg MetricConfig) metricSparkStageJvmGcTime {
 }
 
 type metricSparkStageMemoryPeak struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                   // data buffer for generated metric.
+	config   SparkStageMemoryPeakMetricConfig // metric config provided by user.
+	capacity int                              // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.memory.peak metric with initial data.
 func (m *metricSparkStageMemoryPeak) init() {
 	m.data.SetName("spark.stage.memory.peak")
 	m.data.SetDescription("Peak memory used by internal data structures created during shuffles, aggregations and joins in this stage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -2894,8 +3834,9 @@ func (m *metricSparkStageMemoryPeak) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageMemoryPeak(cfg MetricConfig) metricSparkStageMemoryPeak {
+func newMetricSparkStageMemoryPeak(cfg SparkStageMemoryPeakMetricConfig) metricSparkStageMemoryPeak {
 	m := metricSparkStageMemoryPeak{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2904,16 +3845,16 @@ func newMetricSparkStageMemoryPeak(cfg MetricConfig) metricSparkStageMemoryPeak 
 }
 
 type metricSparkStageMemorySpilled struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   SparkStageMemorySpilledMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.memory.spilled metric with initial data.
 func (m *metricSparkStageMemorySpilled) init() {
 	m.data.SetName("spark.stage.memory.spilled")
 	m.data.SetDescription("The amount of memory moved to disk due to size constraints (spilled) in this stage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -2945,8 +3886,9 @@ func (m *metricSparkStageMemorySpilled) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageMemorySpilled(cfg MetricConfig) metricSparkStageMemorySpilled {
+func newMetricSparkStageMemorySpilled(cfg SparkStageMemorySpilledMetricConfig) metricSparkStageMemorySpilled {
 	m := metricSparkStageMemorySpilled{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2955,9 +3897,11 @@ func newMetricSparkStageMemorySpilled(cfg MetricConfig) metricSparkStageMemorySp
 }
 
 type metricSparkStageShuffleBlocksFetched struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                             // data buffer for generated metric.
+	config        SparkStageShuffleBlocksFetchedMetricConfig // metric config provided by user.
+	capacity      int                                        // max observed number of data points added to the metric.
+	aggDataPoints []int64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.stage.shuffle.blocks_fetched metric with initial data.
@@ -2969,17 +3913,49 @@ func (m *metricSparkStageShuffleBlocksFetched) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkStageShuffleBlocksFetched) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, sourceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkStageShuffleBlocksFetchedMetricAttributeKeySource) {
+		dp.Attributes().PutStr("source", sourceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("source", sourceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -2992,14 +3968,20 @@ func (m *metricSparkStageShuffleBlocksFetched) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkStageShuffleBlocksFetched) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkStageShuffleBlocksFetched(cfg MetricConfig) metricSparkStageShuffleBlocksFetched {
+func newMetricSparkStageShuffleBlocksFetched(cfg SparkStageShuffleBlocksFetchedMetricConfig) metricSparkStageShuffleBlocksFetched {
 	m := metricSparkStageShuffleBlocksFetched{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3008,9 +3990,9 @@ func newMetricSparkStageShuffleBlocksFetched(cfg MetricConfig) metricSparkStageS
 }
 
 type metricSparkStageShuffleFetchWaitTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                             // data buffer for generated metric.
+	config   SparkStageShuffleFetchWaitTimeMetricConfig // metric config provided by user.
+	capacity int                                        // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.shuffle.fetch_wait_time metric with initial data.
@@ -3049,8 +4031,9 @@ func (m *metricSparkStageShuffleFetchWaitTime) emit(metrics pmetric.MetricSlice)
 	}
 }
 
-func newMetricSparkStageShuffleFetchWaitTime(cfg MetricConfig) metricSparkStageShuffleFetchWaitTime {
+func newMetricSparkStageShuffleFetchWaitTime(cfg SparkStageShuffleFetchWaitTimeMetricConfig) metricSparkStageShuffleFetchWaitTime {
 	m := metricSparkStageShuffleFetchWaitTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3059,16 +4042,16 @@ func newMetricSparkStageShuffleFetchWaitTime(cfg MetricConfig) metricSparkStageS
 }
 
 type metricSparkStageShuffleIoDisk struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   SparkStageShuffleIoDiskMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.shuffle.io.disk metric with initial data.
 func (m *metricSparkStageShuffleIoDisk) init() {
 	m.data.SetName("spark.stage.shuffle.io.disk")
 	m.data.SetDescription("Amount of data read to disk in shuffle operations (sometimes required for large blocks, as opposed to the default behavior of reading into memory).")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -3100,8 +4083,9 @@ func (m *metricSparkStageShuffleIoDisk) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageShuffleIoDisk(cfg MetricConfig) metricSparkStageShuffleIoDisk {
+func newMetricSparkStageShuffleIoDisk(cfg SparkStageShuffleIoDiskMetricConfig) metricSparkStageShuffleIoDisk {
 	m := metricSparkStageShuffleIoDisk{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3110,31 +4094,65 @@ func newMetricSparkStageShuffleIoDisk(cfg MetricConfig) metricSparkStageShuffleI
 }
 
 type metricSparkStageShuffleIoReadSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                          // data buffer for generated metric.
+	config        SparkStageShuffleIoReadSizeMetricConfig // metric config provided by user.
+	capacity      int                                     // max observed number of data points added to the metric.
+	aggDataPoints []int64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                          // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.stage.shuffle.io.read.size metric with initial data.
 func (m *metricSparkStageShuffleIoReadSize) init() {
 	m.data.SetName("spark.stage.shuffle.io.read.size")
 	m.data.SetDescription("Amount of data read in shuffle operations in this stage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkStageShuffleIoReadSize) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, sourceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkStageShuffleIoReadSizeMetricAttributeKeySource) {
+		dp.Attributes().PutStr("source", sourceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("source", sourceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3147,14 +4165,20 @@ func (m *metricSparkStageShuffleIoReadSize) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkStageShuffleIoReadSize) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkStageShuffleIoReadSize(cfg MetricConfig) metricSparkStageShuffleIoReadSize {
+func newMetricSparkStageShuffleIoReadSize(cfg SparkStageShuffleIoReadSizeMetricConfig) metricSparkStageShuffleIoReadSize {
 	m := metricSparkStageShuffleIoReadSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3163,9 +4187,11 @@ func newMetricSparkStageShuffleIoReadSize(cfg MetricConfig) metricSparkStageShuf
 }
 
 type metricSparkStageShuffleIoRecords struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        SparkStageShuffleIoRecordsMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []int64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.stage.shuffle.io.records metric with initial data.
@@ -3177,17 +4203,49 @@ func (m *metricSparkStageShuffleIoRecords) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkStageShuffleIoRecords) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, directionAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkStageShuffleIoRecordsMetricAttributeKeyDirection) {
+		dp.Attributes().PutStr("direction", directionAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("direction", directionAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3200,14 +4258,20 @@ func (m *metricSparkStageShuffleIoRecords) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkStageShuffleIoRecords) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkStageShuffleIoRecords(cfg MetricConfig) metricSparkStageShuffleIoRecords {
+func newMetricSparkStageShuffleIoRecords(cfg SparkStageShuffleIoRecordsMetricConfig) metricSparkStageShuffleIoRecords {
 	m := metricSparkStageShuffleIoRecords{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3216,16 +4280,16 @@ func newMetricSparkStageShuffleIoRecords(cfg MetricConfig) metricSparkStageShuff
 }
 
 type metricSparkStageShuffleIoWriteSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                           // data buffer for generated metric.
+	config   SparkStageShuffleIoWriteSizeMetricConfig // metric config provided by user.
+	capacity int                                      // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.shuffle.io.write.size metric with initial data.
 func (m *metricSparkStageShuffleIoWriteSize) init() {
 	m.data.SetName("spark.stage.shuffle.io.write.size")
 	m.data.SetDescription("Amount of data written in shuffle operations in this stage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -3257,8 +4321,9 @@ func (m *metricSparkStageShuffleIoWriteSize) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageShuffleIoWriteSize(cfg MetricConfig) metricSparkStageShuffleIoWriteSize {
+func newMetricSparkStageShuffleIoWriteSize(cfg SparkStageShuffleIoWriteSizeMetricConfig) metricSparkStageShuffleIoWriteSize {
 	m := metricSparkStageShuffleIoWriteSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3267,9 +4332,9 @@ func newMetricSparkStageShuffleIoWriteSize(cfg MetricConfig) metricSparkStageShu
 }
 
 type metricSparkStageShuffleWriteTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                         // data buffer for generated metric.
+	config   SparkStageShuffleWriteTimeMetricConfig // metric config provided by user.
+	capacity int                                    // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.shuffle.write_time metric with initial data.
@@ -3308,8 +4373,9 @@ func (m *metricSparkStageShuffleWriteTime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageShuffleWriteTime(cfg MetricConfig) metricSparkStageShuffleWriteTime {
+func newMetricSparkStageShuffleWriteTime(cfg SparkStageShuffleWriteTimeMetricConfig) metricSparkStageShuffleWriteTime {
 	m := metricSparkStageShuffleWriteTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3318,9 +4384,11 @@ func newMetricSparkStageShuffleWriteTime(cfg MetricConfig) metricSparkStageShuff
 }
 
 type metricSparkStageStatus struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric               // data buffer for generated metric.
+	config        SparkStageStatusMetricConfig // metric config provided by user.
+	capacity      int                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.stage.status metric with initial data.
@@ -3332,20 +4400,58 @@ func (m *metricSparkStageStatus) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkStageStatus) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, stageActiveAttributeValue bool, stageCompleteAttributeValue bool, stagePendingAttributeValue bool, stageFailedAttributeValue bool) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkStageStatusMetricAttributeKeyStageActive) {
+		dp.Attributes().PutBool("active", stageActiveAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SparkStageStatusMetricAttributeKeyStageComplete) {
+		dp.Attributes().PutBool("complete", stageCompleteAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SparkStageStatusMetricAttributeKeyStagePending) {
+		dp.Attributes().PutBool("pending", stagePendingAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, SparkStageStatusMetricAttributeKeyStageFailed) {
+		dp.Attributes().PutBool("failed", stageFailedAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutBool("active", stageActiveAttributeValue)
-	dp.Attributes().PutBool("complete", stageCompleteAttributeValue)
-	dp.Attributes().PutBool("pending", stagePendingAttributeValue)
-	dp.Attributes().PutBool("failed", stageFailedAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3358,14 +4464,20 @@ func (m *metricSparkStageStatus) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkStageStatus) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkStageStatus(cfg MetricConfig) metricSparkStageStatus {
+func newMetricSparkStageStatus(cfg SparkStageStatusMetricConfig) metricSparkStageStatus {
 	m := metricSparkStageStatus{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3374,9 +4486,9 @@ func newMetricSparkStageStatus(cfg MetricConfig) metricSparkStageStatus {
 }
 
 type metricSparkStageTaskActive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                   // data buffer for generated metric.
+	config   SparkStageTaskActiveMetricConfig // metric config provided by user.
+	capacity int                              // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.task.active metric with initial data.
@@ -3415,8 +4527,9 @@ func (m *metricSparkStageTaskActive) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageTaskActive(cfg MetricConfig) metricSparkStageTaskActive {
+func newMetricSparkStageTaskActive(cfg SparkStageTaskActiveMetricConfig) metricSparkStageTaskActive {
 	m := metricSparkStageTaskActive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3425,9 +4538,11 @@ func newMetricSparkStageTaskActive(cfg MetricConfig) metricSparkStageTaskActive 
 }
 
 type metricSparkStageTaskResult struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                   // data buffer for generated metric.
+	config        SparkStageTaskResultMetricConfig // metric config provided by user.
+	capacity      int                              // max observed number of data points added to the metric.
+	aggDataPoints []int64                          // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                   // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills spark.stage.task.result metric with initial data.
@@ -3439,17 +4554,49 @@ func (m *metricSparkStageTaskResult) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricSparkStageTaskResult) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, stageTaskResultAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, SparkStageTaskResultMetricAttributeKeyStageTaskResult) {
+		dp.Attributes().PutStr("result", stageTaskResultAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("result", stageTaskResultAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3462,14 +4609,20 @@ func (m *metricSparkStageTaskResult) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricSparkStageTaskResult) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricSparkStageTaskResult(cfg MetricConfig) metricSparkStageTaskResult {
+func newMetricSparkStageTaskResult(cfg SparkStageTaskResultMetricConfig) metricSparkStageTaskResult {
 	m := metricSparkStageTaskResult{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3478,16 +4631,16 @@ func newMetricSparkStageTaskResult(cfg MetricConfig) metricSparkStageTaskResult 
 }
 
 type metricSparkStageTaskResultSize struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   SparkStageTaskResultSizeMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
 }
 
 // init fills spark.stage.task.result_size metric with initial data.
 func (m *metricSparkStageTaskResultSize) init() {
 	m.data.SetName("spark.stage.task.result_size")
 	m.data.SetDescription("The amount of data transmitted back to the driver by all the tasks in this stage.")
-	m.data.SetUnit("bytes")
+	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
@@ -3519,8 +4672,9 @@ func (m *metricSparkStageTaskResultSize) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricSparkStageTaskResultSize(cfg MetricConfig) metricSparkStageTaskResultSize {
+func newMetricSparkStageTaskResultSize(cfg SparkStageTaskResultSizeMetricConfig) metricSparkStageTaskResultSize {
 	m := metricSparkStageTaskResultSize{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3536,8 +4690,8 @@ type MetricsBuilder struct {
 	metricsCapacity                                          int                  // maximum observed number of metrics per resource.
 	metricsBuffer                                            pmetric.Metrics      // accumulates metrics data before emitting.
 	buildInfo                                                component.BuildInfo  // contains version information.
-	resourceAttributeIncludeFilter                           map[string]filter.Filter
-	resourceAttributeExcludeFilter                           map[string]filter.Filter
+	resourceAttributeIncludeFilter                           map[string]strmatch.Matcher
+	resourceAttributeExcludeFilter                           map[string]strmatch.Matcher
 	metricSparkDriverBlockManagerDiskUsage                   metricSparkDriverBlockManagerDiskUsage
 	metricSparkDriverBlockManagerMemoryUsage                 metricSparkDriverBlockManagerMemoryUsage
 	metricSparkDriverCodeGeneratorCompilationAverageTime     metricSparkDriverCodeGeneratorCompilationAverageTime
@@ -3603,17 +4757,24 @@ type MetricsBuilder struct {
 	metricSparkStageTaskResultSize                           metricSparkStageTaskResultSize
 }
 
-// metricBuilderOption applies changes to default metrics builder.
-type metricBuilderOption func(*MetricsBuilder)
-
-// WithStartTime sets startTime on the metrics builder.
-func WithStartTime(startTime pcommon.Timestamp) metricBuilderOption {
-	return func(mb *MetricsBuilder) {
-		mb.startTime = startTime
-	}
+// MetricBuilderOption applies changes to default metrics builder.
+type MetricBuilderOption interface {
+	apply(*MetricsBuilder)
 }
 
-func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...metricBuilderOption) *MetricsBuilder {
+type metricBuilderOptionFunc func(mb *MetricsBuilder)
+
+func (mbof metricBuilderOptionFunc) apply(mb *MetricsBuilder) {
+	mbof(mb)
+}
+
+// WithStartTime sets startTime on the metrics builder.
+func WithStartTime(startTime pcommon.Timestamp) MetricBuilderOption {
+	return metricBuilderOptionFunc(func(mb *MetricsBuilder) {
+		mb.startTime = startTime
+	})
+}
+func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...MetricBuilderOption) *MetricsBuilder {
 	mb := &MetricsBuilder{
 		config:                                   mbc,
 		startTime:                                pcommon.NewTimestampFromTime(time.Now()),
@@ -3682,48 +4843,48 @@ func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, opt
 		metricSparkStageTaskActive:                               newMetricSparkStageTaskActive(mbc.Metrics.SparkStageTaskActive),
 		metricSparkStageTaskResult:                               newMetricSparkStageTaskResult(mbc.Metrics.SparkStageTaskResult),
 		metricSparkStageTaskResultSize:                           newMetricSparkStageTaskResultSize(mbc.Metrics.SparkStageTaskResultSize),
-		resourceAttributeIncludeFilter:                           make(map[string]filter.Filter),
-		resourceAttributeExcludeFilter:                           make(map[string]filter.Filter),
+		resourceAttributeIncludeFilter:                           make(map[string]strmatch.Matcher),
+		resourceAttributeExcludeFilter:                           make(map[string]strmatch.Matcher),
 	}
 	if mbc.ResourceAttributes.SparkApplicationID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["spark.application.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkApplicationID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["spark.application.id"] = strmatch.New(mbc.ResourceAttributes.SparkApplicationID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.SparkApplicationID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["spark.application.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkApplicationID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["spark.application.id"] = strmatch.New(mbc.ResourceAttributes.SparkApplicationID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.SparkApplicationName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["spark.application.name"] = filter.CreateFilter(mbc.ResourceAttributes.SparkApplicationName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["spark.application.name"] = strmatch.New(mbc.ResourceAttributes.SparkApplicationName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.SparkApplicationName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["spark.application.name"] = filter.CreateFilter(mbc.ResourceAttributes.SparkApplicationName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["spark.application.name"] = strmatch.New(mbc.ResourceAttributes.SparkApplicationName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.SparkExecutorID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["spark.executor.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkExecutorID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["spark.executor.id"] = strmatch.New(mbc.ResourceAttributes.SparkExecutorID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.SparkExecutorID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["spark.executor.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkExecutorID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["spark.executor.id"] = strmatch.New(mbc.ResourceAttributes.SparkExecutorID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.SparkJobID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["spark.job.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkJobID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["spark.job.id"] = strmatch.New(mbc.ResourceAttributes.SparkJobID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.SparkJobID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["spark.job.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkJobID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["spark.job.id"] = strmatch.New(mbc.ResourceAttributes.SparkJobID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.SparkStageAttemptID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["spark.stage.attempt.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkStageAttemptID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["spark.stage.attempt.id"] = strmatch.New(mbc.ResourceAttributes.SparkStageAttemptID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.SparkStageAttemptID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["spark.stage.attempt.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkStageAttemptID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["spark.stage.attempt.id"] = strmatch.New(mbc.ResourceAttributes.SparkStageAttemptID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.SparkStageID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["spark.stage.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkStageID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["spark.stage.id"] = strmatch.New(mbc.ResourceAttributes.SparkStageID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.SparkStageID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["spark.stage.id"] = filter.CreateFilter(mbc.ResourceAttributes.SparkStageID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["spark.stage.id"] = strmatch.New(mbc.ResourceAttributes.SparkStageID.MetricsExclude)
 	}
 
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 	return mb
 }
@@ -3741,20 +4902,28 @@ func (mb *MetricsBuilder) updateCapacity(rm pmetric.ResourceMetrics) {
 }
 
 // ResourceMetricsOption applies changes to provided resource metrics.
-type ResourceMetricsOption func(pmetric.ResourceMetrics)
+type ResourceMetricsOption interface {
+	apply(pmetric.ResourceMetrics)
+}
+
+type resourceMetricsOptionFunc func(pmetric.ResourceMetrics)
+
+func (rmof resourceMetricsOptionFunc) apply(rm pmetric.ResourceMetrics) {
+	rmof(rm)
+}
 
 // WithResource sets the provided resource on the emitted ResourceMetrics.
 // It's recommended to use ResourceBuilder to create the resource.
 func WithResource(res pcommon.Resource) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		res.CopyTo(rm.Resource())
-	}
+	})
 }
 
 // WithStartTimeOverride overrides start time for all the resource metrics data points.
 // This option should be only used if different start time has to be set on metrics coming from different resources.
 func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		var dps pmetric.NumberDataPointSlice
 		metrics := rm.ScopeMetrics().At(0).Metrics()
 		for i := 0; i < metrics.Len(); i++ {
@@ -3768,7 +4937,7 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 				dps.At(j).SetStartTimestamp(start)
 			}
 		}
-	}
+	})
 }
 
 // EmitForResource saves all the generated metrics under a new resource and updates the internal state to be ready for
@@ -3776,10 +4945,10 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 // needs to emit metrics from several resources. Otherwise calling this function is not required,
 // just `Emit` function can be called instead.
 // Resource attributes should be provided as ResourceMetricsOption arguments.
-func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
+func (mb *MetricsBuilder) EmitForResource(options ...ResourceMetricsOption) {
 	rm := pmetric.NewResourceMetrics()
 	ils := rm.ScopeMetrics().AppendEmpty()
-	ils.Scope().SetName("otelcol/apachesparkreceiver")
+	ils.Scope().SetName(ScopeName)
 	ils.Scope().SetVersion(mb.buildInfo.Version)
 	ils.Metrics().EnsureCapacity(mb.metricsCapacity)
 	mb.metricSparkDriverBlockManagerDiskUsage.emit(ils.Metrics())
@@ -3846,8 +5015,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricSparkStageTaskResult.emit(ils.Metrics())
 	mb.metricSparkStageTaskResultSize.emit(ils.Metrics())
 
-	for _, op := range rmo {
-		op(rm)
+	for _, op := range options {
+		op.apply(rm)
 	}
 	for attr, filter := range mb.resourceAttributeIncludeFilter {
 		if val, ok := rm.Resource().Attributes().Get(attr); ok && !filter.Matches(val.AsString()) {
@@ -3869,8 +5038,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 // Emit returns all the metrics accumulated by the metrics builder and updates the internal state to be ready for
 // recording another set of metrics. This function will be responsible for applying all the transformations required to
 // produce metric representation defined in metadata and user config, e.g. delta or cumulative.
-func (mb *MetricsBuilder) Emit(rmo ...ResourceMetricsOption) pmetric.Metrics {
-	mb.EmitForResource(rmo...)
+func (mb *MetricsBuilder) Emit(options ...ResourceMetricsOption) pmetric.Metrics {
+	mb.EmitForResource(options...)
 	metrics := mb.metricsBuffer
 	mb.metricsBuffer = pmetric.NewMetrics()
 	return metrics
@@ -4193,9 +5362,9 @@ func (mb *MetricsBuilder) RecordSparkStageTaskResultSizeDataPoint(ts pcommon.Tim
 
 // Reset resets metrics builder to its initial state. It should be used when external metrics source is restarted,
 // and metrics builder should update its startTime and reset it's internal state accordingly.
-func (mb *MetricsBuilder) Reset(options ...metricBuilderOption) {
+func (mb *MetricsBuilder) Reset(options ...MetricBuilderOption) {
 	mb.startTime = pcommon.NewTimestampFromTime(time.Now())
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 }

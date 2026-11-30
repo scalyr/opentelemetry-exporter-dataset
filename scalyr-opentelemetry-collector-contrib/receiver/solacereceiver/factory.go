@@ -8,16 +8,18 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/receiver"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/solacereceiver/internal/metadata"
 )
 
 const (
-	// default value for max unaked messages
-	defaultMaxUnaked int32 = 1000
+	// default value for max unacked messages
+	defaultMaxUnacked int32 = 1000
 	// default value for host
 	defaultHost string = "localhost:5671"
 )
@@ -35,21 +37,21 @@ func NewFactory() receiver.Factory {
 func createDefaultConfig() component.Config {
 	return &Config{
 		Broker:     []string{defaultHost},
-		MaxUnacked: defaultMaxUnaked,
+		MaxUnacked: defaultMaxUnacked,
 		Auth:       Authentication{},
 		TLS: configtls.ClientConfig{
 			InsecureSkipVerify: false,
 			Insecure:           false,
 		},
 		Flow: FlowControl{
-			DelayedRetry: &FlowControlDelayedRetry{
+			DelayedRetry: configoptional.Some(FlowControlDelayedRetry{
 				Delay: 10 * time.Millisecond,
-			},
+			}),
 		},
 	}
 }
 
-// CreateTracesReceiver creates a trace receiver based on provided config. Component is not shared
+// CreateTraces creates a trace receiver based on provided config. Component is not shared
 func createTracesReceiver(
 	_ context.Context,
 	params receiver.Settings,
@@ -58,7 +60,7 @@ func createTracesReceiver(
 ) (receiver.Traces, error) {
 	cfg, ok := receiverConfig.(*Config)
 	if !ok {
-		return nil, component.ErrDataTypeIsNotSupported
+		return nil, pipeline.ErrSignalNotSupported
 	}
 	// pass cfg, params and next consumer through
 	return newTracesReceiver(cfg, params, nextConsumer)

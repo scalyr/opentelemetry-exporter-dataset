@@ -7,23 +7,15 @@ import (
 	"github.com/vmware/govmomi/performance"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
-	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/vcenterreceiver/internal/metadata"
 )
 
-var enableResourcePoolMemoryUsageAttr = featuregate.GlobalRegistry().MustRegister(
-	"receiver.vcenter.resourcePoolMemoryUsageAttribute",
-	featuregate.StageAlpha,
-	featuregate.WithRegisterFromVersion("v0.104.0"),
-	featuregate.WithRegisterDescription("Enables the memory usage type attribute for the vcenter.resource_pool.memory.usage metric"),
-	featuregate.WithRegisterToVersion("v0.107.0"))
-
 // recordDatacenterStats records stat metrics for a vSphere Datacenter
 func (v *vcenterMetricScraper) recordDatacenterStats(
 	ts pcommon.Timestamp,
-	dcStat *DatacenterStats,
+	dcStat *datacenterStats,
 ) {
 	// Cluster metrics
 	v.mb.RecordVcenterDatacenterClusterCountDataPoint(ts, dcStat.ClusterStatusCounts[types.ManagedEntityStatusRed], metadata.AttributeEntityStatusRed)
@@ -73,7 +65,6 @@ func (v *vcenterMetricScraper) recordDatacenterStats(
 	v.mb.RecordVcenterDatacenterDiskSpaceDataPoint(ts, dcStat.DiskFree, metadata.AttributeDiskStateAvailable)
 	v.mb.RecordVcenterDatacenterCPULimitDataPoint(ts, dcStat.CPULimit)
 	v.mb.RecordVcenterDatacenterMemoryLimitDataPoint(ts, dcStat.MemoryLimit)
-
 }
 
 func getEntityStatusAttribute(status types.ManagedEntityStatus) (metadata.AttributeEntityStatus, bool) {
@@ -99,13 +90,58 @@ func getVMPowerStateAttribute(state string) (metadata.AttributeVMCountPowerState
 
 func getHostPowerStateAttribute(state string) (metadata.AttributeHostPowerState, bool) {
 	hostPowerStateToAttribute := map[string]metadata.AttributeHostPowerState{
-		"poweredOn":  metadata.AttributeHostPowerStateOn,
-		"poweredOff": metadata.AttributeHostPowerStateOff,
-		"standby":    metadata.AttributeHostPowerStateStandby,
-		"unknown":    metadata.AttributeHostPowerStateUnknown,
+		string(types.HostSystemPowerStatePoweredOn):  metadata.AttributeHostPowerStateOn,
+		string(types.HostSystemPowerStatePoweredOff): metadata.AttributeHostPowerStateOff,
+		string(types.HostSystemPowerStateStandBy):    metadata.AttributeHostPowerStateStandby,
+		string(types.HostSystemPowerStateUnknown):    metadata.AttributeHostPowerStateUnknown,
 	}
 	attr, ok := hostPowerStateToAttribute[state]
 	return attr, ok
+}
+
+func getHostConnectionStateAttribute(state types.HostSystemConnectionState) (metadata.AttributeVcenterHostConnectionState, bool) {
+	hostConnectionStateToAttribute := map[types.HostSystemConnectionState]metadata.AttributeVcenterHostConnectionState{
+		types.HostSystemConnectionStateConnected:     metadata.AttributeVcenterHostConnectionStateConnected,
+		types.HostSystemConnectionStateNotResponding: metadata.AttributeVcenterHostConnectionStateNotResponding,
+		types.HostSystemConnectionStateDisconnected:  metadata.AttributeVcenterHostConnectionStateDisconnected,
+	}
+	attr, ok := hostConnectionStateToAttribute[state]
+	return attr, ok
+}
+
+func getDatastoreMaintenanceStateAttribute(mode string) (metadata.AttributeVcenterDatastoreMaintenanceState, bool) {
+	datastoreMaintenanceStateToAttribute := map[string]metadata.AttributeVcenterDatastoreMaintenanceState{
+		string(types.DatastoreSummaryMaintenanceModeStateNormal):              metadata.AttributeVcenterDatastoreMaintenanceStateNormal,
+		string(types.DatastoreSummaryMaintenanceModeStateEnteringMaintenance): metadata.AttributeVcenterDatastoreMaintenanceStateEnteringMaintenance,
+		string(types.DatastoreSummaryMaintenanceModeStateInMaintenance):       metadata.AttributeVcenterDatastoreMaintenanceStateInMaintenance,
+	}
+	attr, ok := datastoreMaintenanceStateToAttribute[mode]
+	return attr, ok
+}
+
+// countTriggeredAlarmsByStatus returns the number of triggered red and yellow alarms
+func countTriggeredAlarmsByStatus(alarms []types.AlarmState) (red, yellow int64) {
+	for i := range alarms {
+		switch alarms[i].OverallStatus {
+		case types.ManagedEntityStatusRed:
+			red++
+		case types.ManagedEntityStatusYellow:
+			yellow++
+		}
+	}
+	return red, yellow
+}
+
+// recordStateDataPoints records a data point for every possible state, with a value of 1 for the
+// current state and 0 for all others, so a state series does not go stale when the state changes.
+func recordStateDataPoints[T comparable](current T, states map[string]T, record func(val int64, state T)) {
+	for _, state := range states {
+		var val int64
+		if state == current {
+			val = 1
+		}
+		record(val, state)
+	}
 }
 
 // recordDatastoreStats records stat metrics for a vSphere Datastore
@@ -119,6 +155,20 @@ func (v *vcenterMetricScraper) recordDatastoreStats(
 	v.mb.RecordVcenterDatastoreDiskUsageDataPoint(ts, diskUsage, metadata.AttributeDiskStateUsed)
 	v.mb.RecordVcenterDatastoreDiskUsageDataPoint(ts, s.FreeSpace, metadata.AttributeDiskStateAvailable)
 	v.mb.RecordVcenterDatastoreDiskUtilizationDataPoint(ts, diskUtilization)
+
+	if s.MaintenanceMode != "" {
+		maintenanceState, ok := getDatastoreMaintenanceStateAttribute(s.MaintenanceMode)
+		if !ok {
+			maintenanceState = metadata.AttributeVcenterDatastoreMaintenanceStateUnknown
+		}
+		recordStateDataPoints(maintenanceState, metadata.MapAttributeVcenterDatastoreMaintenanceState, func(val int64, state metadata.AttributeVcenterDatastoreMaintenanceState) {
+			v.mb.RecordVcenterDatastoreMaintenanceStatusDataPoint(ts, val, state)
+		})
+	}
+
+	redAlarms, yellowAlarms := countTriggeredAlarmsByStatus(ds.TriggeredAlarmState)
+	v.mb.RecordVcenterDatastoreAlarmCountDataPoint(ts, redAlarms, metadata.AttributeVcenterAlarmStateRed)
+	v.mb.RecordVcenterDatastoreAlarmCountDataPoint(ts, yellowAlarms, metadata.AttributeVcenterAlarmStateYellow)
 }
 
 // recordClusterStats records stat metrics for a vSphere Cluster
@@ -148,7 +198,7 @@ func (v *vcenterMetricScraper) recordClusterStats(
 }
 
 // recordClusterVSANMetrics records vSAN metrics for a vSphere Cluster
-func (v *vcenterMetricScraper) recordClusterVSANMetrics(vSANMetrics *VSANMetricResults) {
+func (v *vcenterMetricScraper) recordClusterVSANMetrics(vSANMetrics *vSANMetricResults) {
 	for _, metric := range vSANMetrics.MetricDetails {
 		for i, value := range metric.Values {
 			timestamp := metric.Timestamps[i]
@@ -184,7 +234,7 @@ func (v *vcenterMetricScraper) recordResourcePoolStats(
 	if s.QuickStats != nil {
 		v.mb.RecordVcenterResourcePoolCPUUsageDataPoint(ts, s.QuickStats.OverallCpuUsage)
 
-		if enableResourcePoolMemoryUsageAttr.IsEnabled() {
+		if metadata.ReceiverVcenterResourcePoolMemoryUsageAttributeFeatureGate.IsEnabled() {
 			v.mb.RecordVcenterResourcePoolMemoryUsageDataPoint(ts, s.QuickStats.GuestMemoryUsage, metadata.AttributeMemoryUsageTypeGuest)
 			v.mb.RecordVcenterResourcePoolMemoryUsageDataPoint(ts, s.QuickStats.HostMemoryUsage, metadata.AttributeMemoryUsageTypeHost)
 			v.mb.RecordVcenterResourcePoolMemoryUsageDataPoint(ts, s.QuickStats.OverheadMemory, metadata.AttributeMemoryUsageTypeOverhead)
@@ -200,7 +250,6 @@ func (v *vcenterMetricScraper) recordResourcePoolStats(
 
 	v.mb.RecordVcenterResourcePoolCPUSharesDataPoint(ts, int64(s.Config.CpuAllocation.Shares.Shares))
 	v.mb.RecordVcenterResourcePoolMemorySharesDataPoint(ts, int64(s.Config.MemoryAllocation.Shares.Shares))
-
 }
 
 // recordClusterStats records stat metrics for a vSphere Host
@@ -208,6 +257,35 @@ func (v *vcenterMetricScraper) recordHostSystemStats(
 	ts pcommon.Timestamp,
 	hs *mo.HostSystem,
 ) {
+	if hs.Runtime.PowerState != "" {
+		hostPowerState, ok := getHostPowerStateAttribute(string(hs.Runtime.PowerState))
+		if !ok {
+			hostPowerState = metadata.AttributeHostPowerStateUnknown
+		}
+		recordStateDataPoints(hostPowerState, metadata.MapAttributeHostPowerState, func(val int64, state metadata.AttributeHostPowerState) {
+			v.mb.RecordVcenterHostPowerStatusDataPoint(ts, val, state)
+		})
+	}
+
+	if hs.Runtime.ConnectionState != "" {
+		hostConnectionState, ok := getHostConnectionStateAttribute(hs.Runtime.ConnectionState)
+		if !ok {
+			hostConnectionState = metadata.AttributeVcenterHostConnectionStateUnknown
+		}
+		recordStateDataPoints(hostConnectionState, metadata.MapAttributeVcenterHostConnectionState, func(val int64, state metadata.AttributeVcenterHostConnectionState) {
+			v.mb.RecordVcenterHostConnectionStatusDataPoint(ts, val, state)
+		})
+	}
+
+	// The uptime is reported by the host itself, so it does not depend on the collector's clock.
+	if hs.Runtime.PowerState == types.HostSystemPowerStatePoweredOn && hs.Summary.QuickStats.Uptime > 0 {
+		v.mb.RecordVcenterHostUptimeDataPoint(ts, float64(hs.Summary.QuickStats.Uptime))
+	}
+
+	redAlarms, yellowAlarms := countTriggeredAlarmsByStatus(hs.TriggeredAlarmState)
+	v.mb.RecordVcenterHostAlarmCountDataPoint(ts, redAlarms, metadata.AttributeVcenterAlarmStateRed)
+	v.mb.RecordVcenterHostAlarmCountDataPoint(ts, yellowAlarms, metadata.AttributeVcenterAlarmStateYellow)
+
 	s := hs.Summary
 	h := s.Hardware
 	z := s.QuickStats
@@ -219,12 +297,13 @@ func (v *vcenterMetricScraper) recordHostSystemStats(
 
 	cpuCapacity := float64(int32(h.NumCpuCores) * h.CpuMhz)
 	v.mb.RecordVcenterHostCPUCapacityDataPoint(ts, int64(cpuCapacity))
+	v.mb.RecordVcenterHostMemoryCapacityDataPoint(ts, float64(h.MemorySize>>20))
 	cpuUtilization := 100 * float64(z.OverallCpuUsage) / cpuCapacity
 	v.mb.RecordVcenterHostCPUUtilizationDataPoint(ts, cpuUtilization)
 }
 
 // recordHostVSANMetrics records vSAN metrics for a vSphere host
-func (v *vcenterMetricScraper) recordHostVSANMetrics(vSANMetrics *VSANMetricResults) {
+func (v *vcenterMetricScraper) recordHostVSANMetrics(vSANMetrics *vSANMetricResults) {
 	for _, metric := range vSANMetrics.MetricDetails {
 		for i, value := range metric.Values {
 			timestamp := metric.Timestamps[i]
@@ -259,6 +338,19 @@ func (v *vcenterMetricScraper) recordVMStats(
 	vm *mo.VirtualMachine,
 	hs *mo.HostSystem,
 ) {
+	if vm.Runtime.PowerState != "" && (vm.Config == nil || !vm.Config.Template) {
+		vmPowerState, ok := getVMPowerStateAttribute(string(vm.Runtime.PowerState))
+		if !ok {
+			vmPowerState = metadata.AttributeVMCountPowerStateUnknown
+		}
+		recordStateDataPoints(vmPowerState, metadata.MapAttributeVMCountPowerState, func(val int64, state metadata.AttributeVMCountPowerState) {
+			v.mb.RecordVcenterVMPowerStatusDataPoint(ts, val, state)
+		})
+	}
+
+	if vm.Summary.Storage == nil || vm.Config == nil || hs == nil || hs.Summary.Hardware == nil {
+		return
+	}
 	diskUsed := vm.Summary.Storage.Committed
 	diskFree := vm.Summary.Storage.Uncommitted
 
@@ -278,6 +370,7 @@ func (v *vcenterMetricScraper) recordVMStats(
 	balloonedMem := vm.Summary.QuickStats.BalloonedMemory
 	swappedMem := vm.Summary.QuickStats.SwappedMemory
 	swappedSSDMem := vm.Summary.QuickStats.SsdSwappedMemory
+	grantedMem := vm.Summary.QuickStats.GrantedMemory
 
 	if totalMemory := vm.Summary.Config.MemorySizeMB; totalMemory > 0 && memUsage > 0 {
 		memoryUtilization := float64(memUsage) / float64(totalMemory) * 100
@@ -288,13 +381,20 @@ func (v *vcenterMetricScraper) recordVMStats(
 	v.mb.RecordVcenterVMMemoryBalloonedDataPoint(ts, int64(balloonedMem))
 	v.mb.RecordVcenterVMMemorySwappedDataPoint(ts, int64(swappedMem))
 	v.mb.RecordVcenterVMMemorySwappedSsdDataPoint(ts, swappedSSDMem)
+	v.mb.RecordVcenterVMMemoryGrantedDataPoint(ts, int64(grantedMem))
 
-	cpuUsage := vm.Summary.QuickStats.OverallCpuUsage
-	if cpuUsage == 0 {
-		// Most likely the VM is unavailable or is unreachable.
+	// Only a powered on VM reports usable CPU stats. An idle VM that is powered
+	// on legitimately reports 0 MHz of CPU usage, so the usage value itself must
+	// not be used to decide whether the VM is available.
+	if vm.Runtime.PowerState != types.VirtualMachinePowerStatePoweredOn {
 		return
 	}
+
+	cpuUsage := vm.Summary.QuickStats.OverallCpuUsage
 	v.mb.RecordVcenterVMCPUUsageDataPoint(ts, int64(cpuUsage))
+
+	cpuReadiness := vm.Summary.QuickStats.OverallCpuReadiness
+	v.mb.RecordVcenterVMCPUReadinessDataPoint(ts, int64(cpuReadiness))
 
 	// https://communities.vmware.com/t5/VMware-code-Documents/Resource-Management/ta-p/2783456
 	// VirtualMachine.runtime.maxCpuUsage is a property of the virtual machine, indicating the limit value.
@@ -309,10 +409,6 @@ func (v *vcenterMetricScraper) recordVMStats(
 		return
 	}
 	v.mb.RecordVcenterVMCPUUtilizationDataPoint(ts, 100*float64(cpuUsage)/float64(cpuLimit))
-
-	cpuReadiness := vm.Summary.QuickStats.OverallCpuReadiness
-	v.mb.RecordVcenterVMCPUReadinessDataPoint(ts, int64(cpuReadiness))
-
 }
 
 var hostPerfMetricList = []string{
@@ -335,6 +431,10 @@ var hostPerfMetricList = []string{
 	// cpu metrics
 	"cpu.reservedCapacity.average",
 	"cpu.totalCapacity.average",
+	// memory metrics
+	"mem.granted.average",
+	"mem.active.average",
+	"mem.vmmemctl.average",
 }
 
 // recordHostPerformanceMetrics records performance metrics for a vSphere Host
@@ -390,6 +490,13 @@ func (v *vcenterMetricScraper) recordHostPerformanceMetrics(entityMetric *perfor
 				v.mb.RecordVcenterHostDiskThroughputDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), nestedValue, metadata.AttributeDiskDirectionRead, val.Instance)
 			case "disk.write.average":
 				v.mb.RecordVcenterHostDiskThroughputDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), nestedValue, metadata.AttributeDiskDirectionWrite, val.Instance)
+			// Memory performance counters are reported in KB; convert to MiB to match the other host memory metrics.
+			case "mem.granted.average":
+				v.mb.RecordVcenterHostMemoryGrantedDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), nestedValue/1024)
+			case "mem.active.average":
+				v.mb.RecordVcenterHostMemoryActiveDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), nestedValue/1024)
+			case "mem.vmmemctl.average":
+				v.mb.RecordVcenterHostMemoryBalloonedDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), nestedValue/1024)
 			}
 		}
 	}
@@ -406,6 +513,11 @@ var vmPerfMetricList = []string{
 	"net.bytesRx.average",
 	"net.bytesTx.average",
 	"net.usage.average",
+	"net.broadcastRx.summation",
+	"net.broadcastTx.summation",
+	"net.multicastRx.summation",
+	"net.multicastTx.summation",
+
 	// disk metrics
 	"disk.totalWriteLatency.average",
 	"disk.totalReadLatency.average",
@@ -414,6 +526,11 @@ var vmPerfMetricList = []string{
 	"virtualDisk.totalReadLatency.average",
 	"virtualDisk.read.average",
 	"virtualDisk.write.average",
+
+	// cpu metrics
+	"cpu.idle.summation",
+	"cpu.wait.summation",
+	"cpu.ready.summation",
 }
 
 // recordVMPerformanceMetrics records performance metrics for a vSphere Virtual Machine
@@ -460,13 +577,34 @@ func (v *vcenterMetricScraper) recordVMPerformanceMetrics(entityMetric *performa
 			case "net.droppedRx.summation":
 				rxRate := float64(nestedValue) / 20
 				v.mb.RecordVcenterVMNetworkPacketDropRateDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), rxRate, metadata.AttributeThroughputDirectionReceived, val.Instance)
+			case "net.multicastRx.summation":
+				rxRate := float64(nestedValue) / 20
+				v.mb.RecordVcenterVMNetworkMulticastPacketRateDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), rxRate, metadata.AttributeThroughputDirectionReceived, val.Instance)
+			case "net.multicastTx.summation":
+				txRate := float64(nestedValue) / 20
+				v.mb.RecordVcenterVMNetworkMulticastPacketRateDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), txRate, metadata.AttributeThroughputDirectionTransmitted, val.Instance)
+			case "cpu.idle.summation":
+				idleTime := float64(nestedValue) / float64(si.Interval) * 10
+				v.mb.RecordVcenterVMCPUTimeDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), idleTime, metadata.AttributeCPUStateIdle, val.Instance)
+			case "cpu.wait.summation":
+				waitTime := float64(nestedValue) / float64(si.Interval) * 10
+				v.mb.RecordVcenterVMCPUTimeDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), waitTime, metadata.AttributeCPUStateWait, val.Instance)
+			case "cpu.ready.summation":
+				readyTime := float64(nestedValue) / float64(si.Interval) * 10
+				v.mb.RecordVcenterVMCPUTimeDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), readyTime, metadata.AttributeCPUStateReady, val.Instance)
+			case "net.broadcastRx.summation":
+				rxRate := float64(nestedValue) / 20
+				v.mb.RecordVcenterVMNetworkBroadcastPacketRateDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), rxRate, metadata.AttributeThroughputDirectionReceived, val.Instance)
+			case "net.broadcastTx.summation":
+				txRate := float64(nestedValue) / 20
+				v.mb.RecordVcenterVMNetworkBroadcastPacketRateDataPoint(pcommon.NewTimestampFromTime(si.Timestamp), txRate, metadata.AttributeThroughputDirectionTransmitted, val.Instance)
 			}
 		}
 	}
 }
 
 // recordVMVSANMetrics records vSAN metrics for a vSphere Virtual Machine
-func (v *vcenterMetricScraper) recordVMVSANMetrics(vSANMetrics *VSANMetricResults) {
+func (v *vcenterMetricScraper) recordVMVSANMetrics(vSANMetrics *vSANMetricResults) {
 	for _, metric := range vSANMetrics.MetricDetails {
 		for i, value := range metric.Values {
 			timestamp := metric.Timestamps[i]

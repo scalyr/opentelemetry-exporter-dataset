@@ -21,7 +21,7 @@ import (
 func TestSendTraces(t *testing.T) {
 	authParams := utils.AuthParams{
 		AccessID:    "testId",
-		AccessKey:   "testKey",
+		AccessKey:   "test-key-at-least-14-bytes",
 		BearerToken: "testToken",
 	}
 	t.Run("should not return error", func(t *testing.T) {
@@ -35,7 +35,7 @@ func TestSendTraces(t *testing.T) {
 		}))
 		defer ts.Close()
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 
 		sender, err := NewSender(ctx, ts.URL, ts.Client(), authParams, zap.NewNop())
 		assert.NoError(t, err)
@@ -56,7 +56,7 @@ func TestSendTraces(t *testing.T) {
 		}))
 		defer ts.Close()
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 
 		sender, err := NewSender(ctx, ts.URL, ts.Client(), authParams, zap.NewNop())
 		assert.NoError(t, err)
@@ -64,7 +64,7 @@ func TestSendTraces(t *testing.T) {
 		err = sender.SendTraces(ctx, testdata.GenerateTraces(1))
 		cancel()
 		assert.Error(t, err)
-		assert.Equal(t, true, consumererror.IsPermanent(err))
+		assert.True(t, consumererror.IsPermanent(err))
 	})
 
 	t.Run("should not return permanent failure error", func(t *testing.T) {
@@ -78,7 +78,7 @@ func TestSendTraces(t *testing.T) {
 		}))
 		defer ts.Close()
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 
 		sender, err := NewSender(ctx, ts.URL, ts.Client(), authParams, zap.NewNop())
 		assert.NoError(t, err)
@@ -86,6 +86,6 @@ func TestSendTraces(t *testing.T) {
 		err = sender.SendTraces(ctx, testdata.GenerateTraces(1))
 		cancel()
 		assert.Error(t, err)
-		assert.Equal(t, false, consumererror.IsPermanent(err))
+		assert.False(t, consumererror.IsPermanent(err))
 	})
 }

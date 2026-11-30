@@ -4,26 +4,74 @@
 package translator
 
 import (
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/awsxrayexporter/internal/metadata"
 )
+
+func enableGate(t *testing.T, gate *featuregate.Gate) {
+	prev := gate.IsEnabled()
+	require.NoError(t, featuregate.GlobalRegistry().Set(gate.ID(), true))
+	t.Cleanup(func() {
+		require.NoError(t, featuregate.GlobalRegistry().Set(gate.ID(), prev))
+	})
+}
+
+func TestClientSpanWithNewAndLegacyDBAttributesPrefersNew(t *testing.T) {
+	enableGate(t, metadata.ExporterAwsxrayEmitV1DBConventionsFeatureGate)
+
+	attributes := make(map[string]pcommon.Value)
+	attributes["db.system.name"] = pcommon.NewValueStr("postgresql")
+	attributes["db.namespace"] = pcommon.NewValueStr("orders")
+	attributes["db.query.text"] = pcommon.NewValueStr("SELECT 1")
+	attributes["user.name"] = pcommon.NewValueStr("new_user")
+	attributes["db.system"] = pcommon.NewValueStr("mysql")
+	attributes["db.name"] = pcommon.NewValueStr("customers")
+	attributes["db.statement"] = pcommon.NewValueStr("SELECT 2")
+	attributes["db.user"] = pcommon.NewValueStr("legacy_user")
+	span := constructSQLSpan(attributes)
+
+	// Map iteration order is random; repeat to make an order-dependent bug surface.
+	for range 50 {
+		_, sqlData := makeSQL(span, attributes)
+		require.NotNil(t, sqlData)
+		assert.Equal(t, "postgresql", *sqlData.DatabaseType)
+		assert.Equal(t, "localhost/orders", *sqlData.ConnectionString)
+		assert.Equal(t, "SELECT 1", *sqlData.SanitizedQuery)
+		assert.Equal(t, "new_user", *sqlData.User)
+	}
+}
+
+func TestClientSpanWithLegacyDBAttributesOnlyWithEmitV1(t *testing.T) {
+	enableGate(t, metadata.ExporterAwsxrayEmitV1DBConventionsFeatureGate)
+
+	attributes := make(map[string]pcommon.Value)
+	attributes["db.system"] = pcommon.NewValueStr("mysql")
+	attributes["db.name"] = pcommon.NewValueStr("customers")
+	span := constructSQLSpan(attributes)
+
+	_, sqlData := makeSQL(span, attributes)
+	require.NotNil(t, sqlData)
+	assert.Equal(t, "mysql", *sqlData.DatabaseType)
+	assert.Equal(t, "localhost/customers", *sqlData.ConnectionString)
+}
 
 func TestClientSpanWithStatementAttribute(t *testing.T) {
 	attributes := make(map[string]pcommon.Value)
-	attributes[conventions.AttributeDBSystem] = pcommon.NewValueStr("mysql")
-	attributes[conventions.AttributeDBName] = pcommon.NewValueStr("customers")
-	attributes[conventions.AttributeDBStatement] = pcommon.NewValueStr("SELECT * FROM user WHERE user_id = ?")
-	attributes[conventions.AttributeDBUser] = pcommon.NewValueStr("readonly_user")
-	attributes[conventions.AttributeDBConnectionString] = pcommon.NewValueStr("mysql://db.example.com:3306")
-	attributes[conventions.AttributeNetPeerName] = pcommon.NewValueStr("db.example.com")
-	attributes[conventions.AttributeNetPeerPort] = pcommon.NewValueStr("3306")
+	attributes["db.system"] = pcommon.NewValueStr("mysql")
+	attributes["db.name"] = pcommon.NewValueStr("customers")
+	attributes["db.statement"] = pcommon.NewValueStr("SELECT * FROM user WHERE user_id = ?")
+	attributes["db.user"] = pcommon.NewValueStr("readonly_user")
+	attributes["db.connection_string"] = pcommon.NewValueStr("mysql://db.example.com:3306")
+	attributes["net.peer.name"] = pcommon.NewValueStr("db.example.com")
+	attributes["net.peer.port"] = pcommon.NewValueStr("3306")
 	span := constructSQLSpan(attributes)
 
 	filtered, sqlData := makeSQL(span, attributes)
@@ -35,18 +83,18 @@ func TestClientSpanWithStatementAttribute(t *testing.T) {
 	require.NoError(t, w.Encode(sqlData))
 	jsonStr := w.String()
 	testWriters.release(w)
-	assert.True(t, strings.Contains(jsonStr, "mysql://db.example.com:3306/customers"))
+	assert.Contains(t, jsonStr, "mysql://db.example.com:3306/customers")
 }
 
 func TestClientSpanWithNonSQLDatabase(t *testing.T) {
 	attributes := make(map[string]pcommon.Value)
-	attributes[conventions.AttributeDBSystem] = pcommon.NewValueStr("redis")
-	attributes[conventions.AttributeDBName] = pcommon.NewValueStr("0")
-	attributes[conventions.AttributeDBStatement] = pcommon.NewValueStr("SET key value")
-	attributes[conventions.AttributeDBUser] = pcommon.NewValueStr("readonly_user")
-	attributes[conventions.AttributeDBConnectionString] = pcommon.NewValueStr("redis://db.example.com:3306")
-	attributes[conventions.AttributeNetPeerName] = pcommon.NewValueStr("db.example.com")
-	attributes[conventions.AttributeNetPeerPort] = pcommon.NewValueStr("3306")
+	attributes["db.system"] = pcommon.NewValueStr("redis")
+	attributes["db.name"] = pcommon.NewValueStr("0")
+	attributes["db.statement"] = pcommon.NewValueStr("SET key value")
+	attributes["db.user"] = pcommon.NewValueStr("readonly_user")
+	attributes["db.connection_string"] = pcommon.NewValueStr("redis://db.example.com:3306")
+	attributes["net.peer.name"] = pcommon.NewValueStr("db.example.com")
+	attributes["net.peer.port"] = pcommon.NewValueStr("3306")
 	span := constructSQLSpan(attributes)
 
 	filtered, sqlData := makeSQL(span, attributes)
@@ -56,13 +104,13 @@ func TestClientSpanWithNonSQLDatabase(t *testing.T) {
 
 func TestClientSpanWithoutDBurlAttribute(t *testing.T) {
 	attributes := make(map[string]pcommon.Value)
-	attributes[conventions.AttributeDBSystem] = pcommon.NewValueStr("postgresql")
-	attributes[conventions.AttributeDBName] = pcommon.NewValueStr("customers")
-	attributes[conventions.AttributeDBStatement] = pcommon.NewValueStr("SELECT * FROM user WHERE user_id = ?")
-	attributes[conventions.AttributeDBUser] = pcommon.NewValueStr("readonly_user")
-	attributes[conventions.AttributeDBConnectionString] = pcommon.NewValueStr("")
-	attributes[conventions.AttributeNetPeerName] = pcommon.NewValueStr("db.example.com")
-	attributes[conventions.AttributeNetPeerPort] = pcommon.NewValueStr("3306")
+	attributes["db.system"] = pcommon.NewValueStr("postgresql")
+	attributes["db.name"] = pcommon.NewValueStr("customers")
+	attributes["db.statement"] = pcommon.NewValueStr("SELECT * FROM user WHERE user_id = ?")
+	attributes["db.user"] = pcommon.NewValueStr("readonly_user")
+	attributes["db.connection_string"] = pcommon.NewValueStr("")
+	attributes["net.peer.name"] = pcommon.NewValueStr("db.example.com")
+	attributes["net.peer.port"] = pcommon.NewValueStr("3306")
 	span := constructSQLSpan(attributes)
 
 	filtered, sqlData := makeSQL(span, attributes)

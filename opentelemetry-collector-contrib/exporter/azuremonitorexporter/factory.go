@@ -1,146 +1,165 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:generate mdatagen metadata.yaml
+//go:generate make mdatagen
 
 package azuremonitorexporter // import "github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter"
 
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/microsoft/ApplicationInsights-Go/appinsights"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/confighttp"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"go.opentelemetry.io/collector/exporter/xexporter"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter/internal/metadata"
-)
-
-const (
-	defaultEndpoint = "https://dc.services.visualstudio.com/v2/track"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/sharedcomponent"
 )
 
 var (
 	errUnexpectedConfigurationType = errors.New("failed to cast configuration to Azure Monitor Config")
+	exporters                      = sharedcomponent.NewSharedComponents()
 )
 
 // NewFactory returns a factory for Azure Monitor exporter.
 func NewFactory() exporter.Factory {
-	f := &factory{}
-	return exporter.NewFactory(
+	f := &factory{
+		loggerInitOnce: sync.Once{},
+	}
+	return xexporter.NewFactory(
 		metadata.Type,
 		createDefaultConfig,
-		exporter.WithTraces(f.createTracesExporter, metadata.TracesStability),
-		exporter.WithLogs(f.createLogsExporter, metadata.LogsStability),
-		exporter.WithMetrics(f.createMetricsExporter, metadata.MetricsStability))
+		xexporter.WithTraces(f.createTracesExporter, metadata.TracesStability),
+		xexporter.WithLogs(f.createLogsExporter, metadata.LogsStability),
+		xexporter.WithMetrics(f.createMetricsExporter, metadata.MetricsStability),
+		xexporter.WithDeprecatedTypeAlias(metadata.DeprecatedType),
+	)
 }
 
 // Implements the interface from go.opentelemetry.io/collector/exporter/factory.go
 type factory struct {
-	tChannel transportChannel
+	loggerInitOnce sync.Once
 }
 
 func createDefaultConfig() component.Config {
+	clientConfig := confighttp.NewDefaultClientConfig()
 	return &Config{
-		Endpoint:          defaultEndpoint,
-		MaxBatchSize:      1024,
-		MaxBatchInterval:  10 * time.Second,
-		SpanEventsEnabled: false,
-		QueueSettings:     exporterhelper.NewDefaultQueueSettings(),
+		ClientConfig:        clientConfig,
+		MaxBatchSize:        1024,
+		MaxBatchInterval:    10 * time.Second,
+		SpanEventsEnabled:   false,
+		QueueSettings:       configoptional.Some(exporterhelper.NewDefaultQueueConfig()),
+		ShutdownTimeout:     1 * time.Second,
+		CustomEventsEnabled: false,
+		TagMappings: TagMappingsConfig{
+			CloudRoleInstance:  []string{string(conventions.ServiceInstanceIDKey)},
+			ApplicationVersion: []string{string(conventions.ServiceVersionKey)},
+		},
 	}
 }
 
 func (f *factory) createTracesExporter(
-	_ context.Context,
+	ctx context.Context,
 	set exporter.Settings,
 	cfg component.Config,
 ) (exporter.Traces, error) {
-	exporterConfig, ok := cfg.(*Config)
-
+	f.initLogger(set.Logger)
+	config, ok := cfg.(*Config)
 	if !ok {
 		return nil, errUnexpectedConfigurationType
 	}
+	ame := getOrCreateAzureMonitorExporter(cfg, set)
+	origComp := ame.Unwrap().(*azureMonitorExporter)
 
-	tc, errInstrumentationKeyOrConnectionString := f.getTransportChannel(exporterConfig, set.Logger)
-	if errInstrumentationKeyOrConnectionString != nil {
-		return nil, errInstrumentationKeyOrConnectionString
-	}
-
-	return newTracesExporter(exporterConfig, tc, set)
+	return exporterhelper.NewTraces(
+		ctx,
+		set,
+		cfg,
+		origComp.consumeTraces,
+		exporterhelper.WithQueue(config.QueueSettings),
+		exporterhelper.WithStart(ame.Start),
+		exporterhelper.WithShutdown(ame.Shutdown),
+	)
 }
 
 func (f *factory) createLogsExporter(
-	_ context.Context,
+	ctx context.Context,
 	set exporter.Settings,
 	cfg component.Config,
 ) (exporter.Logs, error) {
-	exporterConfig, ok := cfg.(*Config)
-
+	f.initLogger(set.Logger)
+	config, ok := cfg.(*Config)
 	if !ok {
 		return nil, errUnexpectedConfigurationType
 	}
+	ame := getOrCreateAzureMonitorExporter(cfg, set)
+	origComp := ame.Unwrap().(*azureMonitorExporter)
 
-	tc, errInstrumentationKeyOrConnectionString := f.getTransportChannel(exporterConfig, set.Logger)
-	if errInstrumentationKeyOrConnectionString != nil {
-		return nil, errInstrumentationKeyOrConnectionString
-	}
-
-	return newLogsExporter(exporterConfig, tc, set)
+	return exporterhelper.NewLogs(
+		ctx,
+		set,
+		cfg,
+		origComp.consumeLogs,
+		exporterhelper.WithQueue(config.QueueSettings),
+		exporterhelper.WithStart(ame.Start),
+		exporterhelper.WithShutdown(ame.Shutdown),
+	)
 }
 
 func (f *factory) createMetricsExporter(
-	_ context.Context,
+	ctx context.Context,
 	set exporter.Settings,
 	cfg component.Config,
 ) (exporter.Metrics, error) {
-	exporterConfig, ok := cfg.(*Config)
-
+	f.initLogger(set.Logger)
+	config, ok := cfg.(*Config)
 	if !ok {
 		return nil, errUnexpectedConfigurationType
 	}
+	ame := getOrCreateAzureMonitorExporter(cfg, set)
+	origComp := ame.Unwrap().(*azureMonitorExporter)
 
-	tc, errInstrumentationKeyOrConnectionString := f.getTransportChannel(exporterConfig, set.Logger)
-	if errInstrumentationKeyOrConnectionString != nil {
-		return nil, errInstrumentationKeyOrConnectionString
-	}
-
-	return newMetricsExporter(exporterConfig, tc, set)
+	return exporterhelper.NewMetrics(
+		ctx,
+		set,
+		cfg,
+		origComp.consumeMetrics,
+		exporterhelper.WithQueue(config.QueueSettings),
+		exporterhelper.WithStart(ame.Start),
+		exporterhelper.WithShutdown(ame.Shutdown),
+	)
 }
 
-// Configures the transport channel.
-// This method is not thread-safe
-func (f *factory) getTransportChannel(exporterConfig *Config, logger *zap.Logger) (transportChannel, error) {
-
-	// The default transport channel uses the default send mechanism from the AppInsights telemetry client.
-	// This default channel handles batching, appropriate retries, and is backed by memory.
-	if f.tChannel == nil {
-		connectionVars, err := parseConnectionString(exporterConfig)
-		if err != nil {
-			return nil, err
+func getOrCreateAzureMonitorExporter(cfg component.Config, set exporter.Settings) *sharedcomponent.SharedComponent {
+	conf := cfg.(*Config)
+	ame := exporters.GetOrAdd(set.ID, func() component.Component {
+		return &azureMonitorExporter{
+			config:   conf,
+			logger:   set.Logger,
+			packer:   newMetricPacker(set.Logger, conf),
+			settings: set.TelemetrySettings,
 		}
+	})
 
-		exporterConfig.InstrumentationKey = configopaque.String(connectionVars.InstrumentationKey)
-		exporterConfig.Endpoint = connectionVars.IngestionURL
-		telemetryConfiguration := appinsights.NewTelemetryConfiguration(string(exporterConfig.InstrumentationKey))
-		telemetryConfiguration.EndpointUrl = exporterConfig.Endpoint
-		telemetryConfiguration.MaxBatchSize = exporterConfig.MaxBatchSize
-		telemetryConfiguration.MaxBatchInterval = exporterConfig.MaxBatchInterval
-		telemetryClient := appinsights.NewTelemetryClientFromConfig(telemetryConfiguration)
+	return ame
+}
 
-		f.tChannel = telemetryClient.Channel()
-
-		// Don't even bother enabling the AppInsights diagnostics listener unless debug logging is enabled
+func (f *factory) initLogger(logger *zap.Logger) {
+	f.loggerInitOnce.Do(func() {
 		if checkedEntry := logger.Check(zap.DebugLevel, ""); checkedEntry != nil {
 			appinsights.NewDiagnosticsMessageListener(func(msg string) error {
 				logger.Debug(msg)
 				return nil
 			})
 		}
-	}
-
-	return f.tChannel, nil
+	})
 }

@@ -6,6 +6,7 @@ package awsemfexporter // import "github.com/open-telemetry/opentelemetry-collec
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -54,7 +55,7 @@ func dedupDimensionSet(dimensions []string) (deduped []string, hasDuplicate bool
 	hasDuplicate = (len(seen) < len(dimensions))
 	if !hasDuplicate {
 		deduped = dimensions
-		return
+		return deduped, hasDuplicate
 	}
 	deduped = make([]string, len(seen))
 	idx := 0
@@ -62,12 +63,12 @@ func dedupDimensionSet(dimensions []string) (deduped []string, hasDuplicate bool
 		deduped[idx] = dim
 		idx++
 	}
-	return
+	return deduped, hasDuplicate
 }
 
 // init initializes the MetricDeclaration struct. Performs validation and compiles
 // regex strings. Dimensions are deduped and sorted.
-func (m *MetricDeclaration) init(logger *zap.Logger) (err error) {
+func (m *MetricDeclaration) init(logger *zap.Logger) error {
 	// Return error if no metric name selectors are defined
 	if len(m.MetricNameSelectors) == 0 {
 		return errors.New("invalid metric declaration: no metric name selectors defined")
@@ -105,7 +106,11 @@ func (m *MetricDeclaration) init(logger *zap.Logger) (err error) {
 
 	m.metricRegexList = make([]*regexp.Regexp, len(m.MetricNameSelectors))
 	for i, selector := range m.MetricNameSelectors {
-		m.metricRegexList[i] = regexp.MustCompile(selector)
+		re, err := regexp.Compile(selector)
+		if err != nil {
+			return fmt.Errorf("invalid metric name selector %q: %w", selector, err)
+		}
+		m.metricRegexList[i] = re
 	}
 
 	// Initialize label matchers
@@ -114,7 +119,7 @@ func (m *MetricDeclaration) init(logger *zap.Logger) (err error) {
 			return err
 		}
 	}
-	return
+	return nil
 }
 
 // MatchesName returns true if the given OTLP Metric's name matches any of the Metric
@@ -160,7 +165,7 @@ func (m *MetricDeclaration) ExtractDimensions(labels map[string]string) (dimensi
 			dimensions = append(dimensions, dimensionSet)
 		}
 	}
-	return
+	return dimensions
 }
 
 // init LabelMatcher with default values and compile regex string.
@@ -169,10 +174,10 @@ func (lm *LabelMatcher) init() (err error) {
 	if len(lm.LabelNames) == 0 {
 		return errors.New("label matcher must have at least one label name specified")
 	}
-	if len(lm.Regex) == 0 {
+	if lm.Regex == "" {
 		return errors.New("regex not specified for label matcher")
 	}
-	if len(lm.Separator) == 0 {
+	if lm.Separator == "" {
 		lm.Separator = ";"
 	}
 

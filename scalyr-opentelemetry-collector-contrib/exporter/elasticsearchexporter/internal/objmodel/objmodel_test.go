@@ -4,15 +4,17 @@
 package objmodel
 
 import (
+	"bytes"
 	"math"
-	"strings"
+	"strconv"
 	"testing"
 	"time"
 
-	"github.com/elastic/go-structform/json"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/elasticsearchexporter/internal/jsonwriter"
 )
 
 var dijkstra = time.Date(1930, 5, 11, 16, 33, 11, 123456789, time.UTC)
@@ -34,7 +36,7 @@ func TestObjectModel_CreateMap(t *testing.T) {
 				m.PutStr("str", "test")
 				return DocumentFromAttributes(m)
 			},
-			want: Document{[]field{{"i", IntValue(42)}, {"str", StringValue("test")}}},
+			want: Document{fields: []field{{"i", IntValue(42)}, {"str", StringValue("test")}}},
 		},
 		"ignores nil values": {
 			build: func() Document {
@@ -43,7 +45,7 @@ func TestObjectModel_CreateMap(t *testing.T) {
 				m.PutStr("str", "test")
 				return DocumentFromAttributes(m)
 			},
-			want: Document{[]field{{"str", StringValue("test")}}},
+			want: Document{fields: []field{{"str", StringValue("test")}}},
 		},
 		"from map with prefix": {
 			build: func() Document {
@@ -52,7 +54,7 @@ func TestObjectModel_CreateMap(t *testing.T) {
 				m.PutStr("str", "test")
 				return DocumentFromAttributesWithPath("prefix", m)
 			},
-			want: Document{[]field{{"prefix.i", IntValue(42)}, {"prefix.str", StringValue("test")}}},
+			want: Document{fields: []field{{"prefix.i", IntValue(42)}, {"prefix.str", StringValue("test")}}},
 		},
 		"add attributes with key": {
 			build: func() (doc Document) {
@@ -62,7 +64,7 @@ func TestObjectModel_CreateMap(t *testing.T) {
 				doc.AddAttributes("prefix", m)
 				return doc
 			},
-			want: Document{[]field{{"prefix.i", IntValue(42)}, {"prefix.str", StringValue("test")}}},
+			want: Document{fields: []field{{"prefix.i", IntValue(42)}, {"prefix.str", StringValue("test")}}},
 		},
 		"add attribute flattens a map value": {
 			build: func() (doc Document) {
@@ -73,7 +75,7 @@ func TestObjectModel_CreateMap(t *testing.T) {
 				doc.AddAttribute("prefix", mapVal)
 				return doc
 			},
-			want: Document{[]field{{"prefix.i", IntValue(42)}, {"prefix.str", StringValue("test")}}},
+			want: Document{fields: []field{{"prefix.i", IntValue(42)}, {"prefix.str", StringValue("test")}}},
 		},
 	}
 
@@ -96,7 +98,7 @@ func TestObjectModel_Dedup(t *testing.T) {
 				doc.AddInt("c", 3)
 				return doc
 			},
-			want: Document{[]field{{"a", IntValue(1)}, {"c", IntValue(3)}}},
+			want: Document{fields: []field{{"a", IntValue(1)}, {"c", IntValue(3)}}},
 		},
 		"duplicate keys": {
 			build: func() (doc Document) {
@@ -105,7 +107,7 @@ func TestObjectModel_Dedup(t *testing.T) {
 				doc.AddInt("a", 2)
 				return doc
 			},
-			want: Document{[]field{{"a", ignoreValue}, {"a", IntValue(2)}, {"c", IntValue(3)}}},
+			want: Document{fields: []field{{"a", ignoreValue}, {"a", IntValue(2)}, {"c", IntValue(3)}}},
 		},
 		"duplicate after flattening from map: namespace object at end": {
 			build: func() Document {
@@ -115,7 +117,7 @@ func TestObjectModel_Dedup(t *testing.T) {
 				am.PutEmptyMap("namespace").PutInt("a", 23)
 				return DocumentFromAttributes(am)
 			},
-			want: Document{[]field{{"namespace.a", ignoreValue}, {"namespace.a", IntValue(23)}, {"toplevel", StringValue("test")}}},
+			want: Document{fields: []field{{"namespace.a", ignoreValue}, {"namespace.a", IntValue(23)}, {"toplevel", StringValue("test")}}},
 		},
 		"duplicate after flattening from map: namespace object at beginning": {
 			build: func() Document {
@@ -125,7 +127,7 @@ func TestObjectModel_Dedup(t *testing.T) {
 				am.PutStr("toplevel", "test")
 				return DocumentFromAttributes(am)
 			},
-			want: Document{[]field{{"namespace.a", ignoreValue}, {"namespace.a", IntValue(42)}, {"toplevel", StringValue("test")}}},
+			want: Document{fields: []field{{"namespace.a", ignoreValue}, {"namespace.a", IntValue(42)}, {"toplevel", StringValue("test")}}},
 		},
 		"dedup in arrays": {
 			build: func() (doc Document) {
@@ -137,7 +139,7 @@ func TestObjectModel_Dedup(t *testing.T) {
 				doc.Add("arr", ArrValue(Value{kind: KindObject, doc: embedded}))
 				return doc
 			},
-			want: Document{[]field{{"arr", ArrValue(Value{kind: KindObject, doc: Document{[]field{
+			want: Document{fields: []field{{"arr", ArrValue(Value{kind: KindObject, doc: Document{fields: []field{
 				{"a", ignoreValue},
 				{"a", IntValue(2)},
 				{"c", IntValue(3)},
@@ -149,7 +151,7 @@ func TestObjectModel_Dedup(t *testing.T) {
 				doc.AddInt("namespace.a", 2)
 				return doc
 			},
-			want: Document{[]field{{"namespace.a", IntValue(2)}, {"namespace.value", IntValue(1)}}},
+			want: Document{fields: []field{{"namespace.a", IntValue(2)}, {"namespace.value", IntValue(1)}}},
 		},
 		"dedup removes primitive if value exists": {
 			build: func() (doc Document) {
@@ -158,14 +160,14 @@ func TestObjectModel_Dedup(t *testing.T) {
 				doc.AddInt("namespace.value", 3)
 				return doc
 			},
-			want: Document{[]field{{"namespace.a", IntValue(2)}, {"namespace.value", ignoreValue}, {"namespace.value", IntValue(3)}}},
+			want: Document{fields: []field{{"namespace.a", IntValue(2)}, {"namespace.value", ignoreValue}, {"namespace.value", IntValue(3)}}},
 		},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			doc := test.build()
-			doc.Dedup()
+			doc.Dedup(nil)
 			assert.Equal(t, test.want, doc)
 		})
 	}
@@ -219,7 +221,7 @@ func TestValue_FromAttribute(t *testing.T) {
 				v.Map().PutInt("a", 1)
 				return v
 			}(),
-			want: Value{kind: KindObject, doc: Document{[]field{{"a", IntValue(1)}}}},
+			want: Value{kind: KindObject, doc: Document{fields: []field{{"a", IntValue(1)}}}},
 		},
 	}
 
@@ -279,12 +281,12 @@ func TestDocument_Serialize_Flat(t *testing.T) {
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			var buf strings.Builder
+			var buf bytes.Buffer
 			m := pcommon.NewMap()
 			assert.NoError(t, m.FromRaw(test.attrs))
 			doc := DocumentFromAttributes(m)
-			doc.Dedup()
-			err := doc.Serialize(&buf, false, false)
+			doc.Dedup(nil)
+			err := doc.Serialize(&buf, false, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, test.want, buf.String())
@@ -336,54 +338,24 @@ func TestDocument_Serialize_Dedot(t *testing.T) {
 			},
 			want: `{"a":{"b":{"c":{"str":"test"}},"i":1}}`,
 		},
-	}
-
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			var buf strings.Builder
-			m := pcommon.NewMap()
-			assert.NoError(t, m.FromRaw(test.attrs))
-			doc := DocumentFromAttributes(m)
-			doc.Dedup()
-			err := doc.Serialize(&buf, true, false)
-			require.NoError(t, err)
-
-			assert.Equal(t, test.want, buf.String())
-		})
-	}
-}
-
-func TestDocument_Serialize_Otel(t *testing.T) {
-	tests := map[string]struct {
-		attrs map[string]any
-		want  string
-	}{
-		"otel": {
+		"nesting deeper than 16 objects": {
 			attrs: map[string]any{
-				"@timestamp":                        "2024-03-18T21:09:53.645578000Z",
-				"attributes.auditd.log.op":          "PAM:session_open",
-				"attributes.auditd.log.record_type": "USER_START",
-				"attributes.auditd.log.sequence":    6082,
-				"attributes.auditd.log.subj":        "unconfined",
-				"attributes.auditd.log.uid":         "1000",
-				"scope.attributes.bar.one":          "boo",
-				"scope.attributes.foo.two":          "bar",
-				"resource.attributes.blah.num":      234,
-				"resource.attributes.blah.str":      "something",
+				"a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t": "v",
 			},
-			want: `{"@timestamp":"2024-03-18T21:09:53.645578000Z","attributes":{"auditd.log.op":"PAM:session_open","auditd.log.record_type":"USER_START","auditd.log.sequence":6082,"auditd.log.subj":"unconfined","auditd.log.uid":"1000"},"resource":{"attributes":{"blah.num":234,"blah.str":"something"}},"scope":{"attributes":{"bar.one":"boo","foo.two":"bar"}}}`,
+			want: `{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":{"j":{"k":{"l":{"m":{"n":{"o":{"p":{"q":{"r":{"s":{"t":"v"}}}}}}}}}}}}}}}}}}}}`,
 		},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			var buf strings.Builder
+			var buf bytes.Buffer
 			m := pcommon.NewMap()
 			assert.NoError(t, m.FromRaw(test.attrs))
 			doc := DocumentFromAttributes(m)
-			doc.Dedup() // Call Dedup for predictable order
-			err := doc.Serialize(&buf, true, true)
+			doc.Dedup(nil)
+			err := doc.Serialize(&buf, true, nil)
 			require.NoError(t, err)
+
 			assert.Equal(t, test.want, buf.String())
 		})
 	}
@@ -394,14 +366,17 @@ func TestValue_Serialize(t *testing.T) {
 		value Value
 		want  string
 	}{
-		"nil value":         {value: nilValue, want: "null"},
-		"bool value: true":  {value: BoolValue(true), want: "true"},
-		"bool value: false": {value: BoolValue(false), want: "false"},
-		"int value":         {value: IntValue(42), want: "42"},
-		"double value":      {value: DoubleValue(3.14), want: "3.14"},
-		"NaN is undefined":  {value: DoubleValue(math.NaN()), want: "null"},
-		"Inf is undefined":  {value: DoubleValue(math.Inf(0)), want: "null"},
-		"string value":      {value: StringValue("Hello World!"), want: `"Hello World!"`},
+		"nil value":          {value: nilValue, want: "null"},
+		"bool value: true":   {value: BoolValue(true), want: "true"},
+		"bool value: false":  {value: BoolValue(false), want: "false"},
+		"int value":          {value: IntValue(42), want: "42"},
+		"uint value":         {value: UIntValue(42), want: "42"},
+		"double value: 3.14": {value: DoubleValue(3.14), want: "3.14"},
+		"double value: 1.0":  {value: DoubleValue(1.0), want: "1.0"},
+		"NaN is undefined":   {value: DoubleValue(math.NaN()), want: "null"},
+		"Inf is undefined":   {value: DoubleValue(math.Inf(0)), want: "null"},
+		"string value":       {value: StringValue("Hello World!"), want: `"Hello World!"`},
+		"html-safe string":   {value: StringValue("a&b<c>"), want: `"a\u0026b\u003cc\u003e"`},
 		"timestamp": {
 			value: TimestampValue(dijkstra),
 			want:  `"1930-05-11T16:33:11.123456789Z"`,
@@ -409,6 +384,10 @@ func TestValue_Serialize(t *testing.T) {
 		"array": {
 			value: ArrValue(BoolValue(true), IntValue(23)),
 			want:  `[true,23]`,
+		},
+		"array skips ignore": {
+			value: ArrValue(ignoreValue, IntValue(1), ignoreValue, IntValue(2), ignoreValue),
+			want:  `[1,2]`,
 		},
 		"object": {
 			value: func() Value {
@@ -426,10 +405,63 @@ func TestValue_Serialize(t *testing.T) {
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			var buf strings.Builder
-			err := test.value.iterJSON(json.NewVisitor(&buf), false, false)
-			require.NoError(t, err)
+			var buf bytes.Buffer
+			w := jsonwriter.New(&buf)
+			test.value.writeJSON(w, false)
 			assert.Equal(t, test.want, buf.String())
+		})
+	}
+}
+
+func TestDocument_Reset(t *testing.T) {
+	var doc Document
+	doc.Grow(8)
+	doc.AddInt("a", 1)
+	doc.AddDynamicTemplate("a", "histogram")
+	capBefore := cap(doc.fields)
+
+	doc.Reset()
+
+	require.Empty(t, doc.fields)
+	require.Equal(t, capBefore, cap(doc.fields))
+	require.Empty(t, doc.dynamicTemplates)
+
+	doc.AddInt("b", 2)
+	require.Len(t, doc.fields, 1)
+	require.Equal(t, "b", doc.fields[0].key)
+	require.Equal(t, capBefore, cap(doc.fields))
+}
+
+func TestDocument_Grow(t *testing.T) {
+	cases := []struct {
+		name string
+		n    int
+		adds int
+	}{
+		{
+			name: "zero",
+			n:    0,
+			adds: 0,
+		},
+		{
+			name: "prealloc then fill",
+			n:    8,
+			adds: 8,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc Document
+			doc.Grow(tc.n)
+			require.GreaterOrEqual(t, cap(doc.fields), tc.n)
+			require.Empty(t, doc.fields)
+
+			for i := range tc.adds {
+				doc.AddInt(strconv.Itoa(i), int64(i))
+			}
+			require.Len(t, doc.fields, tc.adds)
+			require.GreaterOrEqual(t, cap(doc.fields), tc.n)
 		})
 	}
 }

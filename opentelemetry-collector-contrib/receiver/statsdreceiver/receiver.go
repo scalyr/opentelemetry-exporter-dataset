@@ -13,6 +13,7 @@ import (
 
 	"go.opentelemetry.io/collector/client"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver"
@@ -20,7 +21,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/statsdreceiver/internal/metadata"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/statsdreceiver/internal/protocol"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/statsdreceiver/internal/parser"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/statsdreceiver/internal/transport"
 )
 
@@ -34,7 +35,7 @@ type statsdReceiver struct {
 	server       transport.Server
 	reporter     *reporter
 	obsrecv      *receiverhelper.ObsReport
-	parser       protocol.Parser
+	parser       parser.Parser
 	nextConsumer consumer.Metrics
 	cancel       context.CancelFunc
 }
@@ -45,9 +46,14 @@ func newReceiver(
 	config Config,
 	nextConsumer consumer.Metrics,
 ) (receiver.Metrics, error) {
+	trans := transport.NewTransport(strings.ToLower(string(config.NetAddr.Transport)))
 
 	if config.NetAddr.Endpoint == "" {
-		config.NetAddr.Endpoint = "localhost:8125"
+		if trans == transport.UDS {
+			config.NetAddr.Endpoint = "/var/run/statsd-receiver.sock"
+		} else {
+			config.NetAddr.Endpoint = "localhost:8125"
+		}
 	}
 
 	rep, err := newReporter(set)
@@ -55,7 +61,6 @@ func newReceiver(
 		return nil, err
 	}
 
-	trans := transport.NewTransport(strings.ToLower(string(config.NetAddr.Transport)))
 	obsrecv, err := receiverhelper.NewObsReport(receiverhelper.ObsReportSettings{
 		LongLivedCtx:           true,
 		ReceiverID:             set.ID,
@@ -72,7 +77,7 @@ func newReceiver(
 		nextConsumer: nextConsumer,
 		obsrecv:      obsrecv,
 		reporter:     rep,
-		parser: &protocol.StatsDParser{
+		parser: &parser.StatsDParser{
 			BuildInfo: set.BuildInfo,
 		},
 	}
@@ -80,20 +85,21 @@ func newReceiver(
 }
 
 func buildTransportServer(config Config) (transport.Server, error) {
-	// TODO: Add unix socket transport implementations
 	trans := transport.NewTransport(strings.ToLower(string(config.NetAddr.Transport)))
 	switch trans {
 	case transport.UDP, transport.UDP4, transport.UDP6:
 		return transport.NewUDPServer(trans, config.NetAddr.Endpoint)
 	case transport.TCP, transport.TCP4, transport.TCP6:
 		return transport.NewTCPServer(trans, config.NetAddr.Endpoint)
+	case transport.UDS:
+		return transport.NewUDSServer(trans, config.NetAddr.Endpoint, config.SocketPermissions, config.SocketBufferSize)
 	}
 
 	return nil, fmt.Errorf("unsupported transport %q", string(config.NetAddr.Transport))
 }
 
 // Start starts a UDP server that can process StatsD messages.
-func (r *statsdReceiver) Start(ctx context.Context, _ component.Host) error {
+func (r *statsdReceiver) Start(ctx context.Context, host component.Host) error {
 	ctx, r.cancel = context.WithCancel(ctx)
 	server, err := buildTransportServer(*r.config)
 	if err != nil {
@@ -106,7 +112,10 @@ func (r *statsdReceiver) Start(ctx context.Context, _ component.Host) error {
 		r.config.EnableMetricType,
 		r.config.EnableSimpleTags,
 		r.config.IsMonotonicCounter,
+		r.config.EnableIPOnlyAggregation,
+		r.config.IgnoreHost,
 		r.config.TimerHistogramMapping,
+		r.config.CounterType,
 	)
 	if err != nil {
 		return err
@@ -114,7 +123,7 @@ func (r *statsdReceiver) Start(ctx context.Context, _ component.Host) error {
 	go func() {
 		if err := r.server.ListenAndServe(r.nextConsumer, r.reporter, transferChan); err != nil {
 			if !errors.Is(err, net.ErrClosed) {
-				r.settings.TelemetrySettings.ReportStatus(component.NewFatalErrorEvent(err))
+				componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(err))
 			}
 		}
 	}()
@@ -134,12 +143,21 @@ func (r *statsdReceiver) Start(ctx context.Context, _ component.Host) error {
 					}
 					r.obsrecv.EndMetricsOp(flushCtx, metadata.Type.String(), numPoints, err)
 				}
+				// Report remainders so counts below 100 are not held until the next 100th line or lost on shutdown.
+				if failCnt > 0 {
+					r.reporter.RecordParseFailure(failCnt)
+					failCnt = 0
+				}
+				if successCnt > 0 {
+					r.reporter.RecordParseSuccess(successCnt)
+					successCnt = 0
+				}
 			case metric := <-transferChan:
 				err := r.parser.Aggregate(metric.Raw, metric.Addr)
 				if err != nil {
 					failCnt++
 					if failCnt%100 == 0 {
-						r.reporter.RecordParseFailure()
+						r.reporter.RecordParseFailure(failCnt)
 						failCnt = 0
 					}
 					r.reporter.OnDebugf("Error aggregating pmetric", zap.Error(err))
@@ -171,6 +189,6 @@ func (r *statsdReceiver) Shutdown(context.Context) error {
 	return err
 }
 
-func (r *statsdReceiver) Flush(ctx context.Context, metrics pmetric.Metrics, nextConsumer consumer.Metrics) error {
+func (*statsdReceiver) Flush(ctx context.Context, metrics pmetric.Metrics, nextConsumer consumer.Metrics) error {
 	return nextConsumer.ConsumeMetrics(ctx, metrics)
 }

@@ -4,12 +4,11 @@
 package metrics
 
 import (
-	"fmt"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/aggregateutil"
@@ -34,7 +33,7 @@ func Test_aggregateOnAttributes(t *testing.T) {
 			t:          aggregateutil.Sum,
 			attributes: attr,
 			want:       nil,
-			wantErr:    fmt.Errorf("aggregate_on_attributes does not support aggregating Summary metrics"),
+			wantErr:    errors.New("aggregate_on_attributes does not support aggregating Summary metrics"),
 		},
 		{
 			name:  "non-matching attribute",
@@ -316,9 +315,11 @@ func Test_aggregateOnAttributes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			evaluate, err := AggregateOnAttributes(tt.t, tt.attributes)
-			require.Nil(t, err)
+			require.NoError(t, err)
 
-			_, err = evaluate(nil, ottlmetric.NewTransformContext(tt.input, pmetric.NewMetricSlice(), pcommon.NewInstrumentationScope(), pcommon.NewResource(), pmetric.NewScopeMetrics(), pmetric.NewResourceMetrics()))
+			tCtx := ottlmetric.NewTransformContext(pmetric.NewResourceMetrics(), pmetric.NewScopeMetrics(), tt.input)
+			_, err = evaluate(nil, tCtx)
+			tCtx.Close()
 			assert.Equal(t, tt.wantErr, err)
 
 			actualMetric := pmetric.NewMetricSlice()
@@ -336,7 +337,7 @@ func Test_aggregateOnAttributes(t *testing.T) {
 				sl2 := actualMetrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
 				actualMetric.CopyTo(sl2)
 
-				require.Nil(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreMetricDataPointsOrder()))
+				require.NoError(t, pmetrictest.CompareMetrics(expectedMetrics, actualMetrics, pmetrictest.IgnoreMetricDataPointsOrder()))
 			}
 		})
 	}
@@ -463,4 +464,23 @@ func getTestExponentialHistogramMetricMultiple() pmetric.Metric {
 	input2.SetSum(12.66)
 
 	return metricInput
+}
+
+func BenchmarkAggregateOnAttributes(b *testing.B) {
+	expr, err := AggregateOnAttributes(aggregateutil.Sum, ottl.NewTestingOptional[[]string]([]string{"key1"}))
+	if err != nil {
+		b.Fatal(err)
+	}
+	template := getTestSumMetricMultipleAttributes()
+	metric := pmetric.NewMetric()
+	transformContext := ottlmetric.NewTransformContext(pmetric.NewResourceMetrics(), pmetric.NewScopeMetrics(), metric)
+	b.Cleanup(transformContext.Close)
+	b.ReportAllocs()
+	for b.Loop() {
+		template.CopyTo(metric)
+		_, err = expr(b.Context(), transformContext)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }

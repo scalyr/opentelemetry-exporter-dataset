@@ -8,6 +8,7 @@
 package kubelet
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,9 +30,11 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/k8sconfig"
 )
 
-const certPath = "./testdata/testcert.crt"
-const keyFile = "./testdata/testkey.key"
-const errSignedByUnknownCA = "tls: failed to verify certificate: x509: certificate signed by unknown authority"
+const (
+	certPath             = "./testdata/testcert.crt"
+	keyFile              = "./testdata/testkey.key"
+	errSignedByUnknownCA = "tls: failed to verify certificate: x509: certificate signed by unknown authority"
+)
 
 func TestClient(t *testing.T) {
 	tr := &fakeRoundTripper{}
@@ -45,9 +49,9 @@ func TestClient(t *testing.T) {
 	require.Equal(t, "hello", string(resp))
 	require.True(t, tr.closed)
 	require.Equal(t, baseURL+"/foo", tr.url)
-	require.Equal(t, 1, len(tr.header))
+	require.Len(t, tr.header, 1)
 	require.Equal(t, "application/json", tr.header["Content-Type"][0])
-	require.Equal(t, "GET", tr.method)
+	require.Equal(t, http.MethodGet, tr.method)
 }
 
 func TestNewTLSClientProvider(t *testing.T) {
@@ -66,7 +70,7 @@ func TestNewTLSClientProvider(t *testing.T) {
 	require.NoError(t, err)
 	c := client.(*clientImpl)
 	tcc := c.httpClient.Transport.(*http.Transport).TLSClientConfig
-	require.Equal(t, 1, len(tcc.Certificates))
+	require.Len(t, tcc.Certificates, 1)
 	require.NotNil(t, tcc.RootCAs)
 }
 
@@ -105,9 +109,9 @@ func TestDefaultTLSClient(t *testing.T) {
 func TestSvcAcctClient(t *testing.T) {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		// Check if call is authenticated using token from test file
-		require.Equal(t, req.Header.Get("Authorization"), "Bearer s3cr3t")
+		assert.Equal(t, "Bearer s3cr3t", req.Header.Get("Authorization"))
 		_, err := rw.Write([]byte(`OK`))
-		require.NoError(t, err)
+		assert.NoError(t, err)
 	}))
 	cert, err := tls.LoadX509KeyPair(certPath, keyFile)
 	require.NoError(t, err)
@@ -116,11 +120,45 @@ func TestSvcAcctClient(t *testing.T) {
 	defer server.Close()
 
 	p := &saClientProvider{
-		endpoint:           server.Listener.Addr().String(),
-		caCertPath:         certPath,
-		tokenPath:          "./testdata/token",
-		insecureSkipVerify: false,
-		logger:             zap.NewNop(),
+		endpoint:   server.Listener.Addr().String(),
+		caCertPath: certPath,
+		tokenPath:  "./testdata/token",
+		cfg: &ClientConfig{
+			InsecureSkipVerify: false,
+		},
+		logger: zap.NewNop(),
+	}
+	client, err := p.BuildClient()
+	require.NoError(t, err)
+	resp, err := client.Get("/")
+	require.NoError(t, err)
+	require.Equal(t, []byte(`OK`), resp)
+}
+
+func TestSAClientCustomCA(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		// Check if call is authenticated using token from test file
+		assert.Equal(t, "Bearer s3cr3t", req.Header.Get("Authorization"))
+		_, err := rw.Write([]byte(`OK`))
+		assert.NoError(t, err)
+	}))
+	cert, err := tls.LoadX509KeyPair(certPath, keyFile)
+	require.NoError(t, err)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	server.StartTLS()
+	defer server.Close()
+
+	p := &saClientProvider{
+		endpoint:   server.Listener.Addr().String(),
+		caCertPath: certPath,
+		tokenPath:  "./testdata/token",
+		cfg: &ClientConfig{
+			InsecureSkipVerify: false,
+			Config: configtls.Config{
+				CAFile: certPath,
+			},
+		},
+		logger: zap.NewNop(),
 	}
 	client, err := p.BuildClient()
 	require.NoError(t, err)
@@ -140,11 +178,13 @@ func TestSAClientBadTLS(t *testing.T) {
 	defer server.Close()
 
 	p := &saClientProvider{
-		endpoint:           server.Listener.Addr().String(),
-		caCertPath:         "./testdata/mismatch.crt",
-		tokenPath:          "./testdata/token",
-		insecureSkipVerify: false,
-		logger:             zap.NewNop(),
+		endpoint:   server.Listener.Addr().String(),
+		caCertPath: "./testdata/mismatch.crt",
+		tokenPath:  "./testdata/token",
+		cfg: &ClientConfig{
+			InsecureSkipVerify: false,
+		},
+		logger: zap.NewNop(),
 	}
 	client, err := p.BuildClient()
 	require.NoError(t, err)
@@ -174,11 +214,11 @@ func TestNewKubeConfigClient(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 				// Check if call is authenticated using provided kubeconfig
-				require.Equal(t, req.Header.Get("Authorization"), "Bearer my-token")
-				require.Equal(t, "/api/v1/nodes/nodename/proxy/", req.URL.EscapedPath())
+				assert.Equal(t, "Bearer my-token", req.Header.Get("Authorization"))
+				assert.Equal(t, "/api/v1/nodes/nodename/proxy/", req.URL.EscapedPath())
 				// Send response to be tested
 				_, err := rw.Write([]byte(`OK`))
-				require.NoError(t, err)
+				assert.NoError(t, err)
 			}))
 			server.StartTLS()
 			defer server.Close()
@@ -292,6 +332,7 @@ func TestSABadCertPath(t *testing.T) {
 	p := &saClientProvider{
 		endpoint:   "foo",
 		caCertPath: "bar",
+		cfg:        &ClientConfig{},
 		tokenPath:  "baz",
 		logger:     zap.NewNop(),
 	}
@@ -303,6 +344,7 @@ func TestSABadTokenPath(t *testing.T) {
 	p := &saClientProvider{
 		endpoint:   "foo",
 		caCertPath: certPath,
+		cfg:        &ClientConfig{},
 		tokenPath:  "bar",
 		logger:     zap.NewNop(),
 	}
@@ -321,12 +363,13 @@ func TestBuildReq(t *testing.T) {
 	p := &saClientProvider{
 		endpoint:   "localhost:9876",
 		caCertPath: certPath,
+		cfg:        &ClientConfig{},
 		tokenPath:  "./testdata/token",
 		logger:     zap.NewNop(),
 	}
 	cl, err := p.BuildClient()
 	require.NoError(t, err)
-	req, err := cl.(*clientImpl).buildReq("/foo")
+	req, err := cl.(*clientImpl).buildReq(t.Context(), "/foo")
 	require.NoError(t, err)
 	require.NotNil(t, req)
 }
@@ -335,13 +378,14 @@ func TestBuildBadReq(t *testing.T) {
 	p := &saClientProvider{
 		endpoint:   "[]localhost:9876",
 		caCertPath: certPath,
+		cfg:        &ClientConfig{},
 		tokenPath:  "./testdata/token",
 		logger:     zap.NewNop(),
 	}
 	cl, err := p.BuildClient()
 	require.NoError(t, err)
 	require.NoError(t, err)
-	_, err = cl.(*clientImpl).buildReq("")
+	_, err = cl.(*clientImpl).buildReq(t.Context(), "")
 	require.Error(t, err)
 }
 
@@ -455,7 +499,7 @@ var _ io.Reader = (*failingReader)(nil)
 
 type failingReader struct{}
 
-func (f *failingReader) Read([]byte) (n int, err error) {
+func (*failingReader) Read([]byte) (n int, err error) {
 	return 0, errors.New("")
 }
 
@@ -468,4 +512,48 @@ type fakeReadCloser struct {
 
 func (f *fakeReadCloser) Close() error {
 	return f.onClose()
+}
+
+func TestGetWithContextCanceled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client := &clientImpl{
+		baseURL:    server.URL,
+		httpClient: http.Client{},
+		logger:     zap.NewNop(),
+	}
+	_, err := client.GetWithContext(ctx, "/foo")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestGetWithContextDeadlineInterruptsStalledRequest(t *testing.T) {
+	released := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		// Simulate a kubelet that accepts the connection and never answers until the client goes away.
+		<-r.Context().Done()
+		close(released)
+	}))
+	defer server.Close()
+
+	client := &clientImpl{
+		baseURL:    server.URL,
+		httpClient: http.Client{},
+		logger:     zap.NewNop(),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := client.GetWithContext(ctx, "/pods")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 5*time.Second)
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server handler was not released after client cancellation")
+	}
 }

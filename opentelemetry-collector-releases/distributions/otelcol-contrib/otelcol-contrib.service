@@ -5,11 +5,21 @@ After=network.target
 [Service]
 EnvironmentFile=/etc/otelcol-contrib/otelcol-contrib.conf
 ExecStart=/usr/bin/otelcol-contrib $OTELCOL_OPTIONS
+ExecReload=/bin/kill -HUP $MAINPID
 KillMode=mixed
 Restart=on-failure
 Type=simple
 User=otelcol-contrib
 Group=otelcol-contrib
+
+NoNewPrivileges=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectHostname=true
 
 [Install]
 WantedBy=multi-user.target

@@ -4,199 +4,166 @@
 package kafkareceiver
 
 import (
-	"context"
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
-	"go.opentelemetry.io/collector/pdata/plog"
-	"go.opentelemetry.io/collector/pdata/pmetric"
-	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"go.uber.org/zap"
+	"go.opentelemetry.io/collector/receiver/xreceiver"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/kafka/configkafka"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kafkareceiver/internal/metadata"
 )
+
+func encodingFromReceiver(tb testing.TB, r any, section string) string {
+	tb.Helper()
+
+	if rc, ok := r.(*franzConsumer); ok {
+		switch section {
+		case "Traces":
+			return rc.config.Traces.Encoding
+		case "Metrics":
+			return rc.config.Metrics.Encoding
+		case "Logs":
+			return rc.config.Logs.Encoding
+		case "Profiles":
+			return rc.config.Profiles.Encoding
+		}
+	}
+
+	tb.Fatalf("unsupported receiver type %T or section %q", r, section)
+	return ""
+}
 
 func TestCreateDefaultConfig(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
 	assert.NotNil(t, cfg, "failed to create default config")
 	assert.NoError(t, componenttest.CheckConfigStruct(cfg))
-	assert.Equal(t, []string{defaultBroker}, cfg.Brokers)
-	assert.Equal(t, defaultGroupID, cfg.GroupID)
-	assert.Equal(t, defaultClientID, cfg.ClientID)
-	assert.Equal(t, defaultInitialOffset, cfg.InitialOffset)
-	assert.Equal(t, defaultSessionTimeout, cfg.SessionTimeout)
-	assert.Equal(t, defaultHeartbeatInterval, cfg.HeartbeatInterval)
+	assert.Equal(t, configkafka.NewDefaultClientConfig(), cfg.ClientConfig)
+	assert.Equal(t, configkafka.NewDefaultConsumerConfig(), cfg.ConsumerConfig)
 }
 
-func TestCreateTracesReceiver(t *testing.T) {
+func TestCreateTraces(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Brokers = []string{"invalid:9092"}
-	cfg.ProtocolVersion = "2.0.0"
-	f := kafkaReceiverFactory{tracesUnmarshalers: defaultTracesUnmarshalers()}
-	r, err := f.createTracesReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
+	cfg.ClientConfig.Brokers = []string{"localhost:9092"}
+	cfg.ClientConfig.ProtocolVersion = "2.0.0"
+	r, err := createTracesReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 	require.NoError(t, err)
-	// no available broker
-	require.Error(t, r.Start(context.Background(), componenttest.NewNopHost()))
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+	assert.NoError(t, r.Shutdown(t.Context()))
 }
 
 func TestWithTracesUnmarshalers(t *testing.T) {
-	unmarshaler := &customTracesUnmarshaler{}
-	f := NewFactory(withTracesUnmarshalers(unmarshaler))
-	cfg := createDefaultConfig().(*Config)
-	// disable contacting broker
-	cfg.Metadata.Full = false
-	cfg.ProtocolVersion = "2.0.0"
+	f := NewFactory()
 
 	t.Run("custom_encoding", func(t *testing.T) {
-		cfg.Encoding = unmarshaler.Encoding()
-		receiver, err := f.CreateTracesReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-		tracesConsumer, ok := receiver.(*kafkaTracesConsumer)
-		require.True(t, ok)
-		require.Equal(t, defaultTracesTopic, tracesConsumer.config.Topic)
+		cfg := createDefaultConfig().(*Config)
+		cfg.Traces.Encoding = "custom"
+		receiver, err := f.CreateTraces(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 		require.NoError(t, err)
 		require.NotNil(t, receiver)
+		assert.Equal(t, "custom", encodingFromReceiver(t, receiver, "Traces"))
 	})
+
 	t.Run("default_encoding", func(t *testing.T) {
-		cfg.Encoding = defaultEncoding
-		receiver, err := f.CreateTracesReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-		tracesConsumer, ok := receiver.(*kafkaTracesConsumer)
-		require.True(t, ok)
-		require.Equal(t, defaultTracesTopic, tracesConsumer.config.Topic)
+		cfg := createDefaultConfig()
+		receiver, err := f.CreateTraces(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 		require.NoError(t, err)
-		assert.NotNil(t, receiver)
+		require.NotNil(t, receiver)
+		assert.Equal(t, defaultTracesEncoding, encodingFromReceiver(t, receiver, "Traces"))
 	})
 }
 
-func TestCreateMetricsReceiver(t *testing.T) {
+func TestCreateMetrics(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Brokers = []string{"invalid:9092"}
-	cfg.ProtocolVersion = "2.0.0"
-	f := kafkaReceiverFactory{metricsUnmarshalers: defaultMetricsUnmarshalers()}
-	r, err := f.createMetricsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
+	cfg.ClientConfig.Brokers = []string{"localhost:9092"}
+	cfg.ClientConfig.ProtocolVersion = "2.0.0"
+	r, err := createMetricsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 	require.NoError(t, err)
-	// no available broker
-	require.Error(t, r.Start(context.Background(), componenttest.NewNopHost()))
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+	assert.NoError(t, r.Shutdown(t.Context()))
 }
 
 func TestWithMetricsUnmarshalers(t *testing.T) {
-	unmarshaler := &customMetricsUnmarshaler{}
-	f := NewFactory(withMetricsUnmarshalers(unmarshaler))
-	cfg := createDefaultConfig().(*Config)
-	// disable contacting broker
-	cfg.Metadata.Full = false
-	cfg.ProtocolVersion = "2.0.0"
+	f := NewFactory()
 
 	t.Run("custom_encoding", func(t *testing.T) {
-		cfg.Encoding = unmarshaler.Encoding()
-		receiver, err := f.CreateMetricsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-		metricsConsumer, ok := receiver.(*kafkaMetricsConsumer)
-		require.True(t, ok)
-		require.Equal(t, defaultMetricsTopic, metricsConsumer.config.Topic)
+		cfg := createDefaultConfig().(*Config)
+		cfg.Metrics.Encoding = "custom"
+		receiver, err := f.CreateMetrics(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 		require.NoError(t, err)
 		require.NotNil(t, receiver)
+		assert.Equal(t, "custom", encodingFromReceiver(t, receiver, "Metrics"))
 	})
+
 	t.Run("default_encoding", func(t *testing.T) {
-		cfg.Encoding = defaultEncoding
-		receiver, err := f.CreateMetricsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-		metricsConsumer, ok := receiver.(*kafkaMetricsConsumer)
-		require.True(t, ok)
-		require.Equal(t, defaultMetricsTopic, metricsConsumer.config.Topic)
+		cfg := createDefaultConfig()
+		receiver, err := f.CreateMetrics(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 		require.NoError(t, err)
-		assert.NotNil(t, receiver)
+		require.NotNil(t, receiver)
+		assert.Equal(t, defaultMetricsEncoding, encodingFromReceiver(t, receiver, "Metrics"))
 	})
 }
 
-func TestCreateLogsReceiver(t *testing.T) {
+func TestCreateLogs(t *testing.T) {
 	cfg := createDefaultConfig().(*Config)
-	cfg.Brokers = []string{"invalid:9092"}
-	cfg.ProtocolVersion = "2.0.0"
-	f := kafkaReceiverFactory{logsUnmarshalers: defaultLogsUnmarshalers("Test Version", zap.NewNop())}
-	r, err := f.createLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
+	cfg.ClientConfig.Brokers = []string{"localhost:9092"}
+	cfg.ClientConfig.ProtocolVersion = "2.0.0"
+	r, err := createLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 	require.NoError(t, err)
-	// no available broker
-	require.Error(t, r.Start(context.Background(), componenttest.NewNopHost()))
-}
-
-func TestGetLogsUnmarshaler_encoding_text_error(t *testing.T) {
-	tests := []struct {
-		name     string
-		encoding string
-	}{
-		{
-			name:     "text encoding has typo",
-			encoding: "text_uft-8",
-		},
-		{
-			name:     "text encoding is a random string",
-			encoding: "text_vnbqgoba156",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			_, err := getLogsUnmarshaler(test.encoding, defaultLogsUnmarshalers("Test Version", zap.NewNop()))
-			assert.ErrorContains(t, err, fmt.Sprintf("unsupported encoding '%v'", test.encoding[5:]))
-		})
-	}
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+	assert.NoError(t, r.Shutdown(t.Context()))
 }
 
 func TestWithLogsUnmarshalers(t *testing.T) {
-	unmarshaler := &customLogsUnmarshaler{}
-	f := NewFactory(withLogsUnmarshalers(unmarshaler))
-	cfg := createDefaultConfig().(*Config)
-	// disable contacting broker
-	cfg.Metadata.Full = false
-	cfg.ProtocolVersion = "2.0.0"
+	f := NewFactory()
 
 	t.Run("custom_encoding", func(t *testing.T) {
-		cfg.Encoding = unmarshaler.Encoding()
-		receiver, err := f.CreateLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-		logsConsumer, ok := receiver.(*kafkaLogsConsumer)
-		require.True(t, ok)
-		require.Equal(t, defaultLogsTopic, logsConsumer.config.Topic)
+		cfg := createDefaultConfig().(*Config)
+		cfg.Logs.Encoding = "custom"
+		receiver, err := f.CreateLogs(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 		require.NoError(t, err)
 		require.NotNil(t, receiver)
+		assert.Equal(t, "custom", encodingFromReceiver(t, receiver, "Logs"))
 	})
+
 	t.Run("default_encoding", func(t *testing.T) {
-		cfg.Encoding = defaultEncoding
-		receiver, err := f.CreateLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, nil)
-		logsConsumer, ok := receiver.(*kafkaLogsConsumer)
-		require.True(t, ok)
-		require.Equal(t, defaultLogsTopic, logsConsumer.config.Topic)
+		cfg := createDefaultConfig()
+		receiver, err := f.CreateLogs(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
 		require.NoError(t, err)
-		assert.NotNil(t, receiver)
+		require.NotNil(t, receiver)
+		assert.Equal(t, defaultLogsEncoding, encodingFromReceiver(t, receiver, "Logs"))
 	})
 }
 
-type customTracesUnmarshaler struct{}
-
-type customMetricsUnmarshaler struct{}
-
-type customLogsUnmarshaler struct{}
-
-var _ TracesUnmarshaler = (*customTracesUnmarshaler)(nil)
-
-func (c customTracesUnmarshaler) Unmarshal([]byte) (ptrace.Traces, error) {
-	panic("implement me")
+func TestCreateProfiles(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.ClientConfig.Brokers = []string{"localhost:9092"}
+	cfg.ClientConfig.ProtocolVersion = "2.0.0"
+	r, err := createProfilesReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
+	assert.NoError(t, r.Shutdown(t.Context()))
 }
 
-func (c customTracesUnmarshaler) Encoding() string {
-	return "custom"
-}
+func TestWithProfilesUnmarshalers(t *testing.T) {
+	f := NewFactory()
 
-func (c customMetricsUnmarshaler) Unmarshal([]byte) (pmetric.Metrics, error) {
-	panic("implement me")
-}
+	t.Run("custom_encoding", func(t *testing.T) {
+		cfg := createDefaultConfig().(*Config)
+		cfg.Profiles.Encoding = "custom"
+		receiver, err := f.(xreceiver.Factory).CreateProfiles(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
+		require.NoError(t, err)
+		require.NotNil(t, receiver)
+		assert.Equal(t, "custom", encodingFromReceiver(t, receiver, "Profiles"))
+	})
 
-func (c customMetricsUnmarshaler) Encoding() string {
-	return "custom"
-}
-
-func (c customLogsUnmarshaler) Unmarshal([]byte) (plog.Logs, error) {
-	panic("implement me")
-}
-
-func (c customLogsUnmarshaler) Encoding() string {
-	return "custom"
+	t.Run("default_encoding", func(t *testing.T) {
+		cfg := createDefaultConfig()
+		receiver, err := f.(xreceiver.Factory).CreateProfiles(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, nil)
+		require.NoError(t, err)
+		require.NotNil(t, receiver)
+		assert.Equal(t, defaultProfilesEncoding, encodingFromReceiver(t, receiver, "Profiles"))
+	})
 }

@@ -9,7 +9,7 @@ import (
 	"regexp"
 	"strings"
 
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	conventions "go.opentelemetry.io/otel/semconv/v1.45.0"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	stats "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
@@ -20,28 +20,28 @@ import (
 type MetadataLabel string
 
 // Values for MetadataLabel enum.
-const (
-	MetadataLabelContainerID MetadataLabel = conventions.AttributeContainerID
-	MetadataLabelVolumeType  MetadataLabel = labelVolumeType
-)
+const MetadataLabelVolumeType MetadataLabel = labelVolumeType
 
-var supportedLabels = map[MetadataLabel]bool{
-	MetadataLabelContainerID: true,
-	MetadataLabelVolumeType:  true,
-}
+var (
+	MetadataLabelContainerID MetadataLabel = MetadataLabel(conventions.ContainerIDKey)
+	supportedLabels                        = map[MetadataLabel]bool{
+		MetadataLabelContainerID: true,
+		MetadataLabelVolumeType:  true,
+	}
+)
 
 // ValidateMetadataLabelsConfig validates that provided list of metadata labels is supported
 func ValidateMetadataLabelsConfig(labels []MetadataLabel) error {
 	labelsFound := map[MetadataLabel]bool{}
 	for _, label := range labels {
-		if _, supported := supportedLabels[label]; supported {
-			if _, duplicate := labelsFound[label]; duplicate {
-				return fmt.Errorf("duplicate metadata label: %q", label)
-			}
-			labelsFound[label] = true
-		} else {
+		_, supported := supportedLabels[label]
+		if !supported {
 			return fmt.Errorf("label %q is not supported", label)
 		}
+		if _, duplicate := labelsFound[label]; duplicate {
+			return fmt.Errorf("duplicate metadata label: %q", label)
+		}
+		labelsFound[label] = true
 	}
 	return nil
 }
@@ -52,7 +52,7 @@ type Metadata struct {
 	DetailedPVCResourceSetter func(rb *metadata.ResourceBuilder, volCacheID, volumeClaim, namespace string) error
 	podResources              map[string]resources
 	containerResources        map[string]resources
-	nodeCapacity              NodeCapacity
+	nodeInfo                  NodeInfo
 }
 
 type resources struct {
@@ -62,7 +62,7 @@ type resources struct {
 	memoryLimit   int64
 }
 
-type NodeCapacity struct {
+type NodeInfo struct {
 	Name string
 	// node's CPU capacity in cores
 	CPUCapacity float64
@@ -83,19 +83,21 @@ func getContainerResources(r *v1.ResourceRequirements) resources {
 	}
 }
 
-func NewMetadata(labels []MetadataLabel, podsMetadata *v1.PodList, nodeCap NodeCapacity,
-	detailedPVCResourceSetter func(rb *metadata.ResourceBuilder, volCacheID, volumeClaim, namespace string) error) Metadata {
+func NewMetadata(labels []MetadataLabel, podsMetadata *v1.PodList, nodeInfo NodeInfo,
+	detailedPVCResourceSetter func(rb *metadata.ResourceBuilder, volCacheID, volumeClaim, namespace string) error,
+) Metadata {
 	m := Metadata{
 		Labels:                    getLabelsMap(labels),
 		PodsMetadata:              podsMetadata,
 		DetailedPVCResourceSetter: detailedPVCResourceSetter,
 		podResources:              make(map[string]resources),
 		containerResources:        make(map[string]resources),
-		nodeCapacity:              nodeCap,
+		nodeInfo:                  nodeInfo,
 	}
 
 	if podsMetadata != nil {
-		for _, pod := range podsMetadata.Items {
+		for i := range podsMetadata.Items {
+			pod := &podsMetadata.Items[i]
 			var podResource resources
 			allContainersCPULimitsDefined := true
 			allContainersCPURequestsDefined := true
@@ -154,7 +156,8 @@ func getLabelsMap(metadataLabels []MetadataLabel) map[MetadataLabel]bool {
 
 // getExtraResources gets extra resources based on provided metadata label.
 func (m *Metadata) setExtraResources(rb *metadata.ResourceBuilder, podRef stats.PodReference,
-	extraMetadataLabel MetadataLabel, extraMetadataFrom string) error {
+	extraMetadataLabel MetadataLabel, extraMetadataFrom string,
+) error {
 	// Ensure MetadataLabel exists before proceeding.
 	if !m.Labels[extraMetadataLabel] || len(m.Labels) == 0 {
 		return nil
@@ -195,19 +198,21 @@ func (m *Metadata) setExtraResources(rb *metadata.ResourceBuilder, podRef stats.
 // getContainerID retrieves container id from metadata for given pod UID and container name,
 // returns an error if no container found in the metadata that matches the requirements
 // or if the apiServer returned a newly created container with empty containerID.
-func (m *Metadata) getContainerID(podUID string, containerName string) (string, error) {
+func (m *Metadata) getContainerID(podUID, containerName string) (string, error) {
 	uid := types.UID(podUID)
-	for _, pod := range m.PodsMetadata.Items {
+	for i := range m.PodsMetadata.Items {
+		pod := &m.PodsMetadata.Items[i]
 		if pod.UID == uid {
-			for _, containerStatus := range append(pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses...) {
+			containerStatuses := append(pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses...) //nolint:gocritic // appendAssign: append result not assigned to the same slice
+			for j := range containerStatuses {
+				containerStatus := &containerStatuses[j]
 				if containerName == containerStatus.Name {
-					if len(strings.TrimSpace(containerStatus.ContainerID)) == 0 {
+					if strings.TrimSpace(containerStatus.ContainerID) == "" {
 						return "", fmt.Errorf("pod %q with container %q has an empty containerID", podUID, containerName)
 					}
 					return stripContainerID(containerStatus.ContainerID), nil
 				}
 			}
-
 		}
 	}
 
@@ -221,10 +226,12 @@ func stripContainerID(id string) string {
 	return containerSchemeRegexp.ReplaceAllString(id, "")
 }
 
-func (m *Metadata) getPodVolume(podUID string, volumeName string) (v1.Volume, error) {
-	for _, pod := range m.PodsMetadata.Items {
+func (m *Metadata) getPodVolume(podUID, volumeName string) (*v1.Volume, error) {
+	for i := range m.PodsMetadata.Items {
+		pod := &m.PodsMetadata.Items[i]
 		if pod.UID == types.UID(podUID) {
-			for _, volume := range pod.Spec.Volumes {
+			for j := range pod.Spec.Volumes {
+				volume := &pod.Spec.Volumes[j]
 				if volumeName == volume.Name {
 					return volume, nil
 				}
@@ -232,5 +239,5 @@ func (m *Metadata) getPodVolume(podUID string, volumeName string) (v1.Volume, er
 		}
 	}
 
-	return v1.Volume{}, fmt.Errorf("pod %q with volume %q not found in the fetched metadata", podUID, volumeName)
+	return nil, fmt.Errorf("pod %q with volume %q not found in the fetched metadata", podUID, volumeName)
 }

@@ -9,6 +9,9 @@ clickhouse/full:
   logs_table_name: otel_logs
   traces_table_name: otel_traces
   timeout: 5s
+  tls:
+    cert_file: client.crt
+    key_file: client.key
   retry_on_failure:
     enabled: true
     initial_interval: 5s
@@ -17,6 +20,27 @@ clickhouse/full:
   sending_queue:
     queue_size: 100
     storage: file_storage/clickhouse
+  metrics_tables:
+    gauge: 
+      name: "otel_metrics_custom_gauge"
+    sum: 
+      name: "otel_metrics_custom_sum"
+    summary: 
+      name: "otel_metrics_custom_summary"
+    histogram: 
+      name: "otel_metrics_custom_histogram"
+    exponential_histogram: 
+      name: "otel_metrics_custom_exp_histogram"
+clickhouse/batch:
+  endpoint: clickhouse://127.0.0.1:9000
+  sending_queue:
+    batch:
+      min_size: 5000
+      max_size: 10000
+      flush_timeout: 5s
+clickhouse/json:
+  endpoint: clickhouse://127.0.0.1:9000
+  json: true
 clickhouse/invalid-endpoint:
   endpoint: 127.0.0.1:9000
 
@@ -34,4 +58,19 @@ clickhouse/table-engine-full:
 clickhouse/table-engine-params-only:
   endpoint: clickhouse://127.0.0.1:9000
   table_engine:
+    params: "whatever"
+clickhouse/database-engine-empty:
+  endpoint: clickhouse://127.0.0.1:9000
+clickhouse/database-engine-name-only:
+  endpoint: clickhouse://127.0.0.1:9000
+  database_engine:
+    name: Replicated
+clickhouse/database-engine-full:
+  endpoint: clickhouse://127.0.0.1:9000
+  database_engine:
+    name: Replicated
+    params: "'/clickhouse/databases/otel', '{shard}', '{replica}'"
+clickhouse/database-engine-params-only:
+  endpoint: clickhouse://127.0.0.1:9000
+  database_engine:
     params: "whatever"

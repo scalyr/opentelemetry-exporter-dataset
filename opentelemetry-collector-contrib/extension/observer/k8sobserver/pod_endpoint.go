@@ -5,6 +5,9 @@ package k8sobserver // import "github.com/open-telemetry/opentelemetry-collector
 
 import (
 	"fmt"
+	"net"
+	"strconv"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 
@@ -38,34 +41,58 @@ func convertPodToEndpoints(idNamespace string, pod *v1.Pod) []observer.Endpoint 
 	}}
 
 	// Map of running containers by name.
-	containerRunning := map[string]bool{}
+	runningContainers := map[string]runningContainer{}
 
-	for _, container := range pod.Status.ContainerStatuses {
+	for i := range pod.Status.ContainerStatuses {
+		container := &pod.Status.ContainerStatuses[i]
 		if container.State.Running != nil {
-			containerRunning[container.Name] = true
+			runningContainers[container.Name] = containerIDWithRuntime(container)
 		}
 	}
 
 	// Create endpoint for each named container port.
-	for _, container := range pod.Spec.Containers {
-		if !containerRunning[container.Name] {
+	for i := range pod.Spec.Containers {
+		container := &pod.Spec.Containers[i]
+		var rc runningContainer
+		var ok bool
+		if rc, ok = runningContainers[container.Name]; !ok {
 			continue
 		}
 
+		endpointID := observer.EndpointID(
+			fmt.Sprintf(
+				"%s/%s", podID, container.Name,
+			),
+		)
+		endpoints = append(endpoints, observer.Endpoint{
+			ID:     endpointID,
+			Target: podIP,
+			Details: &observer.PodContainer{
+				Name:        container.Name,
+				ContainerID: rc.ID,
+				Image:       container.Image,
+				Pod:         podDetails,
+			},
+		})
+
+		// Create endpoint for each named container port.
 		for _, port := range container.Ports {
-			endpointID := observer.EndpointID(
+			endpointID = observer.EndpointID(
 				fmt.Sprintf(
 					"%s/%s(%d)", podID, port.Name, port.ContainerPort,
 				),
 			)
 			endpoints = append(endpoints, observer.Endpoint{
 				ID:     endpointID,
-				Target: fmt.Sprintf("%s:%d", podIP, port.ContainerPort),
+				Target: net.JoinHostPort(podIP, strconv.Itoa(int(port.ContainerPort))),
 				Details: &observer.Port{
-					Pod:       podDetails,
-					Name:      port.Name,
-					Port:      uint16(port.ContainerPort),
-					Transport: getTransport(port.Protocol),
+					Pod:            podDetails,
+					Name:           port.Name,
+					Port:           uint16(port.ContainerPort),
+					Transport:      getTransport(port.Protocol),
+					ContainerName:  container.Name,
+					ContainerID:    rc.ID,
+					ContainerImage: container.Image,
 				},
 			})
 		}
@@ -82,4 +109,21 @@ func getTransport(protocol v1.Protocol) observer.Transport {
 		return observer.ProtocolUDP
 	}
 	return observer.ProtocolUnknown
+}
+
+// containerIDWithRuntime parses the container ID to get the actual ID string
+func containerIDWithRuntime(c *v1.ContainerStatus) runningContainer {
+	cID := c.ContainerID
+	if cID != "" {
+		parts := strings.Split(cID, "://")
+		if len(parts) == 2 {
+			return runningContainer{parts[1], parts[0]}
+		}
+	}
+	return runningContainer{}
+}
+
+type runningContainer struct {
+	ID      string
+	Runtime string
 }

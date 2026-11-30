@@ -9,11 +9,14 @@ The `windows_eventlog_input` operator reads logs from the windows event log API.
 | `id`            | `windows_eventlog_input` | A unique identifier for the operator. |
 | `output`        | Next in pipeline         | The connected operator(s) that will receive all outbound entries. |
 | `channel`       | required                 | The windows event log channel to monitor. |
+| `ignore_channel_errors`       | false                 | If true, Prevents shutdown of collector while encountering errors while opening event log channels and warn instead |
 | `max_reads`     | 100                      | The maximum number of bodies read into memory, before beginning a new batch. |
 | `start_at`      | `end`                    | On first startup, where to start reading logs from the API. Options are `beginning` or `end`. |
 | `poll_interval` | 1s                       | The interval at which the channel is checked for new log entries. This check begins again after all new bodies have been read. |
-| `attributes`    | {}                       | A map of `key: value` pairs to add to the entry's attributes. |
-| `resource`      | {}                       | A map of `key: value` pairs to add to the entry's resource. |
+| `raw` | false | If false, the body of emitted log records will contain a structured representation of the event. Otherwise, the body will be the original XML string. |
+| `suppress_rendering_info` | false | If false, [additional syscalls](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtformatmessage#remarks) may be made to retrieve detailed information about the event. Otherwise, some unresolved values may be present in the event. |
+| `attributes`    | {}                       | A map of `key: value` pairs to add to the entry's attributes. Keys must be strings, values must be strings or [expressions](../types/expression.md) that evaluate to a string. |
+| `resource`      | {}                       | A map of `key: value` pairs to add to the entry's resource. Keys must be strings, values must be strings or [expressions](../types/expression.md) that evaluate to a string. |
 
 ### Example Configurations
 

@@ -85,14 +85,13 @@ func (c *nodeClient) refresh() {
 
 		failed := false
 
-	Loop:
 		for _, condition := range node.conditions {
 			if _, ok := failedNodeConditions[condition.Type]; ok {
 				// match the failedNodeConditions type we care about
 				if condition.Status != v1.ConditionFalse {
 					// if this is not false, i.e. true or unknown
 					failed = true
-					break Loop
+					break
 				}
 			}
 		}
@@ -154,12 +153,11 @@ func transformFuncNode(obj any) (any, error) {
 }
 
 func createNodeListWatch(client kubernetes.Interface) cache.ListerWatcher {
-	ctx := context.Background()
 	return &cache.ListWatch{
-		ListFunc: func(opts metav1.ListOptions) (runtime.Object, error) {
+		ListWithContextFunc: func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 			return client.CoreV1().Nodes().List(ctx, opts)
 		},
-		WatchFunc: func(opts metav1.ListOptions) (watch.Interface, error) {
+		WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 			return client.CoreV1().Nodes().Watch(ctx, opts)
 		},
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 	"go.uber.org/zap"
@@ -20,12 +21,13 @@ import (
 )
 
 func TestScrape(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	setResourcePoolMemoryUsageAttrFeatureGate(t, false)
 	mockServer := mock.MockServer(t, false)
 	defer mockServer.Close()
 
 	cfg := &Config{
-		MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+		MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 		Endpoint:             mockServer.URL,
 		Username:             mock.MockUsername,
 		Password:             mock.MockPassword,
@@ -35,12 +37,26 @@ func TestScrape(t *testing.T) {
 }
 
 func TestScrapeConfigsEnabled(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mockServer := mock.MockServer(t, false)
 	defer mockServer.Close()
 
-	optConfigs := metadata.DefaultMetricsBuilderConfig()
-	setResourcePoolMemoryUsageAttrFeatureGate(t, true)
+	optConfigs := metadata.NewDefaultMetricsBuilderConfig()
+	optConfigs.Metrics.VcenterHostMemoryCapacity.Enabled = true
+	optConfigs.Metrics.VcenterHostMemoryGranted.Enabled = true
+	optConfigs.Metrics.VcenterHostMemoryActive.Enabled = true
+	optConfigs.Metrics.VcenterHostMemoryBallooned.Enabled = true
+	optConfigs.Metrics.VcenterVMMemoryGranted.Enabled = true
+	optConfigs.Metrics.VcenterVMNetworkBroadcastPacketRate.Enabled = true
+	optConfigs.Metrics.VcenterVMNetworkMulticastPacketRate.Enabled = true
+	optConfigs.Metrics.VcenterVMCPUTime.Enabled = true
+	optConfigs.Metrics.VcenterHostPowerStatus.Enabled = true
+	optConfigs.Metrics.VcenterHostConnectionStatus.Enabled = true
+	optConfigs.Metrics.VcenterHostUptime.Enabled = true
+	optConfigs.Metrics.VcenterHostAlarmCount.Enabled = true
+	optConfigs.Metrics.VcenterDatastoreMaintenanceStatus.Enabled = true
+	optConfigs.Metrics.VcenterDatastoreAlarmCount.Enabled = true
+	optConfigs.Metrics.VcenterVMPowerStatus.Enabled = true
 
 	cfg := &Config{
 		MetricsBuilderConfig: optConfigs,
@@ -53,29 +69,31 @@ func TestScrapeConfigsEnabled(t *testing.T) {
 }
 
 func TestScrape_TLS(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mockServer := mock.MockServer(t, true)
 	defer mockServer.Close()
 
+	setResourcePoolMemoryUsageAttrFeatureGate(t, false)
+
 	cfg := &Config{
-		MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+		MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 		Endpoint:             mockServer.URL,
 		Username:             mock.MockUsername,
 		Password:             mock.MockPassword,
 	}
 
-	cfg.Insecure = true
-	cfg.InsecureSkipVerify = true
+	cfg.ClientConfig.Insecure = true
+	cfg.ClientConfig.InsecureSkipVerify = true
 
 	testScrape(ctx, t, cfg, "expected.yaml")
 }
 
 func testScrape(ctx context.Context, t *testing.T, cfg *Config, fileName string) {
-	scraper := newVmwareVcenterScraper(zap.NewNop(), cfg, receivertest.NewNopSettings())
+	scraper := newVmwareVcenterScraper(zap.NewNop(), cfg, receivertest.NewNopSettings(metadata.Type))
 
 	metrics, err := scraper.scrape(ctx)
 	require.NoError(t, err)
-	require.NotEqual(t, metrics.MetricCount(), 0)
+	require.NotEqual(t, 0, metrics.MetricCount())
 
 	goldenPath := filepath.Join("testdata", "metrics", fileName)
 	expectedMetrics, err := golden.ReadMetrics(goldenPath)
@@ -91,16 +109,16 @@ func testScrape(ctx context.Context, t *testing.T, cfg *Config, fileName string)
 }
 
 func setResourcePoolMemoryUsageAttrFeatureGate(t *testing.T, val bool) {
-	wasEnabled := enableResourcePoolMemoryUsageAttr.IsEnabled()
+	wasEnabled := metadata.ReceiverVcenterResourcePoolMemoryUsageAttributeFeatureGate.IsEnabled()
 	err := featuregate.GlobalRegistry().Set(
-		enableResourcePoolMemoryUsageAttr.ID(),
+		metadata.ReceiverVcenterResourcePoolMemoryUsageAttributeFeatureGate.ID(),
 		val,
 	)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
 		err := featuregate.GlobalRegistry().Set(
-			enableResourcePoolMemoryUsageAttr.ID(),
+			metadata.ReceiverVcenterResourcePoolMemoryUsageAttributeFeatureGate.ID(),
 			wasEnabled,
 		)
 		require.NoError(t, err)
@@ -108,18 +126,18 @@ func setResourcePoolMemoryUsageAttrFeatureGate(t *testing.T, val bool) {
 }
 
 func TestScrape_NoClient(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	scraper := &vcenterMetricScraper{
 		client: nil,
 		config: &Config{
 			Endpoint: "http://vcsa.localnet",
 		},
-		mb:     metadata.NewMetricsBuilder(metadata.DefaultMetricsBuilderConfig(), receivertest.NewNopSettings()),
+		mb:     metadata.NewMetricsBuilder(metadata.NewDefaultMetricsBuilderConfig(), receivertest.NewNopSettings(metadata.Type)),
 		logger: zap.NewNop(),
 	}
 	metrics, err := scraper.scrape(ctx)
 	require.ErrorContains(t, err, "unable to connect to vSphere SDK")
-	require.Equal(t, metrics.MetricCount(), 0)
+	require.Equal(t, 0, metrics.MetricCount())
 	require.NoError(t, scraper.Shutdown(ctx))
 }
 
@@ -143,10 +161,10 @@ func TestStartFailures_Metrics(t *testing.T) {
 		},
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	for _, tc := range cases {
-		scraper := newVmwareVcenterScraper(zap.NewNop(), tc.cfg, receivertest.NewNopSettings())
-		err := scraper.Start(ctx, nil)
+		scraper := newVmwareVcenterScraper(zap.NewNop(), tc.cfg, receivertest.NewNopSettings(metadata.Type))
+		err := scraper.Start(ctx, componenttest.NewNopHost())
 		if tc.err != nil {
 			require.ErrorContains(t, err, tc.err.Error())
 		} else {

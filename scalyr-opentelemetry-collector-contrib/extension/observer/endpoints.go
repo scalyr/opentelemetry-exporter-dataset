@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"reflect"
+	"runtime"
 )
 
 type (
@@ -24,6 +24,8 @@ const (
 	PortType EndpointType = "port"
 	// PodType is a pod endpoint.
 	PodType EndpointType = "pod"
+	// PodContainerType is a pod's container endpoint.
+	PodContainerType EndpointType = "pod.container"
 	// K8sServiceType is a service endpoint.
 	K8sServiceType EndpointType = "k8s.service"
 	// K8sIngressType is a ingress endpoint.
@@ -100,25 +102,6 @@ func (e *Endpoint) String() string {
 	return fmt.Sprintf("Endpoint{ID: %v, Target: %v, Details: %T%+v}", e.ID, e.Target, e.Details, e.Details)
 }
 
-func (e Endpoint) equals(other Endpoint) bool {
-	switch {
-	case e.ID != other.ID:
-		return false
-	case e.Target != other.Target:
-		return false
-	case e.Details == nil && other.Details != nil:
-		return false
-	case other.Details == nil && e.Details != nil:
-		return false
-	case e.Details == nil && other.Details == nil:
-		return true
-	case e.Details.Type() != other.Details.Type():
-		return false
-	default:
-		return reflect.DeepEqual(e.Details.Env(), other.Details.Env())
-	}
-}
-
 // K8sService is a discovered k8s service.
 type K8sService struct {
 	// Name of the service.
@@ -149,7 +132,7 @@ func (s *K8sService) Env() EndpointEnv {
 	}
 }
 
-func (s *K8sService) Type() EndpointType {
+func (*K8sService) Type() EndpointType {
 	return K8sServiceType
 }
 
@@ -186,7 +169,7 @@ func (s *K8sIngress) Env() EndpointEnv {
 	}
 }
 
-func (s *K8sIngress) Type() EndpointType {
+func (*K8sIngress) Type() EndpointType {
 	return K8sIngressType
 }
 
@@ -214,8 +197,33 @@ func (p *Pod) Env() EndpointEnv {
 	}
 }
 
-func (p *Pod) Type() EndpointType {
+func (*Pod) Type() EndpointType {
 	return PodType
+}
+
+// PodContainer is a discovered k8s pod's container
+type PodContainer struct {
+	// Name of the container
+	Name string `mapstructure:"container_name"`
+	// Image of the container
+	Image string `mapstructure:"container_image"`
+	// ContainerID is the id of the container exposing the Endpoint
+	ContainerID string `mapstructure:"container_id"`
+	// Pod is the k8s pod in which the container is running
+	Pod Pod
+}
+
+func (p *PodContainer) Env() EndpointEnv {
+	return map[string]any{
+		"container_name":  p.Name,
+		"container_id":    p.ContainerID,
+		"container_image": p.Image,
+		"pod":             p.Pod.Env(),
+	}
+}
+
+func (*PodContainer) Type() EndpointType {
+	return PodContainerType
 }
 
 // Port is an endpoint that has a target as well as a port.
@@ -228,18 +236,27 @@ type Port struct {
 	Port uint16
 	// Transport is the transport protocol used by the Endpoint. (TCP or UDP).
 	Transport Transport
+	// ContainerName is the name of the container.
+	ContainerName string
+	// ContainerID is the ID of the container.
+	ContainerID string
+	// ContainerImage is the image of the container.
+	ContainerImage string
 }
 
 func (p *Port) Env() EndpointEnv {
 	return map[string]any{
-		"name":      p.Name,
-		"port":      p.Port,
-		"pod":       p.Pod.Env(),
-		"transport": p.Transport,
+		"name":            p.Name,
+		"port":            p.Port,
+		"pod":             p.Pod.Env(),
+		"transport":       p.Transport,
+		"container_name":  p.ContainerName,
+		"container_id":    p.ContainerID,
+		"container_image": p.ContainerImage,
 	}
 }
 
-func (p *Port) Type() EndpointType {
+func (*Port) Type() EndpointType {
 	return PortType
 }
 
@@ -266,10 +283,11 @@ func (h *HostPort) Env() EndpointEnv {
 		"is_ipv6":      h.IsIPv6,
 		"port":         h.Port,
 		"transport":    h.Transport,
+		"os":           runtime.GOOS,
 	}
 }
 
-func (h *HostPort) Type() EndpointType {
+func (*HostPort) Type() EndpointType {
 	return HostPortType
 }
 
@@ -313,7 +331,7 @@ func (c *Container) Env() EndpointEnv {
 	}
 }
 
-func (c *Container) Type() EndpointType {
+func (*Container) Type() EndpointType {
 	return ContainerType
 }
 
@@ -357,6 +375,6 @@ func (n *K8sNode) Env() EndpointEnv {
 	}
 }
 
-func (n *K8sNode) Type() EndpointType {
+func (*K8sNode) Type() EndpointType {
 	return K8sNodeType
 }

@@ -5,12 +5,21 @@ package dbstorage // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"errors"
+	"fmt"
+
+	"go.opentelemetry.io/collector/config/configopaque"
+)
+
+const (
+	driverPostgreSQL   = "pgx"
+	driverSQLite       = "sqlite"
+	driverSQLiteLegacy = "sqlite3"
 )
 
 // Config defines configuration for dbstorage extension.
 type Config struct {
-	DriverName string `mapstructure:"driver,omitempty"`
-	DataSource string `mapstructure:"datasource,omitempty"`
+	DriverName string              `mapstructure:"driver,omitempty"`
+	DataSource configopaque.String `mapstructure:"datasource,omitempty"`
 }
 
 func (cfg *Config) Validate() error {
@@ -19,6 +28,12 @@ func (cfg *Config) Validate() error {
 	}
 	if cfg.DriverName == "" {
 		return errors.New("missing driver name")
+	}
+
+	if cfg.DriverName != driverPostgreSQL &&
+		cfg.DriverName != driverSQLite &&
+		cfg.DriverName != driverSQLiteLegacy {
+		return fmt.Errorf("unsupported driver %s", cfg.DriverName)
 	}
 
 	return nil

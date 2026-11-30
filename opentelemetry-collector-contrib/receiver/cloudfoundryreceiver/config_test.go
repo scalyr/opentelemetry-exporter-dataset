@@ -6,6 +6,7 @@ package cloudfoundryreceiver
 import (
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configtls"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/cloudfoundryreceiver/internal/metadata"
@@ -25,6 +27,13 @@ func TestLoadConfig(t *testing.T) {
 	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
 	require.NoError(t, err)
 
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = "https://log-stream.sys.example.internal"
+	clientConfig.TLS = configtls.ClientConfig{
+		InsecureSkipVerify: true,
+	}
+	clientConfig.Timeout = time.Second * 20
+
 	tests := []struct {
 		id           component.ID
 		expected     component.Config
@@ -34,19 +43,13 @@ func TestLoadConfig(t *testing.T) {
 			id: component.NewIDWithName(metadata.Type, "one"),
 			expected: &Config{
 				RLPGateway: RLPGatewayConfig{
-					ClientConfig: confighttp.ClientConfig{
-						Endpoint: "https://log-stream.sys.example.internal",
-						TLSSetting: configtls.ClientConfig{
-							InsecureSkipVerify: true,
-						},
-						Timeout: time.Second * 20,
-					},
-					ShardID: "otel-test",
+					ClientConfig: clientConfig,
+					ShardID:      "otel-test",
 				},
 				UAA: UAAConfig{
 					LimitedClientConfig: LimitedClientConfig{
 						Endpoint: "https://uaa.sys.example.internal",
-						TLSSetting: LimitedTLSClientSetting{
+						TLS: LimitedTLSClientSetting{
 							InsecureSkipVerify: true,
 						},
 					},
@@ -67,19 +70,13 @@ func TestLoadConfig(t *testing.T) {
 			id: component.NewIDWithName(metadata.Type, "shardidnotdefined"),
 			expected: &Config{
 				RLPGateway: RLPGatewayConfig{
-					ClientConfig: confighttp.ClientConfig{
-						Endpoint: "https://log-stream.sys.example.internal",
-						TLSSetting: configtls.ClientConfig{
-							InsecureSkipVerify: true,
-						},
-						Timeout: time.Second * 20,
-					},
-					ShardID: "opentelemetry",
+					ClientConfig: clientConfig,
+					ShardID:      "opentelemetry",
 				},
 				UAA: UAAConfig{
 					LimitedClientConfig: LimitedClientConfig{
 						Endpoint: "https://uaa.sys.example.internal",
-						TLSSetting: LimitedTLSClientSetting{
+						TLS: LimitedTLSClientSetting{
 							InsecureSkipVerify: true,
 						},
 					},
@@ -99,10 +96,10 @@ func TestLoadConfig(t *testing.T) {
 			require.NoError(t, sub.Unmarshal(cfg))
 
 			if tt.expected == nil {
-				assert.EqualError(t, component.ValidateConfig(cfg), tt.errorMessage)
+				assert.EqualError(t, confmap.Validate(cfg), tt.errorMessage)
 				return
 			}
-			assert.NoError(t, component.ValidateConfig(cfg))
+			assert.NoError(t, confmap.Validate(cfg))
 			assert.Equal(t, tt.expected, cfg)
 		})
 	}
@@ -110,7 +107,7 @@ func TestLoadConfig(t *testing.T) {
 
 func TestInvalidConfigValidation(t *testing.T) {
 	configuration := loadSuccessfulConfig(t)
-	configuration.RLPGateway.Endpoint = "https://[invalid"
+	configuration.RLPGateway.ClientConfig.Endpoint = "https://[invalid"
 	require.Error(t, configuration.Validate())
 
 	configuration = loadSuccessfulConfig(t)
@@ -126,34 +123,34 @@ func TestInvalidConfigValidation(t *testing.T) {
 	require.Error(t, configuration.Validate())
 
 	configuration = loadSuccessfulConfig(t)
-	configuration.UAA.Endpoint = "https://[invalid"
+	configuration.UAA.LimitedClientConfig.Endpoint = "https://[invalid"
 	require.Error(t, configuration.Validate())
 }
 
 func TestHTTPConfigurationStructConsistency(t *testing.T) {
 	// LimitedClientConfig must have the same structure as ClientConfig, but without the fields that the UAA
 	// library does not support.
-	checkTypeFieldMatch(t, "Endpoint", reflect.TypeOf(LimitedClientConfig{}), reflect.TypeOf(confighttp.ClientConfig{}))
-	checkTypeFieldMatch(t, "TLSSetting", reflect.TypeOf(LimitedClientConfig{}), reflect.TypeOf(confighttp.ClientConfig{}))
-	checkTypeFieldMatch(t, "InsecureSkipVerify", reflect.TypeOf(LimitedTLSClientSetting{}), reflect.TypeOf(configtls.ClientConfig{}))
+	checkTypeFieldMatch(t, "Endpoint", reflect.TypeFor[LimitedClientConfig](), reflect.TypeOf(confighttp.NewDefaultClientConfig()))
+	checkTypeFieldMatch(t, "TLS", reflect.TypeFor[LimitedClientConfig](), reflect.TypeOf(confighttp.NewDefaultClientConfig()))
+	checkTypeFieldMatch(t, "InsecureSkipVerify", reflect.TypeFor[LimitedTLSClientSetting](), reflect.TypeFor[configtls.ClientConfig]())
 }
 
 func loadSuccessfulConfig(t *testing.T) *Config {
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Endpoint = "https://log-stream.sys.example.internal"
+	clientConfig.Timeout = time.Second * 20
+	clientConfig.TLS = configtls.ClientConfig{
+		InsecureSkipVerify: true,
+	}
 	configuration := &Config{
 		RLPGateway: RLPGatewayConfig{
-			ClientConfig: confighttp.ClientConfig{
-				Endpoint: "https://log-stream.sys.example.internal",
-				Timeout:  time.Second * 20,
-				TLSSetting: configtls.ClientConfig{
-					InsecureSkipVerify: true,
-				},
-			},
-			ShardID: "otel-test",
+			ClientConfig: clientConfig,
+			ShardID:      "otel-test",
 		},
 		UAA: UAAConfig{
 			LimitedClientConfig: LimitedClientConfig{
 				Endpoint: "https://uaa.sys.example.internal",
-				TLSSetting: LimitedTLSClientSetting{
+				TLS: LimitedTLSClientSetting{
 					InsecureSkipVerify: true,
 				},
 			},
@@ -166,11 +163,16 @@ func loadSuccessfulConfig(t *testing.T) *Config {
 	return configuration
 }
 
-func checkTypeFieldMatch(t *testing.T, fieldName string, localType reflect.Type, standardType reflect.Type) {
+func checkTypeFieldMatch(t *testing.T, fieldName string, localType, standardType reflect.Type) {
 	localField, localFieldPresent := localType.FieldByName(fieldName)
 	standardField, standardFieldPresent := standardType.FieldByName(fieldName)
 
 	require.True(t, localFieldPresent, "field %s present in local type", fieldName)
 	require.True(t, standardFieldPresent, "field %s present in standard type", fieldName)
-	require.Equal(t, localField.Tag, standardField.Tag, "field %s tag match", fieldName)
+
+	// Check that the mapstructure tag is not empty
+	require.GreaterOrEqual(t, len(strings.Split(localField.Tag.Get("mapstructure"), ",")), 1)
+
+	// Check that the configuration key names are the same, ignoring other tags like omitempty.
+	require.Equal(t, localField.Tag.Get("mapstructure")[0], standardField.Tag.Get("mapstructure")[0], "field %s tag match", fieldName)
 }

@@ -6,15 +6,18 @@ package filestatsreceiver // import "github.com/open-telemetry/opentelemetry-col
 import (
 	"errors"
 
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filestatsreceiver/internal/metadata"
 )
 
 type Config struct {
-	scraperhelper.ControllerConfig `mapstructure:",squash"`
-	metadata.MetricsBuilderConfig  `mapstructure:",squash"`
-	Include                        string `mapstructure:"include"`
+	ControllerConfig     scraperhelper.ControllerConfig `mapstructure:",squash"`
+	MetricsBuilderConfig metadata.MetricsBuilderConfig  `mapstructure:",squash"`
+	Include              string                         `mapstructure:"include"`
+
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 func (c Config) Validate() error {

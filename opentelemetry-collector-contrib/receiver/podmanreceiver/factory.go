@@ -8,7 +8,7 @@ import (
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/receiver"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/podmanreceiver/internal/metadata"
 )
@@ -20,11 +20,12 @@ const (
 func NewFactory() receiver.Factory {
 	return receiver.NewFactory(
 		metadata.Type,
-		createDefaultReceiverConfig,
-		receiver.WithMetrics(createMetricsReceiver, metadata.MetricsStability))
+		createDefaultConfig,
+		receiver.WithMetrics(createMetricsReceiver, metadata.MetricsStability),
+	)
 }
 
-func createDefaultConfig() *Config {
+func createDefaultConfig() component.Config {
 	cfg := scraperhelper.NewDefaultControllerConfig()
 	cfg.CollectionInterval = 10 * time.Second
 	cfg.Timeout = 5 * time.Second
@@ -33,10 +34,6 @@ func createDefaultConfig() *Config {
 		ControllerConfig:     cfg,
 		Endpoint:             "unix:///run/podman/podman.sock",
 		APIVersion:           defaultAPIVersion,
-		MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+		MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 	}
-}
-
-func createDefaultReceiverConfig() component.Config {
-	return createDefaultConfig()
 }

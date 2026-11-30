@@ -1,6 +1,9 @@
 local/
 vendor/
 
+# Dev Container
+/.devcontainer/
+
 # GoLand IDEA
 /.idea/
 *.iml
@@ -8,6 +11,9 @@ vendor/
 # VS Code
 .vscode
 *.code-workspace
+
+# Cursor
+.cursor
 
 # Project IDX
 .idx/
@@ -35,6 +41,7 @@ __debug_bin*
 coverage/*
 *-coverage.txt
 integration-coverage.html
+internal/tools/testresults/*
 
 # Wix
 *.wixobj
@@ -43,3 +50,6 @@ integration-coverage.html
 go.work*
 
 /result
+
+# API compatibility snapshots
+/internal/data/apidiff/

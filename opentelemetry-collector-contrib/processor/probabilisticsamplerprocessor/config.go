@@ -4,6 +4,7 @@
 package probabilisticsamplerprocessor // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/probabilisticsamplerprocessor"
 
 import (
+	"errors"
 	"fmt"
 	"math"
 
@@ -28,7 +29,6 @@ var validAttributeSource = map[AttributeSource]bool{
 
 // Config has the configuration guiding the sampler processor.
 type Config struct {
-
 	// SamplingPercentage is the percentage rate at which traces or logs are going to be sampled. Defaults to zero, i.e.: no sample.
 	// Values greater or equal 100 are treated as "sample all traces/logs".
 	SamplingPercentage float32 `mapstructure:"sampling_percentage"`
@@ -85,7 +85,7 @@ type Config struct {
 
 	// AttributeSource (logs only) defines where to look for the attribute in from_attribute. The allowed values are
 	// `traceID` or `record`. Default is `traceID`.
-	AttributeSource `mapstructure:"attribute_source"`
+	AttributeSource AttributeSource `mapstructure:"attribute_source"`
 
 	// FromAttribute (logs only) The optional name of a log record attribute used for sampling purposes, such as a
 	// unique log record ID. The value of the attribute is only used if the trace ID is absent or if `attribute_source` is set to `record`.
@@ -123,7 +123,7 @@ func (cfg *Config) Validate() error {
 	}
 
 	if cfg.SamplingPrecision == 0 {
-		return fmt.Errorf("invalid sampling precision: 0")
+		return errors.New("invalid sampling precision: 0")
 	} else if cfg.SamplingPrecision > sampling.NumHexDigits {
 		return fmt.Errorf("sampling precision is too great, should be <= 14: %d", cfg.SamplingPrecision)
 	}

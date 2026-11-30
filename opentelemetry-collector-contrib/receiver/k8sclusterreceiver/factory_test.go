@@ -4,7 +4,6 @@
 package k8sclusterreceiver
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumertest"
+	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -39,11 +39,11 @@ func TestFactory(t *testing.T) {
 			AuthType: k8sconfig.AuthTypeServiceAccount,
 		},
 		MetadataCollectionInterval: 5 * time.Minute,
-		MetricsBuilderConfig:       metadata.DefaultMetricsBuilderConfig(),
+		MetricsBuilderConfig:       metadata.NewDefaultMetricsBuilderConfig(),
 	}, rCfg)
 
-	r, err := f.CreateTracesReceiver(
-		context.Background(), receivertest.NewNopSettings(),
+	r, err := f.CreateTraces(
+		t.Context(), receivertest.NewNopSettings(metadata.Type),
 		cfg, consumertest.NewNop(),
 	)
 	require.Error(t, err)
@@ -52,13 +52,13 @@ func TestFactory(t *testing.T) {
 	r = newTestReceiver(t, rCfg)
 
 	// Test metadata exporters setup.
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, r.Start(ctx, newNopHostWithExporters()))
 	require.NoError(t, r.Shutdown(ctx))
 
 	rCfg.MetadataExporters = []string{"nop/withoutmetadata"}
 	r = newTestReceiver(t, rCfg)
-	require.Error(t, r.Start(context.Background(), newNopHostWithExporters()))
+	require.Error(t, r.Start(t.Context(), newNopHostWithExporters()))
 }
 
 func TestFactoryDistributions(t *testing.T) {
@@ -71,29 +71,29 @@ func TestFactoryDistributions(t *testing.T) {
 
 	// default
 	r := newTestReceiver(t, rCfg)
-	err := r.Start(context.Background(), newNopHost())
+	err := r.Start(t.Context(), newNopHost())
 	require.NoError(t, err)
 	require.Nil(t, r.resourceWatcher.osQuotaClient)
 
 	// openshift
 	rCfg.Distribution = "openshift"
 	r = newTestReceiver(t, rCfg)
-	err = r.Start(context.Background(), newNopHost())
+	err = r.Start(t.Context(), newNopHost())
 	require.NoError(t, err)
 	require.NotNil(t, r.resourceWatcher.osQuotaClient)
 }
 
 func newTestReceiver(t *testing.T, cfg *Config) *kubernetesReceiver {
-	r, err := newReceiver(context.Background(), receivertest.NewNopSettings(), cfg)
+	r, err := newReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg)
 	require.NoError(t, err)
 	require.NotNil(t, r)
 	rcvr, ok := r.(*kubernetesReceiver)
 	require.True(t, ok)
 	rcvr.resourceWatcher.makeClient = func(_ k8sconfig.APIConfig) (kubernetes.Interface, error) {
-		return fake.NewSimpleClientset(), nil
+		return fake.NewClientset(), nil
 	}
 	rcvr.resourceWatcher.makeOpenShiftQuotaClient = func(_ k8sconfig.APIConfig) (quotaclientset.Interface, error) {
-		return fakeQuota.NewSimpleClientset(), nil
+		return fakeQuota.NewClientset(), nil
 	}
 	return rcvr
 }
@@ -107,10 +107,10 @@ func newNopHostWithExporters() component.Host {
 	return &nopHostWithExporters{Host: newNopHost()}
 }
 
-func (n *nopHostWithExporters) GetExporters() map[component.DataType]map[component.ID]component.Component {
-	return map[component.DataType]map[component.ID]component.Component{
-		component.DataTypeMetrics: {
-			component.MustNewIDWithName("nop", "withoutmetadata"): MockExporter{},
+func (*nopHostWithExporters) GetExporters() map[pipeline.Signal]map[component.ID]component.Component {
+	return map[pipeline.Signal]map[component.ID]component.Component{
+		pipeline.SignalMetrics: {
+			component.MustNewIDWithName("nop", "withoutmetadata"): mockExporter{},
 			component.MustNewIDWithName("nop", "withmetadata"):    mockExporterWithK8sMetadata{},
 		},
 	}
@@ -121,7 +121,7 @@ func TestNewSharedReceiver(t *testing.T) {
 	cfg := f.CreateDefaultConfig()
 
 	mc := consumertest.NewNop()
-	mr, err := newMetricsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, mc)
+	mr, err := newMetricsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, mc)
 	require.NoError(t, err)
 
 	// Verify that the metric consumer is correctly set.
@@ -129,7 +129,7 @@ func TestNewSharedReceiver(t *testing.T) {
 	assert.Equal(t, mc, kr.metricsConsumer)
 
 	lc := consumertest.NewNop()
-	lr, err := newLogsReceiver(context.Background(), receivertest.NewNopSettings(), cfg, lc)
+	lr, err := newLogsReceiver(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, lc)
 	require.NoError(t, err)
 
 	// Verify that the log consumer is correct set.

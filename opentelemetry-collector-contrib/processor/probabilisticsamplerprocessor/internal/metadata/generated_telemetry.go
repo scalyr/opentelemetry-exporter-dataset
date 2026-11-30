@@ -4,64 +4,76 @@ package metadata
 
 import (
 	"errors"
-
-	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/metric/noop"
-	"go.opentelemetry.io/otel/trace"
+	"sync"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configtelemetry"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func Meter(settings component.TelemetrySettings) metric.Meter {
-	return settings.MeterProvider.Meter("otelcol/probabilisticsampler")
+	return settings.MeterProvider.Meter("github.com/open-telemetry/opentelemetry-collector-contrib/processor/probabilisticsamplerprocessor")
 }
 
 func Tracer(settings component.TelemetrySettings) trace.Tracer {
-	return settings.TracerProvider.Tracer("otelcol/probabilisticsampler")
+	return settings.TracerProvider.Tracer("github.com/open-telemetry/opentelemetry-collector-contrib/processor/probabilisticsamplerprocessor")
 }
 
 // TelemetryBuilder provides an interface for components to report telemetry
 // as defined in metadata and user config.
 type TelemetryBuilder struct {
-	meter                                           metric.Meter
-	ProcessorProbabilisticSamplerCountLogsSampled   metric.Int64Counter
-	ProcessorProbabilisticSamplerCountTracesSampled metric.Int64Counter
-	level                                           configtelemetry.Level
+	meter                                            metric.Meter
+	mu                                               sync.Mutex
+	registrations                                    []metric.Registration
+	ProcessorProbabilisticSamplerCountLogsSampled    metric.Int64Counter
+	ProcessorProbabilisticSamplerCountSpansProcessed metric.Int64Counter
+	ProcessorProbabilisticSamplerCountTracesSampled  metric.Int64Counter
 }
 
-// telemetryBuilderOption applies changes to default builder.
-type telemetryBuilderOption func(*TelemetryBuilder)
+// TelemetryBuilderOption applies changes to default builder.
+type TelemetryBuilderOption interface {
+	apply(*TelemetryBuilder)
+}
 
-// WithLevel sets the current telemetry level for the component.
-func WithLevel(lvl configtelemetry.Level) telemetryBuilderOption {
-	return func(builder *TelemetryBuilder) {
-		builder.level = lvl
+type telemetryBuilderOptionFunc func(mb *TelemetryBuilder)
+
+func (tbof telemetryBuilderOptionFunc) apply(mb *TelemetryBuilder) {
+	tbof(mb)
+}
+
+// Shutdown unregister all registered callbacks for async instruments.
+func (builder *TelemetryBuilder) Shutdown() {
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	for _, reg := range builder.registrations {
+		reg.Unregister()
 	}
 }
 
 // NewTelemetryBuilder provides a struct with methods to update all internal telemetry
 // for a component
-func NewTelemetryBuilder(settings component.TelemetrySettings, options ...telemetryBuilderOption) (*TelemetryBuilder, error) {
-	builder := TelemetryBuilder{level: configtelemetry.LevelBasic}
+func NewTelemetryBuilder(settings component.TelemetrySettings, options ...TelemetryBuilderOption) (*TelemetryBuilder, error) {
+	builder := TelemetryBuilder{}
 	for _, op := range options {
-		op(&builder)
+		op.apply(&builder)
 	}
+	builder.meter = Meter(settings)
 	var err, errs error
-	if builder.level >= configtelemetry.LevelBasic {
-		builder.meter = Meter(settings)
-	} else {
-		builder.meter = noop.Meter{}
-	}
 	builder.ProcessorProbabilisticSamplerCountLogsSampled, err = builder.meter.Int64Counter(
 		"otelcol_processor_probabilistic_sampler_count_logs_sampled",
-		metric.WithDescription("Count of logs that were sampled or not"),
+		metric.WithDescription("Count of logs that were sampled or not [Development]"),
+		metric.WithUnit("1"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorProbabilisticSamplerCountSpansProcessed, err = builder.meter.Int64Counter(
+		"otelcol_processor_probabilistic_sampler_count_spans_processed",
+		metric.WithDescription("Count of spans that were sampled or not [Development]"),
 		metric.WithUnit("1"),
 	)
 	errs = errors.Join(errs, err)
 	builder.ProcessorProbabilisticSamplerCountTracesSampled, err = builder.meter.Int64Counter(
 		"otelcol_processor_probabilistic_sampler_count_traces_sampled",
-		metric.WithDescription("Count of traces that were sampled or not"),
+		metric.WithDescription("[DEPRECATED] Count of spans that were sampled or not [Deprecated]"),
 		metric.WithUnit("1"),
 	)
 	errs = errors.Join(errs, err)

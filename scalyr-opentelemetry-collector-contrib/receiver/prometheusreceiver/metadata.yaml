@@ -1,14 +1,16 @@
+display_name: Prometheus Receiver
 type: prometheus
+
+description: |
+  The Prometheus Receiver receives metric data in [Prometheus](https://prometheus.io/) format.
 
 status:
   class: receiver
   stability:
     beta: [metrics]
-  distributions:
-  - core
-  - contrib
+  distributions: [core, contrib, k8s]
   codeowners:
-    active: [Aneurysm9, dashpole]
+    active: [Aneurysm9, dashpole, ArthurSens, krajorama]
 tests:
   config:
     config:
@@ -19,3 +21,25 @@ tests:
       top:
         # See https://github.com/census-instrumentation/opencensus-go/issues/1191 for more information.
         - "go.opencensus.io/stats/view.(*worker).start"
+
+feature_gates:
+  - id: receiver.prometheus.EnableOpenMetrics2
+    stage: alpha
+    description: >-
+      Enables OpenMetrics 2.0 scraping and parsing support in the Prometheus receiver.
+    from_version: v0.166.0
+    reference_url: https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/53286
+  - id: receiver.prometheus.UseTargetUrlForServerAddress
+    stage: alpha
+    description: >-
+      When enabled, server.address, server.port, and url.scheme are populated from the scraped target's post-relabeling __address__ and __scheme__ labels instead of parsing the instance label and pre-relabeling service discovery labels.
+    from_version: v0.165.0
+    reference_url: https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/52565
+  - id: receiver.prometheusreceiver.EnableCreatedTimestampZeroIngestion
+    stage: alpha
+    description: >-
+      Enables the Prometheus created-timestamps-zero-injection feature.
+      Created timestamps are injected as 0-valued samples when appropriate.
+      This is disabled by default due to worse CPU performance with higher metric volumes.
+    from_version: v0.113.0
+    reference_url: https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/40355

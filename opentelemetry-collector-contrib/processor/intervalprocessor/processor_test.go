@@ -6,67 +6,82 @@ package intervalprocessor // import "github.com/open-telemetry/opentelemetry-col
 import (
 	"context"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/processor/processortest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/golden"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/pmetrictest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/intervalprocessor/internal/metadata"
 )
 
 func TestAggregation(t *testing.T) {
 	t.Parallel()
 
-	testCases := []string{
-		"basic_aggregation",
-		"non_monotonic_sums_are_passed_through",
-		"summaries_are_passed_through",
-		"histograms_are_aggregated",
-		"exp_histograms_are_aggregated",
-		"all_delta_metrics_are_passed_through",
+	testCases := []struct {
+		name        string
+		passThrough bool
+	}{
+		{name: "basic_aggregation"},
+		{name: "histograms_are_aggregated"},
+		{name: "exp_histograms_are_aggregated"},
+		{name: "gauges_are_aggregated"},
+		{name: "summaries_are_aggregated"},
+		{name: "all_delta_metrics_are_aggregated"}, // Deltas are aggregated
+		{name: "delta_metrics_aggregation_multiple_points"},
+		{name: "non_monotonic_sums_are_passed_through"}, // Non-monotonic sums are passed through even when aggregation is enabled
+		{name: "gauges_are_passed_through", passThrough: true},
+		{name: "summaries_are_passed_through", passThrough: true},
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	config := &Config{Interval: time.Second}
-
+	var config *Config
 	for _, tc := range testCases {
-		testName := tc
+		config = &Config{Interval: time.Second, PassThrough: PassThrough{Gauge: tc.passThrough, Summary: tc.passThrough}}
 
-		t.Run(testName, func(t *testing.T) {
-			t.Parallel()
-
+		t.Run(tc.name, func(t *testing.T) {
 			// next stores the results of the filter metric processor
 			next := &consumertest.MetricsSink{}
 
 			factory := NewFactory()
-			mgp, err := factory.CreateMetricsProcessor(
-				context.Background(),
-				processortest.NewNopSettings(),
+			mgp, err := factory.CreateMetrics(
+				t.Context(),
+				processortest.NewNopSettings(metadata.Type),
 				config,
 				next,
 			)
 			require.NoError(t, err)
 
-			dir := filepath.Join("testdata", testName)
+			dir := filepath.Join("testdata", tc.name)
 
-			md, err := golden.ReadMetrics(filepath.Join(dir, "input.yaml"))
+			inputFields, err := filepath.Glob(filepath.Join(dir, "input*.yaml"))
 			require.NoError(t, err)
+			require.NotEmpty(t, inputFields)
 
-			// Test that ConsumeMetrics works
-			err = mgp.ConsumeMetrics(ctx, md)
-			require.NoError(t, err)
+			sort.Strings(inputFields)
 
-			require.IsType(t, &Processor{}, mgp)
-			processor := mgp.(*Processor)
+			for _, inputFile := range inputFields {
+				md, readErr := golden.ReadMetrics(inputFile)
+				require.NoError(t, readErr)
+
+				// Test that ConsumeMetrics works
+				consumeErr := mgp.ConsumeMetrics(ctx, md)
+				require.NoError(t, consumeErr)
+			}
+
+			require.IsType(t, &intervalProcessor{}, mgp)
+			processor := mgp.(*intervalProcessor)
 
 			// Pretend we hit the interval timer and call export
-			processor.exportMetrics()
+			processor.exportMetrics(ctx)
 
 			// All the lookup tables should now be empty
 			require.Empty(t, processor.rmLookup)
@@ -75,20 +90,22 @@ func TestAggregation(t *testing.T) {
 			require.Empty(t, processor.numberLookup)
 			require.Empty(t, processor.histogramLookup)
 			require.Empty(t, processor.expHistogramLookup)
+			require.Empty(t, processor.summaryLookup)
 
 			// Exporting again should return nothing
-			processor.exportMetrics()
+			processor.exportMetrics(ctx)
 
-			// Next should have gotten three data sets:
-			// 1. Anything left over from ConsumeMetrics()
+			// Next should have gotten N + 2 data sets:
+			// 1. Anything left over from each ConsumeMetrics() call (N calls)
 			// 2. Anything exported from exportMetrics()
 			// 3. An empty entry for the second call to exportMetrics()
 			allMetrics := next.AllMetrics()
-			require.Len(t, allMetrics, 3)
+			numInputs := len(inputFields)
+			require.Len(t, allMetrics, numInputs+2)
 
-			nextData := allMetrics[0]
-			exportData := allMetrics[1]
-			secondExportData := allMetrics[2]
+			nextData := allMetrics[0] // Only comparing the first pass-through
+			exportData := allMetrics[numInputs]
+			secondExportData := allMetrics[numInputs+1]
 
 			expectedNextData, err := golden.ReadMetrics(filepath.Join(dir, "next.yaml"))
 			require.NoError(t, err)
@@ -101,4 +118,41 @@ func TestAggregation(t *testing.T) {
 			require.NoError(t, pmetrictest.CompareMetrics(pmetric.NewMetrics(), secondExportData), "the second export data should be empty")
 		})
 	}
+}
+
+func TestFlushOnShutdown(t *testing.T) {
+	t.Parallel()
+
+	// Use a very long interval so the ticker never fires during the test.
+	config := &Config{Interval: time.Hour}
+	next := &consumertest.MetricsSink{}
+
+	factory := NewFactory()
+	mgp, err := factory.CreateMetrics(
+		t.Context(),
+		processortest.NewNopSettings(metadata.Type),
+		config,
+		next,
+	)
+	require.NoError(t, err)
+
+	err = mgp.Start(t.Context(), componenttest.NewNopHost())
+	require.NoError(t, err)
+
+	dir := filepath.Join("testdata", "basic_aggregation")
+	md, err := golden.ReadMetrics(filepath.Join(dir, "input.yaml"))
+	require.NoError(t, err)
+
+	err = mgp.ConsumeMetrics(t.Context(), md)
+	require.NoError(t, err)
+
+	err = mgp.Shutdown(t.Context())
+	require.NoError(t, err)
+
+	allMetrics := next.AllMetrics()
+	require.Len(t, allMetrics, 2)
+
+	expectedExportData, err := golden.ReadMetrics(filepath.Join(dir, "output.yaml"))
+	require.NoError(t, err)
+	require.NoError(t, pmetrictest.CompareMetrics(expectedExportData, allMetrics[1]))
 }

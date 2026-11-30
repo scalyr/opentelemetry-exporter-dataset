@@ -3,20 +3,438 @@
 package metadata
 
 import (
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/filter"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
 	"go.opentelemetry.io/collector/receiver"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
+	"go.opentelemetry.io/collector/strmatch"
+	conventions "go.opentelemetry.io/otel/semconv/v1.43.0"
 )
 
+const (
+	AggregationStrategySum = "sum"
+	AggregationStrategyAvg = "avg"
+	AggregationStrategyMin = "min"
+	AggregationStrategyMax = "max"
+)
+
+// dataPointKey hashes dp's attributes and timestamps for O(1) dedup lookup.
+func dataPointKey(dp pmetric.NumberDataPoint) uint64 {
+	return xhash.Hash64(
+		xhash.WithMap(dp.Attributes()),
+		xhash.WithUint64(uint64(dp.StartTimestamp())),
+		xhash.WithUint64(uint64(dp.Timestamp())),
+	)
+}
+
+// AttributeContainerStateHealthState specifies the value container.state.health.state attribute.
+type AttributeContainerStateHealthState int
+
+const (
+	_ AttributeContainerStateHealthState = iota
+	AttributeContainerStateHealthStateStarting
+	AttributeContainerStateHealthStateHealthy
+	AttributeContainerStateHealthStateUnhealthy
+)
+
+// String returns the string representation of the AttributeContainerStateHealthState.
+func (av AttributeContainerStateHealthState) String() string {
+	switch av {
+	case AttributeContainerStateHealthStateStarting:
+		return "starting"
+	case AttributeContainerStateHealthStateHealthy:
+		return "healthy"
+	case AttributeContainerStateHealthStateUnhealthy:
+		return "unhealthy"
+	}
+	return ""
+}
+
+// MapAttributeContainerStateHealthState is a helper map of string to AttributeContainerStateHealthState attribute value.
+var MapAttributeContainerStateHealthState = map[string]AttributeContainerStateHealthState{
+	"starting":  AttributeContainerStateHealthStateStarting,
+	"healthy":   AttributeContainerStateHealthStateHealthy,
+	"unhealthy": AttributeContainerStateHealthStateUnhealthy,
+}
+
+// AttributeContainerStateStatus specifies the value container.state.status attribute.
+type AttributeContainerStateStatus int
+
+const (
+	_ AttributeContainerStateStatus = iota
+	AttributeContainerStateStatusCreated
+	AttributeContainerStateStatusRunning
+	AttributeContainerStateStatusPaused
+	AttributeContainerStateStatusRestarting
+	AttributeContainerStateStatusRemoving
+	AttributeContainerStateStatusExited
+	AttributeContainerStateStatusDead
+)
+
+// String returns the string representation of the AttributeContainerStateStatus.
+func (av AttributeContainerStateStatus) String() string {
+	switch av {
+	case AttributeContainerStateStatusCreated:
+		return "created"
+	case AttributeContainerStateStatusRunning:
+		return "running"
+	case AttributeContainerStateStatusPaused:
+		return "paused"
+	case AttributeContainerStateStatusRestarting:
+		return "restarting"
+	case AttributeContainerStateStatusRemoving:
+		return "removing"
+	case AttributeContainerStateStatusExited:
+		return "exited"
+	case AttributeContainerStateStatusDead:
+		return "dead"
+	}
+	return ""
+}
+
+// MapAttributeContainerStateStatus is a helper map of string to AttributeContainerStateStatus attribute value.
+var MapAttributeContainerStateStatus = map[string]AttributeContainerStateStatus{
+	"created":    AttributeContainerStateStatusCreated,
+	"running":    AttributeContainerStateStatusRunning,
+	"paused":     AttributeContainerStateStatusPaused,
+	"restarting": AttributeContainerStateStatusRestarting,
+	"removing":   AttributeContainerStateStatusRemoving,
+	"exited":     AttributeContainerStateStatusExited,
+	"dead":       AttributeContainerStateStatusDead,
+}
+
+var MetricsInfo = metricsInfo{
+	ContainerBlockioIoMergedRecursive: metricInfo{
+		Name:       "container.blockio.io_merged_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerBlockioIoQueuedRecursive: metricInfo{
+		Name:       "container.blockio.io_queued_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerBlockioIoServiceBytesRecursive: metricInfo{
+		Name:       "container.blockio.io_service_bytes_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerBlockioIoServiceTimeRecursive: metricInfo{
+		Name:       "container.blockio.io_service_time_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerBlockioIoServicedRecursive: metricInfo{
+		Name:       "container.blockio.io_serviced_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerBlockioIoTimeRecursive: metricInfo{
+		Name:       "container.blockio.io_time_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerBlockioIoWaitTimeRecursive: metricInfo{
+		Name:       "container.blockio.io_wait_time_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerBlockioSectorsRecursive: metricInfo{
+		Name:       "container.blockio.sectors_recursive",
+		Attributes: []string{"device_major", "device_minor", "operation"},
+	},
+	ContainerCPULimit: metricInfo{
+		Name: "container.cpu.limit",
+	},
+	ContainerCPULogicalCount: metricInfo{
+		Name: "container.cpu.logical.count",
+	},
+	ContainerCPUShares: metricInfo{
+		Name: "container.cpu.shares",
+	},
+	ContainerCPUThrottlingDataPeriods: metricInfo{
+		Name: "container.cpu.throttling_data.periods",
+	},
+	ContainerCPUThrottlingDataThrottledPeriods: metricInfo{
+		Name: "container.cpu.throttling_data.throttled_periods",
+	},
+	ContainerCPUThrottlingDataThrottledTime: metricInfo{
+		Name: "container.cpu.throttling_data.throttled_time",
+	},
+	ContainerCPUUsageKernelmode: metricInfo{
+		Name: "container.cpu.usage.kernelmode",
+	},
+	ContainerCPUUsagePercpu: metricInfo{
+		Name:       "container.cpu.usage.percpu",
+		Attributes: []string{"core"},
+	},
+	ContainerCPUUsageSystem: metricInfo{
+		Name: "container.cpu.usage.system",
+	},
+	ContainerCPUUsageTotal: metricInfo{
+		Name: "container.cpu.usage.total",
+	},
+	ContainerCPUUsageUsermode: metricInfo{
+		Name: "container.cpu.usage.usermode",
+	},
+	ContainerCPUUtilization: metricInfo{
+		Name: "container.cpu.utilization",
+	},
+	ContainerMemoryActiveAnon: metricInfo{
+		Name: "container.memory.active_anon",
+	},
+	ContainerMemoryActiveFile: metricInfo{
+		Name: "container.memory.active_file",
+	},
+	ContainerMemoryAnon: metricInfo{
+		Name: "container.memory.anon",
+	},
+	ContainerMemoryCache: metricInfo{
+		Name: "container.memory.cache",
+	},
+	ContainerMemoryDirty: metricInfo{
+		Name: "container.memory.dirty",
+	},
+	ContainerMemoryFails: metricInfo{
+		Name: "container.memory.fails",
+	},
+	ContainerMemoryFile: metricInfo{
+		Name: "container.memory.file",
+	},
+	ContainerMemoryHierarchicalMemoryLimit: metricInfo{
+		Name: "container.memory.hierarchical_memory_limit",
+	},
+	ContainerMemoryHierarchicalMemswLimit: metricInfo{
+		Name: "container.memory.hierarchical_memsw_limit",
+	},
+	ContainerMemoryInactiveAnon: metricInfo{
+		Name: "container.memory.inactive_anon",
+	},
+	ContainerMemoryInactiveFile: metricInfo{
+		Name: "container.memory.inactive_file",
+	},
+	ContainerMemoryMappedFile: metricInfo{
+		Name: "container.memory.mapped_file",
+	},
+	ContainerMemoryPercent: metricInfo{
+		Name: "container.memory.percent",
+	},
+	ContainerMemoryPgfault: metricInfo{
+		Name: "container.memory.pgfault",
+	},
+	ContainerMemoryPgmajfault: metricInfo{
+		Name: "container.memory.pgmajfault",
+	},
+	ContainerMemoryPgpgin: metricInfo{
+		Name: "container.memory.pgpgin",
+	},
+	ContainerMemoryPgpgout: metricInfo{
+		Name: "container.memory.pgpgout",
+	},
+	ContainerMemoryRss: metricInfo{
+		Name: "container.memory.rss",
+	},
+	ContainerMemoryRssHuge: metricInfo{
+		Name: "container.memory.rss_huge",
+	},
+	ContainerMemoryTotalActiveAnon: metricInfo{
+		Name: "container.memory.total_active_anon",
+	},
+	ContainerMemoryTotalActiveFile: metricInfo{
+		Name: "container.memory.total_active_file",
+	},
+	ContainerMemoryTotalCache: metricInfo{
+		Name: "container.memory.total_cache",
+	},
+	ContainerMemoryTotalDirty: metricInfo{
+		Name: "container.memory.total_dirty",
+	},
+	ContainerMemoryTotalInactiveAnon: metricInfo{
+		Name: "container.memory.total_inactive_anon",
+	},
+	ContainerMemoryTotalInactiveFile: metricInfo{
+		Name: "container.memory.total_inactive_file",
+	},
+	ContainerMemoryTotalMappedFile: metricInfo{
+		Name: "container.memory.total_mapped_file",
+	},
+	ContainerMemoryTotalPgfault: metricInfo{
+		Name: "container.memory.total_pgfault",
+	},
+	ContainerMemoryTotalPgmajfault: metricInfo{
+		Name: "container.memory.total_pgmajfault",
+	},
+	ContainerMemoryTotalPgpgin: metricInfo{
+		Name: "container.memory.total_pgpgin",
+	},
+	ContainerMemoryTotalPgpgout: metricInfo{
+		Name: "container.memory.total_pgpgout",
+	},
+	ContainerMemoryTotalRss: metricInfo{
+		Name: "container.memory.total_rss",
+	},
+	ContainerMemoryTotalRssHuge: metricInfo{
+		Name: "container.memory.total_rss_huge",
+	},
+	ContainerMemoryTotalUnevictable: metricInfo{
+		Name: "container.memory.total_unevictable",
+	},
+	ContainerMemoryTotalWriteback: metricInfo{
+		Name: "container.memory.total_writeback",
+	},
+	ContainerMemoryUnevictable: metricInfo{
+		Name: "container.memory.unevictable",
+	},
+	ContainerMemoryUsageLimit: metricInfo{
+		Name: "container.memory.usage.limit",
+	},
+	ContainerMemoryUsageMax: metricInfo{
+		Name: "container.memory.usage.max",
+	},
+	ContainerMemoryUsageTotal: metricInfo{
+		Name: "container.memory.usage.total",
+	},
+	ContainerMemoryWriteback: metricInfo{
+		Name: "container.memory.writeback",
+	},
+	ContainerNetworkIoUsageRxBytes: metricInfo{
+		Name:       "container.network.io.usage.rx_bytes",
+		Attributes: []string{"interface"},
+	},
+	ContainerNetworkIoUsageRxDropped: metricInfo{
+		Name:       "container.network.io.usage.rx_dropped",
+		Attributes: []string{"interface"},
+	},
+	ContainerNetworkIoUsageRxErrors: metricInfo{
+		Name:       "container.network.io.usage.rx_errors",
+		Attributes: []string{"interface"},
+	},
+	ContainerNetworkIoUsageRxPackets: metricInfo{
+		Name:       "container.network.io.usage.rx_packets",
+		Attributes: []string{"interface"},
+	},
+	ContainerNetworkIoUsageTxBytes: metricInfo{
+		Name:       "container.network.io.usage.tx_bytes",
+		Attributes: []string{"interface"},
+	},
+	ContainerNetworkIoUsageTxDropped: metricInfo{
+		Name:       "container.network.io.usage.tx_dropped",
+		Attributes: []string{"interface"},
+	},
+	ContainerNetworkIoUsageTxErrors: metricInfo{
+		Name:       "container.network.io.usage.tx_errors",
+		Attributes: []string{"interface"},
+	},
+	ContainerNetworkIoUsageTxPackets: metricInfo{
+		Name:       "container.network.io.usage.tx_packets",
+		Attributes: []string{"interface"},
+	},
+	ContainerPidsCount: metricInfo{
+		Name: "container.pids.count",
+	},
+	ContainerPidsLimit: metricInfo{
+		Name: "container.pids.limit",
+	},
+	ContainerRestarts: metricInfo{
+		Name: "container.restarts",
+	},
+	ContainerStateHealthStatus: metricInfo{
+		Name:       "container.state.health.status",
+		Attributes: []string{"container.state.health.state"},
+	},
+	ContainerStateStatus: metricInfo{
+		Name:       "container.state.status",
+		Attributes: []string{"container.state.status"},
+	},
+	ContainerUptime: metricInfo{
+		Name: "container.uptime",
+	},
+}
+
+type metricsInfo struct {
+	ContainerBlockioIoMergedRecursive          metricInfo
+	ContainerBlockioIoQueuedRecursive          metricInfo
+	ContainerBlockioIoServiceBytesRecursive    metricInfo
+	ContainerBlockioIoServiceTimeRecursive     metricInfo
+	ContainerBlockioIoServicedRecursive        metricInfo
+	ContainerBlockioIoTimeRecursive            metricInfo
+	ContainerBlockioIoWaitTimeRecursive        metricInfo
+	ContainerBlockioSectorsRecursive           metricInfo
+	ContainerCPULimit                          metricInfo
+	ContainerCPULogicalCount                   metricInfo
+	ContainerCPUShares                         metricInfo
+	ContainerCPUThrottlingDataPeriods          metricInfo
+	ContainerCPUThrottlingDataThrottledPeriods metricInfo
+	ContainerCPUThrottlingDataThrottledTime    metricInfo
+	ContainerCPUUsageKernelmode                metricInfo
+	ContainerCPUUsagePercpu                    metricInfo
+	ContainerCPUUsageSystem                    metricInfo
+	ContainerCPUUsageTotal                     metricInfo
+	ContainerCPUUsageUsermode                  metricInfo
+	ContainerCPUUtilization                    metricInfo
+	ContainerMemoryActiveAnon                  metricInfo
+	ContainerMemoryActiveFile                  metricInfo
+	ContainerMemoryAnon                        metricInfo
+	ContainerMemoryCache                       metricInfo
+	ContainerMemoryDirty                       metricInfo
+	ContainerMemoryFails                       metricInfo
+	ContainerMemoryFile                        metricInfo
+	ContainerMemoryHierarchicalMemoryLimit     metricInfo
+	ContainerMemoryHierarchicalMemswLimit      metricInfo
+	ContainerMemoryInactiveAnon                metricInfo
+	ContainerMemoryInactiveFile                metricInfo
+	ContainerMemoryMappedFile                  metricInfo
+	ContainerMemoryPercent                     metricInfo
+	ContainerMemoryPgfault                     metricInfo
+	ContainerMemoryPgmajfault                  metricInfo
+	ContainerMemoryPgpgin                      metricInfo
+	ContainerMemoryPgpgout                     metricInfo
+	ContainerMemoryRss                         metricInfo
+	ContainerMemoryRssHuge                     metricInfo
+	ContainerMemoryTotalActiveAnon             metricInfo
+	ContainerMemoryTotalActiveFile             metricInfo
+	ContainerMemoryTotalCache                  metricInfo
+	ContainerMemoryTotalDirty                  metricInfo
+	ContainerMemoryTotalInactiveAnon           metricInfo
+	ContainerMemoryTotalInactiveFile           metricInfo
+	ContainerMemoryTotalMappedFile             metricInfo
+	ContainerMemoryTotalPgfault                metricInfo
+	ContainerMemoryTotalPgmajfault             metricInfo
+	ContainerMemoryTotalPgpgin                 metricInfo
+	ContainerMemoryTotalPgpgout                metricInfo
+	ContainerMemoryTotalRss                    metricInfo
+	ContainerMemoryTotalRssHuge                metricInfo
+	ContainerMemoryTotalUnevictable            metricInfo
+	ContainerMemoryTotalWriteback              metricInfo
+	ContainerMemoryUnevictable                 metricInfo
+	ContainerMemoryUsageLimit                  metricInfo
+	ContainerMemoryUsageMax                    metricInfo
+	ContainerMemoryUsageTotal                  metricInfo
+	ContainerMemoryWriteback                   metricInfo
+	ContainerNetworkIoUsageRxBytes             metricInfo
+	ContainerNetworkIoUsageRxDropped           metricInfo
+	ContainerNetworkIoUsageRxErrors            metricInfo
+	ContainerNetworkIoUsageRxPackets           metricInfo
+	ContainerNetworkIoUsageTxBytes             metricInfo
+	ContainerNetworkIoUsageTxDropped           metricInfo
+	ContainerNetworkIoUsageTxErrors            metricInfo
+	ContainerNetworkIoUsageTxPackets           metricInfo
+	ContainerPidsCount                         metricInfo
+	ContainerPidsLimit                         metricInfo
+	ContainerRestarts                          metricInfo
+	ContainerStateHealthStatus                 metricInfo
+	ContainerStateStatus                       metricInfo
+	ContainerUptime                            metricInfo
+}
+
+type metricInfo struct {
+	Name       string
+	Attributes []string
+}
+
 type metricContainerBlockioIoMergedRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                // data buffer for generated metric.
+	config        ContainerBlockioIoMergedRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                           // max observed number of data points added to the metric.
+	aggDataPoints []int64                                       // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.io_merged_recursive metric with initial data.
@@ -28,19 +446,55 @@ func (m *metricContainerBlockioIoMergedRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioIoMergedRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoMergedRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoMergedRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoMergedRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -53,14 +507,20 @@ func (m *metricContainerBlockioIoMergedRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioIoMergedRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioIoMergedRecursive(cfg MetricConfig) metricContainerBlockioIoMergedRecursive {
+func newMetricContainerBlockioIoMergedRecursive(cfg ContainerBlockioIoMergedRecursiveMetricConfig) metricContainerBlockioIoMergedRecursive {
 	m := metricContainerBlockioIoMergedRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -69,9 +529,11 @@ func newMetricContainerBlockioIoMergedRecursive(cfg MetricConfig) metricContaine
 }
 
 type metricContainerBlockioIoQueuedRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                // data buffer for generated metric.
+	config        ContainerBlockioIoQueuedRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                           // max observed number of data points added to the metric.
+	aggDataPoints []int64                                       // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.io_queued_recursive metric with initial data.
@@ -83,19 +545,55 @@ func (m *metricContainerBlockioIoQueuedRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioIoQueuedRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoQueuedRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoQueuedRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoQueuedRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -108,14 +606,20 @@ func (m *metricContainerBlockioIoQueuedRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioIoQueuedRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioIoQueuedRecursive(cfg MetricConfig) metricContainerBlockioIoQueuedRecursive {
+func newMetricContainerBlockioIoQueuedRecursive(cfg ContainerBlockioIoQueuedRecursiveMetricConfig) metricContainerBlockioIoQueuedRecursive {
 	m := metricContainerBlockioIoQueuedRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -124,9 +628,11 @@ func newMetricContainerBlockioIoQueuedRecursive(cfg MetricConfig) metricContaine
 }
 
 type metricContainerBlockioIoServiceBytesRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                      // data buffer for generated metric.
+	config        ContainerBlockioIoServiceBytesRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.io_service_bytes_recursive metric with initial data.
@@ -138,19 +644,55 @@ func (m *metricContainerBlockioIoServiceBytesRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioIoServiceBytesRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServiceBytesRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServiceBytesRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServiceBytesRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -163,14 +705,20 @@ func (m *metricContainerBlockioIoServiceBytesRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioIoServiceBytesRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioIoServiceBytesRecursive(cfg MetricConfig) metricContainerBlockioIoServiceBytesRecursive {
+func newMetricContainerBlockioIoServiceBytesRecursive(cfg ContainerBlockioIoServiceBytesRecursiveMetricConfig) metricContainerBlockioIoServiceBytesRecursive {
 	m := metricContainerBlockioIoServiceBytesRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -179,9 +727,11 @@ func newMetricContainerBlockioIoServiceBytesRecursive(cfg MetricConfig) metricCo
 }
 
 type metricContainerBlockioIoServiceTimeRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                     // data buffer for generated metric.
+	config        ContainerBlockioIoServiceTimeRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                                // max observed number of data points added to the metric.
+	aggDataPoints []int64                                            // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                     // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.io_service_time_recursive metric with initial data.
@@ -193,19 +743,55 @@ func (m *metricContainerBlockioIoServiceTimeRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioIoServiceTimeRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServiceTimeRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServiceTimeRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServiceTimeRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -218,14 +804,20 @@ func (m *metricContainerBlockioIoServiceTimeRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioIoServiceTimeRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioIoServiceTimeRecursive(cfg MetricConfig) metricContainerBlockioIoServiceTimeRecursive {
+func newMetricContainerBlockioIoServiceTimeRecursive(cfg ContainerBlockioIoServiceTimeRecursiveMetricConfig) metricContainerBlockioIoServiceTimeRecursive {
 	m := metricContainerBlockioIoServiceTimeRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -234,9 +826,11 @@ func newMetricContainerBlockioIoServiceTimeRecursive(cfg MetricConfig) metricCon
 }
 
 type metricContainerBlockioIoServicedRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                  // data buffer for generated metric.
+	config        ContainerBlockioIoServicedRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                             // max observed number of data points added to the metric.
+	aggDataPoints []int64                                         // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                  // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.io_serviced_recursive metric with initial data.
@@ -248,19 +842,55 @@ func (m *metricContainerBlockioIoServicedRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioIoServicedRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServicedRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServicedRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoServicedRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -273,14 +903,20 @@ func (m *metricContainerBlockioIoServicedRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioIoServicedRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioIoServicedRecursive(cfg MetricConfig) metricContainerBlockioIoServicedRecursive {
+func newMetricContainerBlockioIoServicedRecursive(cfg ContainerBlockioIoServicedRecursiveMetricConfig) metricContainerBlockioIoServicedRecursive {
 	m := metricContainerBlockioIoServicedRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -289,9 +925,11 @@ func newMetricContainerBlockioIoServicedRecursive(cfg MetricConfig) metricContai
 }
 
 type metricContainerBlockioIoTimeRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                              // data buffer for generated metric.
+	config        ContainerBlockioIoTimeRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                         // max observed number of data points added to the metric.
+	aggDataPoints []int64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                              // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.io_time_recursive metric with initial data.
@@ -303,19 +941,55 @@ func (m *metricContainerBlockioIoTimeRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioIoTimeRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoTimeRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoTimeRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoTimeRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -328,14 +1002,20 @@ func (m *metricContainerBlockioIoTimeRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioIoTimeRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioIoTimeRecursive(cfg MetricConfig) metricContainerBlockioIoTimeRecursive {
+func newMetricContainerBlockioIoTimeRecursive(cfg ContainerBlockioIoTimeRecursiveMetricConfig) metricContainerBlockioIoTimeRecursive {
 	m := metricContainerBlockioIoTimeRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -344,9 +1024,11 @@ func newMetricContainerBlockioIoTimeRecursive(cfg MetricConfig) metricContainerB
 }
 
 type metricContainerBlockioIoWaitTimeRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                  // data buffer for generated metric.
+	config        ContainerBlockioIoWaitTimeRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                             // max observed number of data points added to the metric.
+	aggDataPoints []int64                                         // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                  // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.io_wait_time_recursive metric with initial data.
@@ -358,19 +1040,55 @@ func (m *metricContainerBlockioIoWaitTimeRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioIoWaitTimeRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoWaitTimeRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoWaitTimeRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioIoWaitTimeRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -383,14 +1101,20 @@ func (m *metricContainerBlockioIoWaitTimeRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioIoWaitTimeRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioIoWaitTimeRecursive(cfg MetricConfig) metricContainerBlockioIoWaitTimeRecursive {
+func newMetricContainerBlockioIoWaitTimeRecursive(cfg ContainerBlockioIoWaitTimeRecursiveMetricConfig) metricContainerBlockioIoWaitTimeRecursive {
 	m := metricContainerBlockioIoWaitTimeRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -399,9 +1123,11 @@ func newMetricContainerBlockioIoWaitTimeRecursive(cfg MetricConfig) metricContai
 }
 
 type metricContainerBlockioSectorsRecursive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        ContainerBlockioSectorsRecursiveMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.blockio.sectors_recursive metric with initial data.
@@ -413,19 +1139,55 @@ func (m *metricContainerBlockioSectorsRecursive) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerBlockioSectorsRecursive) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, deviceMajorAttributeValue string, deviceMinorAttributeValue string, operationAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioSectorsRecursiveMetricAttributeKeyDeviceMajor) {
+		dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioSectorsRecursiveMetricAttributeKeyDeviceMinor) {
+		dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, ContainerBlockioSectorsRecursiveMetricAttributeKeyOperation) {
+		dp.Attributes().PutStr("operation", operationAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("device_major", deviceMajorAttributeValue)
-	dp.Attributes().PutStr("device_minor", deviceMinorAttributeValue)
-	dp.Attributes().PutStr("operation", operationAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -438,14 +1200,20 @@ func (m *metricContainerBlockioSectorsRecursive) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerBlockioSectorsRecursive) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerBlockioSectorsRecursive(cfg MetricConfig) metricContainerBlockioSectorsRecursive {
+func newMetricContainerBlockioSectorsRecursive(cfg ContainerBlockioSectorsRecursiveMetricConfig) metricContainerBlockioSectorsRecursive {
 	m := metricContainerBlockioSectorsRecursive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -454,9 +1222,9 @@ func newMetricContainerBlockioSectorsRecursive(cfg MetricConfig) metricContainer
 }
 
 type metricContainerCPULimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                // data buffer for generated metric.
+	config   ContainerCPULimitMetricConfig // metric config provided by user.
+	capacity int                           // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.limit metric with initial data.
@@ -493,8 +1261,9 @@ func (m *metricContainerCPULimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPULimit(cfg MetricConfig) metricContainerCPULimit {
+func newMetricContainerCPULimit(cfg ContainerCPULimitMetricConfig) metricContainerCPULimit {
 	m := metricContainerCPULimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -503,9 +1272,9 @@ func newMetricContainerCPULimit(cfg MetricConfig) metricContainerCPULimit {
 }
 
 type metricContainerCPULogicalCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   ContainerCPULogicalCountMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.logical.count metric with initial data.
@@ -542,8 +1311,9 @@ func (m *metricContainerCPULogicalCount) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPULogicalCount(cfg MetricConfig) metricContainerCPULogicalCount {
+func newMetricContainerCPULogicalCount(cfg ContainerCPULogicalCountMetricConfig) metricContainerCPULogicalCount {
 	m := metricContainerCPULogicalCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -552,9 +1322,9 @@ func newMetricContainerCPULogicalCount(cfg MetricConfig) metricContainerCPULogic
 }
 
 type metricContainerCPUShares struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                 // data buffer for generated metric.
+	config   ContainerCPUSharesMetricConfig // metric config provided by user.
+	capacity int                            // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.shares metric with initial data.
@@ -591,8 +1361,9 @@ func (m *metricContainerCPUShares) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPUShares(cfg MetricConfig) metricContainerCPUShares {
+func newMetricContainerCPUShares(cfg ContainerCPUSharesMetricConfig) metricContainerCPUShares {
 	m := metricContainerCPUShares{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -601,9 +1372,9 @@ func newMetricContainerCPUShares(cfg MetricConfig) metricContainerCPUShares {
 }
 
 type metricContainerCPUThrottlingDataPeriods struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                // data buffer for generated metric.
+	config   ContainerCPUThrottlingDataPeriodsMetricConfig // metric config provided by user.
+	capacity int                                           // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.throttling_data.periods metric with initial data.
@@ -642,8 +1413,9 @@ func (m *metricContainerCPUThrottlingDataPeriods) emit(metrics pmetric.MetricSli
 	}
 }
 
-func newMetricContainerCPUThrottlingDataPeriods(cfg MetricConfig) metricContainerCPUThrottlingDataPeriods {
+func newMetricContainerCPUThrottlingDataPeriods(cfg ContainerCPUThrottlingDataPeriodsMetricConfig) metricContainerCPUThrottlingDataPeriods {
 	m := metricContainerCPUThrottlingDataPeriods{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -652,9 +1424,9 @@ func newMetricContainerCPUThrottlingDataPeriods(cfg MetricConfig) metricContaine
 }
 
 type metricContainerCPUThrottlingDataThrottledPeriods struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                         // data buffer for generated metric.
+	config   ContainerCPUThrottlingDataThrottledPeriodsMetricConfig // metric config provided by user.
+	capacity int                                                    // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.throttling_data.throttled_periods metric with initial data.
@@ -693,8 +1465,9 @@ func (m *metricContainerCPUThrottlingDataThrottledPeriods) emit(metrics pmetric.
 	}
 }
 
-func newMetricContainerCPUThrottlingDataThrottledPeriods(cfg MetricConfig) metricContainerCPUThrottlingDataThrottledPeriods {
+func newMetricContainerCPUThrottlingDataThrottledPeriods(cfg ContainerCPUThrottlingDataThrottledPeriodsMetricConfig) metricContainerCPUThrottlingDataThrottledPeriods {
 	m := metricContainerCPUThrottlingDataThrottledPeriods{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -703,9 +1476,9 @@ func newMetricContainerCPUThrottlingDataThrottledPeriods(cfg MetricConfig) metri
 }
 
 type metricContainerCPUThrottlingDataThrottledTime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                      // data buffer for generated metric.
+	config   ContainerCPUThrottlingDataThrottledTimeMetricConfig // metric config provided by user.
+	capacity int                                                 // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.throttling_data.throttled_time metric with initial data.
@@ -744,8 +1517,9 @@ func (m *metricContainerCPUThrottlingDataThrottledTime) emit(metrics pmetric.Met
 	}
 }
 
-func newMetricContainerCPUThrottlingDataThrottledTime(cfg MetricConfig) metricContainerCPUThrottlingDataThrottledTime {
+func newMetricContainerCPUThrottlingDataThrottledTime(cfg ContainerCPUThrottlingDataThrottledTimeMetricConfig) metricContainerCPUThrottlingDataThrottledTime {
 	m := metricContainerCPUThrottlingDataThrottledTime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -754,9 +1528,9 @@ func newMetricContainerCPUThrottlingDataThrottledTime(cfg MetricConfig) metricCo
 }
 
 type metricContainerCPUUsageKernelmode struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   ContainerCPUUsageKernelmodeMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.usage.kernelmode metric with initial data.
@@ -795,8 +1569,9 @@ func (m *metricContainerCPUUsageKernelmode) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPUUsageKernelmode(cfg MetricConfig) metricContainerCPUUsageKernelmode {
+func newMetricContainerCPUUsageKernelmode(cfg ContainerCPUUsageKernelmodeMetricConfig) metricContainerCPUUsageKernelmode {
 	m := metricContainerCPUUsageKernelmode{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -805,9 +1580,11 @@ func newMetricContainerCPUUsageKernelmode(cfg MetricConfig) metricContainerCPUUs
 }
 
 type metricContainerCPUUsagePercpu struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                      // data buffer for generated metric.
+	config        ContainerCPUUsagePercpuMetricConfig // metric config provided by user.
+	capacity      int                                 // max observed number of data points added to the metric.
+	aggDataPoints []int64                             // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                      // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.cpu.usage.percpu metric with initial data.
@@ -819,17 +1596,49 @@ func (m *metricContainerCPUUsagePercpu) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerCPUUsagePercpu) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, coreAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerCPUUsagePercpuMetricAttributeKeyCore) {
+		dp.Attributes().PutStr("core", coreAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("core", coreAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -842,14 +1651,20 @@ func (m *metricContainerCPUUsagePercpu) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerCPUUsagePercpu) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerCPUUsagePercpu(cfg MetricConfig) metricContainerCPUUsagePercpu {
+func newMetricContainerCPUUsagePercpu(cfg ContainerCPUUsagePercpuMetricConfig) metricContainerCPUUsagePercpu {
 	m := metricContainerCPUUsagePercpu{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -858,9 +1673,9 @@ func newMetricContainerCPUUsagePercpu(cfg MetricConfig) metricContainerCPUUsageP
 }
 
 type metricContainerCPUUsageSystem struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   ContainerCPUUsageSystemMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.usage.system metric with initial data.
@@ -899,8 +1714,9 @@ func (m *metricContainerCPUUsageSystem) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPUUsageSystem(cfg MetricConfig) metricContainerCPUUsageSystem {
+func newMetricContainerCPUUsageSystem(cfg ContainerCPUUsageSystemMetricConfig) metricContainerCPUUsageSystem {
 	m := metricContainerCPUUsageSystem{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -909,9 +1725,9 @@ func newMetricContainerCPUUsageSystem(cfg MetricConfig) metricContainerCPUUsageS
 }
 
 type metricContainerCPUUsageTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   ContainerCPUUsageTotalMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.usage.total metric with initial data.
@@ -950,8 +1766,9 @@ func (m *metricContainerCPUUsageTotal) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPUUsageTotal(cfg MetricConfig) metricContainerCPUUsageTotal {
+func newMetricContainerCPUUsageTotal(cfg ContainerCPUUsageTotalMetricConfig) metricContainerCPUUsageTotal {
 	m := metricContainerCPUUsageTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -960,9 +1777,9 @@ func newMetricContainerCPUUsageTotal(cfg MetricConfig) metricContainerCPUUsageTo
 }
 
 type metricContainerCPUUsageUsermode struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerCPUUsageUsermodeMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.usage.usermode metric with initial data.
@@ -1001,8 +1818,9 @@ func (m *metricContainerCPUUsageUsermode) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPUUsageUsermode(cfg MetricConfig) metricContainerCPUUsageUsermode {
+func newMetricContainerCPUUsageUsermode(cfg ContainerCPUUsageUsermodeMetricConfig) metricContainerCPUUsageUsermode {
 	m := metricContainerCPUUsageUsermode{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1011,9 +1829,9 @@ func newMetricContainerCPUUsageUsermode(cfg MetricConfig) metricContainerCPUUsag
 }
 
 type metricContainerCPUUtilization struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   ContainerCPUUtilizationMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills container.cpu.utilization metric with initial data.
@@ -1050,8 +1868,9 @@ func (m *metricContainerCPUUtilization) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerCPUUtilization(cfg MetricConfig) metricContainerCPUUtilization {
+func newMetricContainerCPUUtilization(cfg ContainerCPUUtilizationMetricConfig) metricContainerCPUUtilization {
 	m := metricContainerCPUUtilization{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1060,9 +1879,9 @@ func newMetricContainerCPUUtilization(cfg MetricConfig) metricContainerCPUUtiliz
 }
 
 type metricContainerMemoryActiveAnon struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryActiveAnonMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.active_anon metric with initial data.
@@ -1101,8 +1920,9 @@ func (m *metricContainerMemoryActiveAnon) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryActiveAnon(cfg MetricConfig) metricContainerMemoryActiveAnon {
+func newMetricContainerMemoryActiveAnon(cfg ContainerMemoryActiveAnonMetricConfig) metricContainerMemoryActiveAnon {
 	m := metricContainerMemoryActiveAnon{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1111,9 +1931,9 @@ func newMetricContainerMemoryActiveAnon(cfg MetricConfig) metricContainerMemoryA
 }
 
 type metricContainerMemoryActiveFile struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryActiveFileMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.active_file metric with initial data.
@@ -1152,8 +1972,9 @@ func (m *metricContainerMemoryActiveFile) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryActiveFile(cfg MetricConfig) metricContainerMemoryActiveFile {
+func newMetricContainerMemoryActiveFile(cfg ContainerMemoryActiveFileMetricConfig) metricContainerMemoryActiveFile {
 	m := metricContainerMemoryActiveFile{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1162,9 +1983,9 @@ func newMetricContainerMemoryActiveFile(cfg MetricConfig) metricContainerMemoryA
 }
 
 type metricContainerMemoryAnon struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                  // data buffer for generated metric.
+	config   ContainerMemoryAnonMetricConfig // metric config provided by user.
+	capacity int                             // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.anon metric with initial data.
@@ -1203,8 +2024,9 @@ func (m *metricContainerMemoryAnon) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryAnon(cfg MetricConfig) metricContainerMemoryAnon {
+func newMetricContainerMemoryAnon(cfg ContainerMemoryAnonMetricConfig) metricContainerMemoryAnon {
 	m := metricContainerMemoryAnon{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1213,9 +2035,9 @@ func newMetricContainerMemoryAnon(cfg MetricConfig) metricContainerMemoryAnon {
 }
 
 type metricContainerMemoryCache struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                   // data buffer for generated metric.
+	config   ContainerMemoryCacheMetricConfig // metric config provided by user.
+	capacity int                              // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.cache metric with initial data.
@@ -1254,8 +2076,9 @@ func (m *metricContainerMemoryCache) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryCache(cfg MetricConfig) metricContainerMemoryCache {
+func newMetricContainerMemoryCache(cfg ContainerMemoryCacheMetricConfig) metricContainerMemoryCache {
 	m := metricContainerMemoryCache{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1264,9 +2087,9 @@ func newMetricContainerMemoryCache(cfg MetricConfig) metricContainerMemoryCache 
 }
 
 type metricContainerMemoryDirty struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                   // data buffer for generated metric.
+	config   ContainerMemoryDirtyMetricConfig // metric config provided by user.
+	capacity int                              // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.dirty metric with initial data.
@@ -1305,8 +2128,9 @@ func (m *metricContainerMemoryDirty) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryDirty(cfg MetricConfig) metricContainerMemoryDirty {
+func newMetricContainerMemoryDirty(cfg ContainerMemoryDirtyMetricConfig) metricContainerMemoryDirty {
 	m := metricContainerMemoryDirty{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1315,9 +2139,9 @@ func newMetricContainerMemoryDirty(cfg MetricConfig) metricContainerMemoryDirty 
 }
 
 type metricContainerMemoryFails struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                   // data buffer for generated metric.
+	config   ContainerMemoryFailsMetricConfig // metric config provided by user.
+	capacity int                              // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.fails metric with initial data.
@@ -1356,8 +2180,9 @@ func (m *metricContainerMemoryFails) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryFails(cfg MetricConfig) metricContainerMemoryFails {
+func newMetricContainerMemoryFails(cfg ContainerMemoryFailsMetricConfig) metricContainerMemoryFails {
 	m := metricContainerMemoryFails{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1366,9 +2191,9 @@ func newMetricContainerMemoryFails(cfg MetricConfig) metricContainerMemoryFails 
 }
 
 type metricContainerMemoryFile struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                  // data buffer for generated metric.
+	config   ContainerMemoryFileMetricConfig // metric config provided by user.
+	capacity int                             // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.file metric with initial data.
@@ -1407,8 +2232,9 @@ func (m *metricContainerMemoryFile) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryFile(cfg MetricConfig) metricContainerMemoryFile {
+func newMetricContainerMemoryFile(cfg ContainerMemoryFileMetricConfig) metricContainerMemoryFile {
 	m := metricContainerMemoryFile{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1417,9 +2243,9 @@ func newMetricContainerMemoryFile(cfg MetricConfig) metricContainerMemoryFile {
 }
 
 type metricContainerMemoryHierarchicalMemoryLimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                     // data buffer for generated metric.
+	config   ContainerMemoryHierarchicalMemoryLimitMetricConfig // metric config provided by user.
+	capacity int                                                // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.hierarchical_memory_limit metric with initial data.
@@ -1458,8 +2284,9 @@ func (m *metricContainerMemoryHierarchicalMemoryLimit) emit(metrics pmetric.Metr
 	}
 }
 
-func newMetricContainerMemoryHierarchicalMemoryLimit(cfg MetricConfig) metricContainerMemoryHierarchicalMemoryLimit {
+func newMetricContainerMemoryHierarchicalMemoryLimit(cfg ContainerMemoryHierarchicalMemoryLimitMetricConfig) metricContainerMemoryHierarchicalMemoryLimit {
 	m := metricContainerMemoryHierarchicalMemoryLimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1468,9 +2295,9 @@ func newMetricContainerMemoryHierarchicalMemoryLimit(cfg MetricConfig) metricCon
 }
 
 type metricContainerMemoryHierarchicalMemswLimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                    // data buffer for generated metric.
+	config   ContainerMemoryHierarchicalMemswLimitMetricConfig // metric config provided by user.
+	capacity int                                               // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.hierarchical_memsw_limit metric with initial data.
@@ -1509,8 +2336,9 @@ func (m *metricContainerMemoryHierarchicalMemswLimit) emit(metrics pmetric.Metri
 	}
 }
 
-func newMetricContainerMemoryHierarchicalMemswLimit(cfg MetricConfig) metricContainerMemoryHierarchicalMemswLimit {
+func newMetricContainerMemoryHierarchicalMemswLimit(cfg ContainerMemoryHierarchicalMemswLimitMetricConfig) metricContainerMemoryHierarchicalMemswLimit {
 	m := metricContainerMemoryHierarchicalMemswLimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1519,9 +2347,9 @@ func newMetricContainerMemoryHierarchicalMemswLimit(cfg MetricConfig) metricCont
 }
 
 type metricContainerMemoryInactiveAnon struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   ContainerMemoryInactiveAnonMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.inactive_anon metric with initial data.
@@ -1560,8 +2388,9 @@ func (m *metricContainerMemoryInactiveAnon) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryInactiveAnon(cfg MetricConfig) metricContainerMemoryInactiveAnon {
+func newMetricContainerMemoryInactiveAnon(cfg ContainerMemoryInactiveAnonMetricConfig) metricContainerMemoryInactiveAnon {
 	m := metricContainerMemoryInactiveAnon{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1570,9 +2399,9 @@ func newMetricContainerMemoryInactiveAnon(cfg MetricConfig) metricContainerMemor
 }
 
 type metricContainerMemoryInactiveFile struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   ContainerMemoryInactiveFileMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.inactive_file metric with initial data.
@@ -1611,8 +2440,9 @@ func (m *metricContainerMemoryInactiveFile) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryInactiveFile(cfg MetricConfig) metricContainerMemoryInactiveFile {
+func newMetricContainerMemoryInactiveFile(cfg ContainerMemoryInactiveFileMetricConfig) metricContainerMemoryInactiveFile {
 	m := metricContainerMemoryInactiveFile{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1621,9 +2451,9 @@ func newMetricContainerMemoryInactiveFile(cfg MetricConfig) metricContainerMemor
 }
 
 type metricContainerMemoryMappedFile struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryMappedFileMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.mapped_file metric with initial data.
@@ -1662,8 +2492,9 @@ func (m *metricContainerMemoryMappedFile) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryMappedFile(cfg MetricConfig) metricContainerMemoryMappedFile {
+func newMetricContainerMemoryMappedFile(cfg ContainerMemoryMappedFileMetricConfig) metricContainerMemoryMappedFile {
 	m := metricContainerMemoryMappedFile{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1672,15 +2503,15 @@ func newMetricContainerMemoryMappedFile(cfg MetricConfig) metricContainerMemoryM
 }
 
 type metricContainerMemoryPercent struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   ContainerMemoryPercentMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.percent metric with initial data.
 func (m *metricContainerMemoryPercent) init() {
 	m.data.SetName("container.memory.percent")
-	m.data.SetDescription("Percentage of memory used.")
+	m.data.SetDescription("Percentage of memory used. Not supported on Windows.")
 	m.data.SetUnit("1")
 	m.data.SetEmptyGauge()
 }
@@ -1711,8 +2542,9 @@ func (m *metricContainerMemoryPercent) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryPercent(cfg MetricConfig) metricContainerMemoryPercent {
+func newMetricContainerMemoryPercent(cfg ContainerMemoryPercentMetricConfig) metricContainerMemoryPercent {
 	m := metricContainerMemoryPercent{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1721,9 +2553,9 @@ func newMetricContainerMemoryPercent(cfg MetricConfig) metricContainerMemoryPerc
 }
 
 type metricContainerMemoryPgfault struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   ContainerMemoryPgfaultMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.pgfault metric with initial data.
@@ -1762,8 +2594,9 @@ func (m *metricContainerMemoryPgfault) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryPgfault(cfg MetricConfig) metricContainerMemoryPgfault {
+func newMetricContainerMemoryPgfault(cfg ContainerMemoryPgfaultMetricConfig) metricContainerMemoryPgfault {
 	m := metricContainerMemoryPgfault{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1772,9 +2605,9 @@ func newMetricContainerMemoryPgfault(cfg MetricConfig) metricContainerMemoryPgfa
 }
 
 type metricContainerMemoryPgmajfault struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryPgmajfaultMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.pgmajfault metric with initial data.
@@ -1813,8 +2646,9 @@ func (m *metricContainerMemoryPgmajfault) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryPgmajfault(cfg MetricConfig) metricContainerMemoryPgmajfault {
+func newMetricContainerMemoryPgmajfault(cfg ContainerMemoryPgmajfaultMetricConfig) metricContainerMemoryPgmajfault {
 	m := metricContainerMemoryPgmajfault{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1823,9 +2657,9 @@ func newMetricContainerMemoryPgmajfault(cfg MetricConfig) metricContainerMemoryP
 }
 
 type metricContainerMemoryPgpgin struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                    // data buffer for generated metric.
+	config   ContainerMemoryPgpginMetricConfig // metric config provided by user.
+	capacity int                               // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.pgpgin metric with initial data.
@@ -1864,8 +2698,9 @@ func (m *metricContainerMemoryPgpgin) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryPgpgin(cfg MetricConfig) metricContainerMemoryPgpgin {
+func newMetricContainerMemoryPgpgin(cfg ContainerMemoryPgpginMetricConfig) metricContainerMemoryPgpgin {
 	m := metricContainerMemoryPgpgin{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1874,9 +2709,9 @@ func newMetricContainerMemoryPgpgin(cfg MetricConfig) metricContainerMemoryPgpgi
 }
 
 type metricContainerMemoryPgpgout struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   ContainerMemoryPgpgoutMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.pgpgout metric with initial data.
@@ -1915,8 +2750,9 @@ func (m *metricContainerMemoryPgpgout) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryPgpgout(cfg MetricConfig) metricContainerMemoryPgpgout {
+func newMetricContainerMemoryPgpgout(cfg ContainerMemoryPgpgoutMetricConfig) metricContainerMemoryPgpgout {
 	m := metricContainerMemoryPgpgout{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1925,9 +2761,9 @@ func newMetricContainerMemoryPgpgout(cfg MetricConfig) metricContainerMemoryPgpg
 }
 
 type metricContainerMemoryRss struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                 // data buffer for generated metric.
+	config   ContainerMemoryRssMetricConfig // metric config provided by user.
+	capacity int                            // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.rss metric with initial data.
@@ -1966,8 +2802,9 @@ func (m *metricContainerMemoryRss) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryRss(cfg MetricConfig) metricContainerMemoryRss {
+func newMetricContainerMemoryRss(cfg ContainerMemoryRssMetricConfig) metricContainerMemoryRss {
 	m := metricContainerMemoryRss{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1976,9 +2813,9 @@ func newMetricContainerMemoryRss(cfg MetricConfig) metricContainerMemoryRss {
 }
 
 type metricContainerMemoryRssHuge struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                     // data buffer for generated metric.
+	config   ContainerMemoryRssHugeMetricConfig // metric config provided by user.
+	capacity int                                // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.rss_huge metric with initial data.
@@ -2017,8 +2854,9 @@ func (m *metricContainerMemoryRssHuge) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryRssHuge(cfg MetricConfig) metricContainerMemoryRssHuge {
+func newMetricContainerMemoryRssHuge(cfg ContainerMemoryRssHugeMetricConfig) metricContainerMemoryRssHuge {
 	m := metricContainerMemoryRssHuge{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2027,9 +2865,9 @@ func newMetricContainerMemoryRssHuge(cfg MetricConfig) metricContainerMemoryRssH
 }
 
 type metricContainerMemoryTotalActiveAnon struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                             // data buffer for generated metric.
+	config   ContainerMemoryTotalActiveAnonMetricConfig // metric config provided by user.
+	capacity int                                        // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_active_anon metric with initial data.
@@ -2068,8 +2906,9 @@ func (m *metricContainerMemoryTotalActiveAnon) emit(metrics pmetric.MetricSlice)
 	}
 }
 
-func newMetricContainerMemoryTotalActiveAnon(cfg MetricConfig) metricContainerMemoryTotalActiveAnon {
+func newMetricContainerMemoryTotalActiveAnon(cfg ContainerMemoryTotalActiveAnonMetricConfig) metricContainerMemoryTotalActiveAnon {
 	m := metricContainerMemoryTotalActiveAnon{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2078,9 +2917,9 @@ func newMetricContainerMemoryTotalActiveAnon(cfg MetricConfig) metricContainerMe
 }
 
 type metricContainerMemoryTotalActiveFile struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                             // data buffer for generated metric.
+	config   ContainerMemoryTotalActiveFileMetricConfig // metric config provided by user.
+	capacity int                                        // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_active_file metric with initial data.
@@ -2119,8 +2958,9 @@ func (m *metricContainerMemoryTotalActiveFile) emit(metrics pmetric.MetricSlice)
 	}
 }
 
-func newMetricContainerMemoryTotalActiveFile(cfg MetricConfig) metricContainerMemoryTotalActiveFile {
+func newMetricContainerMemoryTotalActiveFile(cfg ContainerMemoryTotalActiveFileMetricConfig) metricContainerMemoryTotalActiveFile {
 	m := metricContainerMemoryTotalActiveFile{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2129,15 +2969,15 @@ func newMetricContainerMemoryTotalActiveFile(cfg MetricConfig) metricContainerMe
 }
 
 type metricContainerMemoryTotalCache struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryTotalCacheMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_cache metric with initial data.
 func (m *metricContainerMemoryTotalCache) init() {
 	m.data.SetName("container.memory.total_cache")
-	m.data.SetDescription("Total amount of memory used by the processes of this cgroup (and descendants) that can be associated with a block on a block device. Also accounts for memory used by tmpfs (Only available with cgroups v1).")
+	m.data.SetDescription("Total amount of memory used by the processes of this cgroup (and descendants) that can be associated with a block on a block device. Also accounts for memory used by tmpfs (Only available with cgroups v1). Not supported on Windows.")
 	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
@@ -2170,8 +3010,9 @@ func (m *metricContainerMemoryTotalCache) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryTotalCache(cfg MetricConfig) metricContainerMemoryTotalCache {
+func newMetricContainerMemoryTotalCache(cfg ContainerMemoryTotalCacheMetricConfig) metricContainerMemoryTotalCache {
 	m := metricContainerMemoryTotalCache{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2180,9 +3021,9 @@ func newMetricContainerMemoryTotalCache(cfg MetricConfig) metricContainerMemoryT
 }
 
 type metricContainerMemoryTotalDirty struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryTotalDirtyMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_dirty metric with initial data.
@@ -2221,8 +3062,9 @@ func (m *metricContainerMemoryTotalDirty) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryTotalDirty(cfg MetricConfig) metricContainerMemoryTotalDirty {
+func newMetricContainerMemoryTotalDirty(cfg ContainerMemoryTotalDirtyMetricConfig) metricContainerMemoryTotalDirty {
 	m := metricContainerMemoryTotalDirty{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2231,9 +3073,9 @@ func newMetricContainerMemoryTotalDirty(cfg MetricConfig) metricContainerMemoryT
 }
 
 type metricContainerMemoryTotalInactiveAnon struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                               // data buffer for generated metric.
+	config   ContainerMemoryTotalInactiveAnonMetricConfig // metric config provided by user.
+	capacity int                                          // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_inactive_anon metric with initial data.
@@ -2272,8 +3114,9 @@ func (m *metricContainerMemoryTotalInactiveAnon) emit(metrics pmetric.MetricSlic
 	}
 }
 
-func newMetricContainerMemoryTotalInactiveAnon(cfg MetricConfig) metricContainerMemoryTotalInactiveAnon {
+func newMetricContainerMemoryTotalInactiveAnon(cfg ContainerMemoryTotalInactiveAnonMetricConfig) metricContainerMemoryTotalInactiveAnon {
 	m := metricContainerMemoryTotalInactiveAnon{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2282,9 +3125,9 @@ func newMetricContainerMemoryTotalInactiveAnon(cfg MetricConfig) metricContainer
 }
 
 type metricContainerMemoryTotalInactiveFile struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                               // data buffer for generated metric.
+	config   ContainerMemoryTotalInactiveFileMetricConfig // metric config provided by user.
+	capacity int                                          // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_inactive_file metric with initial data.
@@ -2323,8 +3166,9 @@ func (m *metricContainerMemoryTotalInactiveFile) emit(metrics pmetric.MetricSlic
 	}
 }
 
-func newMetricContainerMemoryTotalInactiveFile(cfg MetricConfig) metricContainerMemoryTotalInactiveFile {
+func newMetricContainerMemoryTotalInactiveFile(cfg ContainerMemoryTotalInactiveFileMetricConfig) metricContainerMemoryTotalInactiveFile {
 	m := metricContainerMemoryTotalInactiveFile{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2333,9 +3177,9 @@ func newMetricContainerMemoryTotalInactiveFile(cfg MetricConfig) metricContainer
 }
 
 type metricContainerMemoryTotalMappedFile struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                             // data buffer for generated metric.
+	config   ContainerMemoryTotalMappedFileMetricConfig // metric config provided by user.
+	capacity int                                        // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_mapped_file metric with initial data.
@@ -2374,8 +3218,9 @@ func (m *metricContainerMemoryTotalMappedFile) emit(metrics pmetric.MetricSlice)
 	}
 }
 
-func newMetricContainerMemoryTotalMappedFile(cfg MetricConfig) metricContainerMemoryTotalMappedFile {
+func newMetricContainerMemoryTotalMappedFile(cfg ContainerMemoryTotalMappedFileMetricConfig) metricContainerMemoryTotalMappedFile {
 	m := metricContainerMemoryTotalMappedFile{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2384,9 +3229,9 @@ func newMetricContainerMemoryTotalMappedFile(cfg MetricConfig) metricContainerMe
 }
 
 type metricContainerMemoryTotalPgfault struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   ContainerMemoryTotalPgfaultMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_pgfault metric with initial data.
@@ -2425,8 +3270,9 @@ func (m *metricContainerMemoryTotalPgfault) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryTotalPgfault(cfg MetricConfig) metricContainerMemoryTotalPgfault {
+func newMetricContainerMemoryTotalPgfault(cfg ContainerMemoryTotalPgfaultMetricConfig) metricContainerMemoryTotalPgfault {
 	m := metricContainerMemoryTotalPgfault{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2435,9 +3281,9 @@ func newMetricContainerMemoryTotalPgfault(cfg MetricConfig) metricContainerMemor
 }
 
 type metricContainerMemoryTotalPgmajfault struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                             // data buffer for generated metric.
+	config   ContainerMemoryTotalPgmajfaultMetricConfig // metric config provided by user.
+	capacity int                                        // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_pgmajfault metric with initial data.
@@ -2476,8 +3322,9 @@ func (m *metricContainerMemoryTotalPgmajfault) emit(metrics pmetric.MetricSlice)
 	}
 }
 
-func newMetricContainerMemoryTotalPgmajfault(cfg MetricConfig) metricContainerMemoryTotalPgmajfault {
+func newMetricContainerMemoryTotalPgmajfault(cfg ContainerMemoryTotalPgmajfaultMetricConfig) metricContainerMemoryTotalPgmajfault {
 	m := metricContainerMemoryTotalPgmajfault{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2486,9 +3333,9 @@ func newMetricContainerMemoryTotalPgmajfault(cfg MetricConfig) metricContainerMe
 }
 
 type metricContainerMemoryTotalPgpgin struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                         // data buffer for generated metric.
+	config   ContainerMemoryTotalPgpginMetricConfig // metric config provided by user.
+	capacity int                                    // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_pgpgin metric with initial data.
@@ -2527,8 +3374,9 @@ func (m *metricContainerMemoryTotalPgpgin) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryTotalPgpgin(cfg MetricConfig) metricContainerMemoryTotalPgpgin {
+func newMetricContainerMemoryTotalPgpgin(cfg ContainerMemoryTotalPgpginMetricConfig) metricContainerMemoryTotalPgpgin {
 	m := metricContainerMemoryTotalPgpgin{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2537,9 +3385,9 @@ func newMetricContainerMemoryTotalPgpgin(cfg MetricConfig) metricContainerMemory
 }
 
 type metricContainerMemoryTotalPgpgout struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   ContainerMemoryTotalPgpgoutMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_pgpgout metric with initial data.
@@ -2578,8 +3426,9 @@ func (m *metricContainerMemoryTotalPgpgout) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryTotalPgpgout(cfg MetricConfig) metricContainerMemoryTotalPgpgout {
+func newMetricContainerMemoryTotalPgpgout(cfg ContainerMemoryTotalPgpgoutMetricConfig) metricContainerMemoryTotalPgpgout {
 	m := metricContainerMemoryTotalPgpgout{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2588,9 +3437,9 @@ func newMetricContainerMemoryTotalPgpgout(cfg MetricConfig) metricContainerMemor
 }
 
 type metricContainerMemoryTotalRss struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   ContainerMemoryTotalRssMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_rss metric with initial data.
@@ -2629,8 +3478,9 @@ func (m *metricContainerMemoryTotalRss) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryTotalRss(cfg MetricConfig) metricContainerMemoryTotalRss {
+func newMetricContainerMemoryTotalRss(cfg ContainerMemoryTotalRssMetricConfig) metricContainerMemoryTotalRss {
 	m := metricContainerMemoryTotalRss{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2639,9 +3489,9 @@ func newMetricContainerMemoryTotalRss(cfg MetricConfig) metricContainerMemoryTot
 }
 
 type metricContainerMemoryTotalRssHuge struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                          // data buffer for generated metric.
+	config   ContainerMemoryTotalRssHugeMetricConfig // metric config provided by user.
+	capacity int                                     // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_rss_huge metric with initial data.
@@ -2680,8 +3530,9 @@ func (m *metricContainerMemoryTotalRssHuge) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryTotalRssHuge(cfg MetricConfig) metricContainerMemoryTotalRssHuge {
+func newMetricContainerMemoryTotalRssHuge(cfg ContainerMemoryTotalRssHugeMetricConfig) metricContainerMemoryTotalRssHuge {
 	m := metricContainerMemoryTotalRssHuge{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2690,9 +3541,9 @@ func newMetricContainerMemoryTotalRssHuge(cfg MetricConfig) metricContainerMemor
 }
 
 type metricContainerMemoryTotalUnevictable struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                              // data buffer for generated metric.
+	config   ContainerMemoryTotalUnevictableMetricConfig // metric config provided by user.
+	capacity int                                         // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_unevictable metric with initial data.
@@ -2731,8 +3582,9 @@ func (m *metricContainerMemoryTotalUnevictable) emit(metrics pmetric.MetricSlice
 	}
 }
 
-func newMetricContainerMemoryTotalUnevictable(cfg MetricConfig) metricContainerMemoryTotalUnevictable {
+func newMetricContainerMemoryTotalUnevictable(cfg ContainerMemoryTotalUnevictableMetricConfig) metricContainerMemoryTotalUnevictable {
 	m := metricContainerMemoryTotalUnevictable{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2741,9 +3593,9 @@ func newMetricContainerMemoryTotalUnevictable(cfg MetricConfig) metricContainerM
 }
 
 type metricContainerMemoryTotalWriteback struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                            // data buffer for generated metric.
+	config   ContainerMemoryTotalWritebackMetricConfig // metric config provided by user.
+	capacity int                                       // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.total_writeback metric with initial data.
@@ -2782,8 +3634,9 @@ func (m *metricContainerMemoryTotalWriteback) emit(metrics pmetric.MetricSlice) 
 	}
 }
 
-func newMetricContainerMemoryTotalWriteback(cfg MetricConfig) metricContainerMemoryTotalWriteback {
+func newMetricContainerMemoryTotalWriteback(cfg ContainerMemoryTotalWritebackMetricConfig) metricContainerMemoryTotalWriteback {
 	m := metricContainerMemoryTotalWriteback{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2792,9 +3645,9 @@ func newMetricContainerMemoryTotalWriteback(cfg MetricConfig) metricContainerMem
 }
 
 type metricContainerMemoryUnevictable struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                         // data buffer for generated metric.
+	config   ContainerMemoryUnevictableMetricConfig // metric config provided by user.
+	capacity int                                    // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.unevictable metric with initial data.
@@ -2833,8 +3686,9 @@ func (m *metricContainerMemoryUnevictable) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryUnevictable(cfg MetricConfig) metricContainerMemoryUnevictable {
+func newMetricContainerMemoryUnevictable(cfg ContainerMemoryUnevictableMetricConfig) metricContainerMemoryUnevictable {
 	m := metricContainerMemoryUnevictable{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2843,15 +3697,15 @@ func newMetricContainerMemoryUnevictable(cfg MetricConfig) metricContainerMemory
 }
 
 type metricContainerMemoryUsageLimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryUsageLimitMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.usage.limit metric with initial data.
 func (m *metricContainerMemoryUsageLimit) init() {
 	m.data.SetName("container.memory.usage.limit")
-	m.data.SetDescription("Memory limit of the container.")
+	m.data.SetDescription("Memory limit of the container. Not supported on Windows.")
 	m.data.SetUnit("By")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(false)
@@ -2884,8 +3738,9 @@ func (m *metricContainerMemoryUsageLimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryUsageLimit(cfg MetricConfig) metricContainerMemoryUsageLimit {
+func newMetricContainerMemoryUsageLimit(cfg ContainerMemoryUsageLimitMetricConfig) metricContainerMemoryUsageLimit {
 	m := metricContainerMemoryUsageLimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2894,9 +3749,9 @@ func newMetricContainerMemoryUsageLimit(cfg MetricConfig) metricContainerMemoryU
 }
 
 type metricContainerMemoryUsageMax struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   ContainerMemoryUsageMaxMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.usage.max metric with initial data.
@@ -2935,8 +3790,9 @@ func (m *metricContainerMemoryUsageMax) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryUsageMax(cfg MetricConfig) metricContainerMemoryUsageMax {
+func newMetricContainerMemoryUsageMax(cfg ContainerMemoryUsageMaxMetricConfig) metricContainerMemoryUsageMax {
 	m := metricContainerMemoryUsageMax{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2945,9 +3801,9 @@ func newMetricContainerMemoryUsageMax(cfg MetricConfig) metricContainerMemoryUsa
 }
 
 type metricContainerMemoryUsageTotal struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   ContainerMemoryUsageTotalMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.usage.total metric with initial data.
@@ -2986,8 +3842,9 @@ func (m *metricContainerMemoryUsageTotal) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryUsageTotal(cfg MetricConfig) metricContainerMemoryUsageTotal {
+func newMetricContainerMemoryUsageTotal(cfg ContainerMemoryUsageTotalMetricConfig) metricContainerMemoryUsageTotal {
 	m := metricContainerMemoryUsageTotal{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -2996,9 +3853,9 @@ func newMetricContainerMemoryUsageTotal(cfg MetricConfig) metricContainerMemoryU
 }
 
 type metricContainerMemoryWriteback struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                       // data buffer for generated metric.
+	config   ContainerMemoryWritebackMetricConfig // metric config provided by user.
+	capacity int                                  // max observed number of data points added to the metric.
 }
 
 // init fills container.memory.writeback metric with initial data.
@@ -3037,8 +3894,9 @@ func (m *metricContainerMemoryWriteback) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerMemoryWriteback(cfg MetricConfig) metricContainerMemoryWriteback {
+func newMetricContainerMemoryWriteback(cfg ContainerMemoryWritebackMetricConfig) metricContainerMemoryWriteback {
 	m := metricContainerMemoryWriteback{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3047,9 +3905,11 @@ func newMetricContainerMemoryWriteback(cfg MetricConfig) metricContainerMemoryWr
 }
 
 type metricContainerNetworkIoUsageRxBytes struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                             // data buffer for generated metric.
+	config        ContainerNetworkIoUsageRxBytesMetricConfig // metric config provided by user.
+	capacity      int                                        // max observed number of data points added to the metric.
+	aggDataPoints []int64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.rx_bytes metric with initial data.
@@ -3061,17 +3921,49 @@ func (m *metricContainerNetworkIoUsageRxBytes) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageRxBytes) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageRxBytesMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3084,14 +3976,20 @@ func (m *metricContainerNetworkIoUsageRxBytes) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageRxBytes) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageRxBytes(cfg MetricConfig) metricContainerNetworkIoUsageRxBytes {
+func newMetricContainerNetworkIoUsageRxBytes(cfg ContainerNetworkIoUsageRxBytesMetricConfig) metricContainerNetworkIoUsageRxBytes {
 	m := metricContainerNetworkIoUsageRxBytes{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3100,9 +3998,11 @@ func newMetricContainerNetworkIoUsageRxBytes(cfg MetricConfig) metricContainerNe
 }
 
 type metricContainerNetworkIoUsageRxDropped struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        ContainerNetworkIoUsageRxDroppedMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.rx_dropped metric with initial data.
@@ -3114,17 +4014,49 @@ func (m *metricContainerNetworkIoUsageRxDropped) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageRxDropped) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageRxDroppedMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3137,14 +4069,20 @@ func (m *metricContainerNetworkIoUsageRxDropped) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageRxDropped) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageRxDropped(cfg MetricConfig) metricContainerNetworkIoUsageRxDropped {
+func newMetricContainerNetworkIoUsageRxDropped(cfg ContainerNetworkIoUsageRxDroppedMetricConfig) metricContainerNetworkIoUsageRxDropped {
 	m := metricContainerNetworkIoUsageRxDropped{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3153,31 +4091,65 @@ func newMetricContainerNetworkIoUsageRxDropped(cfg MetricConfig) metricContainer
 }
 
 type metricContainerNetworkIoUsageRxErrors struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                              // data buffer for generated metric.
+	config        ContainerNetworkIoUsageRxErrorsMetricConfig // metric config provided by user.
+	capacity      int                                         // max observed number of data points added to the metric.
+	aggDataPoints []int64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                              // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.rx_errors metric with initial data.
 func (m *metricContainerNetworkIoUsageRxErrors) init() {
 	m.data.SetName("container.network.io.usage.rx_errors")
-	m.data.SetDescription("Received errors.")
+	m.data.SetDescription("Received errors. Not supported on Windows.")
 	m.data.SetUnit("{errors}")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageRxErrors) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageRxErrorsMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3190,14 +4162,20 @@ func (m *metricContainerNetworkIoUsageRxErrors) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageRxErrors) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageRxErrors(cfg MetricConfig) metricContainerNetworkIoUsageRxErrors {
+func newMetricContainerNetworkIoUsageRxErrors(cfg ContainerNetworkIoUsageRxErrorsMetricConfig) metricContainerNetworkIoUsageRxErrors {
 	m := metricContainerNetworkIoUsageRxErrors{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3206,9 +4184,11 @@ func newMetricContainerNetworkIoUsageRxErrors(cfg MetricConfig) metricContainerN
 }
 
 type metricContainerNetworkIoUsageRxPackets struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        ContainerNetworkIoUsageRxPacketsMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.rx_packets metric with initial data.
@@ -3220,17 +4200,49 @@ func (m *metricContainerNetworkIoUsageRxPackets) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageRxPackets) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageRxPacketsMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3243,14 +4255,20 @@ func (m *metricContainerNetworkIoUsageRxPackets) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageRxPackets) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageRxPackets(cfg MetricConfig) metricContainerNetworkIoUsageRxPackets {
+func newMetricContainerNetworkIoUsageRxPackets(cfg ContainerNetworkIoUsageRxPacketsMetricConfig) metricContainerNetworkIoUsageRxPackets {
 	m := metricContainerNetworkIoUsageRxPackets{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3259,9 +4277,11 @@ func newMetricContainerNetworkIoUsageRxPackets(cfg MetricConfig) metricContainer
 }
 
 type metricContainerNetworkIoUsageTxBytes struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                             // data buffer for generated metric.
+	config        ContainerNetworkIoUsageTxBytesMetricConfig // metric config provided by user.
+	capacity      int                                        // max observed number of data points added to the metric.
+	aggDataPoints []int64                                    // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                             // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.tx_bytes metric with initial data.
@@ -3273,17 +4293,49 @@ func (m *metricContainerNetworkIoUsageTxBytes) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageTxBytes) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageTxBytesMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3296,14 +4348,20 @@ func (m *metricContainerNetworkIoUsageTxBytes) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageTxBytes) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageTxBytes(cfg MetricConfig) metricContainerNetworkIoUsageTxBytes {
+func newMetricContainerNetworkIoUsageTxBytes(cfg ContainerNetworkIoUsageTxBytesMetricConfig) metricContainerNetworkIoUsageTxBytes {
 	m := metricContainerNetworkIoUsageTxBytes{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3312,9 +4370,11 @@ func newMetricContainerNetworkIoUsageTxBytes(cfg MetricConfig) metricContainerNe
 }
 
 type metricContainerNetworkIoUsageTxDropped struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        ContainerNetworkIoUsageTxDroppedMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.tx_dropped metric with initial data.
@@ -3326,17 +4386,49 @@ func (m *metricContainerNetworkIoUsageTxDropped) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageTxDropped) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageTxDroppedMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3349,14 +4441,20 @@ func (m *metricContainerNetworkIoUsageTxDropped) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageTxDropped) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageTxDropped(cfg MetricConfig) metricContainerNetworkIoUsageTxDropped {
+func newMetricContainerNetworkIoUsageTxDropped(cfg ContainerNetworkIoUsageTxDroppedMetricConfig) metricContainerNetworkIoUsageTxDropped {
 	m := metricContainerNetworkIoUsageTxDropped{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3365,31 +4463,65 @@ func newMetricContainerNetworkIoUsageTxDropped(cfg MetricConfig) metricContainer
 }
 
 type metricContainerNetworkIoUsageTxErrors struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                              // data buffer for generated metric.
+	config        ContainerNetworkIoUsageTxErrorsMetricConfig // metric config provided by user.
+	capacity      int                                         // max observed number of data points added to the metric.
+	aggDataPoints []int64                                     // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                              // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.tx_errors metric with initial data.
 func (m *metricContainerNetworkIoUsageTxErrors) init() {
 	m.data.SetName("container.network.io.usage.tx_errors")
-	m.data.SetDescription("Sent errors.")
+	m.data.SetDescription("Sent errors. Not supported on Windows.")
 	m.data.SetUnit("{errors}")
 	m.data.SetEmptySum()
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageTxErrors) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageTxErrorsMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3402,14 +4534,20 @@ func (m *metricContainerNetworkIoUsageTxErrors) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageTxErrors) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageTxErrors(cfg MetricConfig) metricContainerNetworkIoUsageTxErrors {
+func newMetricContainerNetworkIoUsageTxErrors(cfg ContainerNetworkIoUsageTxErrorsMetricConfig) metricContainerNetworkIoUsageTxErrors {
 	m := metricContainerNetworkIoUsageTxErrors{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3418,9 +4556,11 @@ func newMetricContainerNetworkIoUsageTxErrors(cfg MetricConfig) metricContainerN
 }
 
 type metricContainerNetworkIoUsageTxPackets struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                               // data buffer for generated metric.
+	config        ContainerNetworkIoUsageTxPacketsMetricConfig // metric config provided by user.
+	capacity      int                                          // max observed number of data points added to the metric.
+	aggDataPoints []int64                                      // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                               // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills container.network.io.usage.tx_packets metric with initial data.
@@ -3432,17 +4572,49 @@ func (m *metricContainerNetworkIoUsageTxPackets) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricContainerNetworkIoUsageTxPackets) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, interfaceAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerNetworkIoUsageTxPacketsMetricAttributeKeyInterface) {
+		dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("interface", interfaceAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -3455,14 +4627,20 @@ func (m *metricContainerNetworkIoUsageTxPackets) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricContainerNetworkIoUsageTxPackets) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricContainerNetworkIoUsageTxPackets(cfg MetricConfig) metricContainerNetworkIoUsageTxPackets {
+func newMetricContainerNetworkIoUsageTxPackets(cfg ContainerNetworkIoUsageTxPacketsMetricConfig) metricContainerNetworkIoUsageTxPackets {
 	m := metricContainerNetworkIoUsageTxPackets{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3471,9 +4649,9 @@ func newMetricContainerNetworkIoUsageTxPackets(cfg MetricConfig) metricContainer
 }
 
 type metricContainerPidsCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                 // data buffer for generated metric.
+	config   ContainerPidsCountMetricConfig // metric config provided by user.
+	capacity int                            // max observed number of data points added to the metric.
 }
 
 // init fills container.pids.count metric with initial data.
@@ -3512,8 +4690,9 @@ func (m *metricContainerPidsCount) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerPidsCount(cfg MetricConfig) metricContainerPidsCount {
+func newMetricContainerPidsCount(cfg ContainerPidsCountMetricConfig) metricContainerPidsCount {
 	m := metricContainerPidsCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3522,9 +4701,9 @@ func newMetricContainerPidsCount(cfg MetricConfig) metricContainerPidsCount {
 }
 
 type metricContainerPidsLimit struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                 // data buffer for generated metric.
+	config   ContainerPidsLimitMetricConfig // metric config provided by user.
+	capacity int                            // max observed number of data points added to the metric.
 }
 
 // init fills container.pids.limit metric with initial data.
@@ -3563,8 +4742,9 @@ func (m *metricContainerPidsLimit) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerPidsLimit(cfg MetricConfig) metricContainerPidsLimit {
+func newMetricContainerPidsLimit(cfg ContainerPidsLimitMetricConfig) metricContainerPidsLimit {
 	m := metricContainerPidsLimit{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3573,9 +4753,9 @@ func newMetricContainerPidsLimit(cfg MetricConfig) metricContainerPidsLimit {
 }
 
 type metricContainerRestarts struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                // data buffer for generated metric.
+	config   ContainerRestartsMetricConfig // metric config provided by user.
+	capacity int                           // max observed number of data points added to the metric.
 }
 
 // init fills container.restarts metric with initial data.
@@ -3614,8 +4794,195 @@ func (m *metricContainerRestarts) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerRestarts(cfg MetricConfig) metricContainerRestarts {
+func newMetricContainerRestarts(cfg ContainerRestartsMetricConfig) metricContainerRestarts {
 	m := metricContainerRestarts{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricContainerStateHealthStatus struct {
+	data          pmetric.Metric                         // data buffer for generated metric.
+	config        ContainerStateHealthStatusMetricConfig // metric config provided by user.
+	capacity      int                                    // max observed number of data points added to the metric.
+	aggDataPoints []int64                                // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                         // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills container.state.health.status metric with initial data.
+func (m *metricContainerStateHealthStatus) init() {
+	m.data.SetName("container.state.health.status")
+	m.data.SetDescription("The number of containers that are currently in a given health state. All possible container health states will be reported at each time interval to avoid missing metrics. Only the value corresponding to the current health state will be non-zero.")
+	m.data.SetUnit("{container}")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricContainerStateHealthStatus) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, containerStateHealthStateAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerStateHealthStatusMetricAttributeKeyContainerStateHealthState) {
+		dp.Attributes().PutStr("container.state.health.state", containerStateHealthStateAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricContainerStateHealthStatus) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricContainerStateHealthStatus) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricContainerStateHealthStatus(cfg ContainerStateHealthStatusMetricConfig) metricContainerStateHealthStatus {
+	m := metricContainerStateHealthStatus{config: cfg}
+
+	if cfg.Enabled {
+		m.data = pmetric.NewMetric()
+		m.init()
+	}
+	return m
+}
+
+type metricContainerStateStatus struct {
+	data          pmetric.Metric                   // data buffer for generated metric.
+	config        ContainerStateStatusMetricConfig // metric config provided by user.
+	capacity      int                              // max observed number of data points added to the metric.
+	aggDataPoints []int64                          // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                   // maps a data point's hash to its index, for O(1) dedup lookup.
+}
+
+// init fills container.state.status metric with initial data.
+func (m *metricContainerStateStatus) init() {
+	m.data.SetName("container.state.status")
+	m.data.SetDescription("Number of containers in a given state. State is one of - created, running, paused, restarting, removing, exited and dead")
+	m.data.SetUnit("{status}")
+	m.data.SetEmptySum()
+	m.data.Sum().SetIsMonotonic(false)
+	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
+}
+
+func (m *metricContainerStateStatus) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, containerStateStatusAttributeValue string) {
+	if !m.config.Enabled {
+		return
+	}
+
+	dp := pmetric.NewNumberDataPoint()
+	dp.SetStartTimestamp(start)
+	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, ContainerStateStatusMetricAttributeKeyContainerStateStatus) {
+		dp.Attributes().PutStr("container.state.status", containerStateStatusAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
+	dp.SetIntValue(val)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
+}
+
+// updateCapacity saves max length of data point slices that will be used for the slice capacity.
+func (m *metricContainerStateStatus) updateCapacity() {
+	if m.data.Sum().DataPoints().Len() > m.capacity {
+		m.capacity = m.data.Sum().DataPoints().Len()
+	}
+}
+
+// emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
+func (m *metricContainerStateStatus) emit(metrics pmetric.MetricSlice) {
+	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
+		m.updateCapacity()
+		m.data.MoveTo(metrics.AppendEmpty())
+		m.init()
+	}
+}
+
+func newMetricContainerStateStatus(cfg ContainerStateStatusMetricConfig) metricContainerStateStatus {
+	m := metricContainerStateStatus{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3624,9 +4991,9 @@ func newMetricContainerRestarts(cfg MetricConfig) metricContainerRestarts {
 }
 
 type metricContainerUptime struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric              // data buffer for generated metric.
+	config   ContainerUptimeMetricConfig // metric config provided by user.
+	capacity int                         // max observed number of data points added to the metric.
 }
 
 // init fills container.uptime metric with initial data.
@@ -3663,8 +5030,9 @@ func (m *metricContainerUptime) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricContainerUptime(cfg MetricConfig) metricContainerUptime {
+func newMetricContainerUptime(cfg ContainerUptimeMetricConfig) metricContainerUptime {
 	m := metricContainerUptime{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -3680,8 +5048,8 @@ type MetricsBuilder struct {
 	metricsCapacity                                  int                  // maximum observed number of metrics per resource.
 	metricsBuffer                                    pmetric.Metrics      // accumulates metrics data before emitting.
 	buildInfo                                        component.BuildInfo  // contains version information.
-	resourceAttributeIncludeFilter                   map[string]filter.Filter
-	resourceAttributeExcludeFilter                   map[string]filter.Filter
+	resourceAttributeIncludeFilter                   map[string]strmatch.Matcher
+	resourceAttributeExcludeFilter                   map[string]strmatch.Matcher
 	metricContainerBlockioIoMergedRecursive          metricContainerBlockioIoMergedRecursive
 	metricContainerBlockioIoQueuedRecursive          metricContainerBlockioIoQueuedRecursive
 	metricContainerBlockioIoServiceBytesRecursive    metricContainerBlockioIoServiceBytesRecursive
@@ -3752,20 +5120,29 @@ type MetricsBuilder struct {
 	metricContainerPidsCount                         metricContainerPidsCount
 	metricContainerPidsLimit                         metricContainerPidsLimit
 	metricContainerRestarts                          metricContainerRestarts
+	metricContainerStateHealthStatus                 metricContainerStateHealthStatus
+	metricContainerStateStatus                       metricContainerStateStatus
 	metricContainerUptime                            metricContainerUptime
 }
 
-// metricBuilderOption applies changes to default metrics builder.
-type metricBuilderOption func(*MetricsBuilder)
-
-// WithStartTime sets startTime on the metrics builder.
-func WithStartTime(startTime pcommon.Timestamp) metricBuilderOption {
-	return func(mb *MetricsBuilder) {
-		mb.startTime = startTime
-	}
+// MetricBuilderOption applies changes to default metrics builder.
+type MetricBuilderOption interface {
+	apply(*MetricsBuilder)
 }
 
-func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...metricBuilderOption) *MetricsBuilder {
+type metricBuilderOptionFunc func(mb *MetricsBuilder)
+
+func (mbof metricBuilderOptionFunc) apply(mb *MetricsBuilder) {
+	mbof(mb)
+}
+
+// WithStartTime sets startTime on the metrics builder.
+func WithStartTime(startTime pcommon.Timestamp) MetricBuilderOption {
+	return metricBuilderOptionFunc(func(mb *MetricsBuilder) {
+		mb.startTime = startTime
+	})
+}
+func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...MetricBuilderOption) *MetricsBuilder {
 	mb := &MetricsBuilder{
 		config:                                  mbc,
 		startTime:                               pcommon.NewTimestampFromTime(time.Now()),
@@ -3841,55 +5218,57 @@ func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, opt
 		metricContainerPidsCount:                         newMetricContainerPidsCount(mbc.Metrics.ContainerPidsCount),
 		metricContainerPidsLimit:                         newMetricContainerPidsLimit(mbc.Metrics.ContainerPidsLimit),
 		metricContainerRestarts:                          newMetricContainerRestarts(mbc.Metrics.ContainerRestarts),
+		metricContainerStateHealthStatus:                 newMetricContainerStateHealthStatus(mbc.Metrics.ContainerStateHealthStatus),
+		metricContainerStateStatus:                       newMetricContainerStateStatus(mbc.Metrics.ContainerStateStatus),
 		metricContainerUptime:                            newMetricContainerUptime(mbc.Metrics.ContainerUptime),
-		resourceAttributeIncludeFilter:                   make(map[string]filter.Filter),
-		resourceAttributeExcludeFilter:                   make(map[string]filter.Filter),
+		resourceAttributeIncludeFilter:                   make(map[string]strmatch.Matcher),
+		resourceAttributeExcludeFilter:                   make(map[string]strmatch.Matcher),
 	}
 	if mbc.ResourceAttributes.ContainerCommandLine.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["container.command_line"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerCommandLine.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["container.command_line"] = strmatch.New(mbc.ResourceAttributes.ContainerCommandLine.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.ContainerCommandLine.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["container.command_line"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerCommandLine.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["container.command_line"] = strmatch.New(mbc.ResourceAttributes.ContainerCommandLine.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.ContainerHostname.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["container.hostname"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerHostname.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["container.hostname"] = strmatch.New(mbc.ResourceAttributes.ContainerHostname.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.ContainerHostname.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["container.hostname"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerHostname.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["container.hostname"] = strmatch.New(mbc.ResourceAttributes.ContainerHostname.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.ContainerID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["container.id"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["container.id"] = strmatch.New(mbc.ResourceAttributes.ContainerID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.ContainerID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["container.id"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["container.id"] = strmatch.New(mbc.ResourceAttributes.ContainerID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.ContainerImageID.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["container.image.id"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerImageID.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["container.image.id"] = strmatch.New(mbc.ResourceAttributes.ContainerImageID.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.ContainerImageID.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["container.image.id"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerImageID.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["container.image.id"] = strmatch.New(mbc.ResourceAttributes.ContainerImageID.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.ContainerImageName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["container.image.name"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerImageName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["container.image.name"] = strmatch.New(mbc.ResourceAttributes.ContainerImageName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.ContainerImageName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["container.image.name"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerImageName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["container.image.name"] = strmatch.New(mbc.ResourceAttributes.ContainerImageName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.ContainerName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["container.name"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["container.name"] = strmatch.New(mbc.ResourceAttributes.ContainerName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.ContainerName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["container.name"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["container.name"] = strmatch.New(mbc.ResourceAttributes.ContainerName.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.ContainerRuntime.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["container.runtime"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerRuntime.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["container.runtime"] = strmatch.New(mbc.ResourceAttributes.ContainerRuntime.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.ContainerRuntime.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["container.runtime"] = filter.CreateFilter(mbc.ResourceAttributes.ContainerRuntime.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["container.runtime"] = strmatch.New(mbc.ResourceAttributes.ContainerRuntime.MetricsExclude)
 	}
 
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 	return mb
 }
@@ -3907,20 +5286,28 @@ func (mb *MetricsBuilder) updateCapacity(rm pmetric.ResourceMetrics) {
 }
 
 // ResourceMetricsOption applies changes to provided resource metrics.
-type ResourceMetricsOption func(pmetric.ResourceMetrics)
+type ResourceMetricsOption interface {
+	apply(pmetric.ResourceMetrics)
+}
+
+type resourceMetricsOptionFunc func(pmetric.ResourceMetrics)
+
+func (rmof resourceMetricsOptionFunc) apply(rm pmetric.ResourceMetrics) {
+	rmof(rm)
+}
 
 // WithResource sets the provided resource on the emitted ResourceMetrics.
 // It's recommended to use ResourceBuilder to create the resource.
 func WithResource(res pcommon.Resource) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		res.CopyTo(rm.Resource())
-	}
+	})
 }
 
 // WithStartTimeOverride overrides start time for all the resource metrics data points.
 // This option should be only used if different start time has to be set on metrics coming from different resources.
 func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		var dps pmetric.NumberDataPointSlice
 		metrics := rm.ScopeMetrics().At(0).Metrics()
 		for i := 0; i < metrics.Len(); i++ {
@@ -3934,7 +5321,7 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 				dps.At(j).SetStartTimestamp(start)
 			}
 		}
-	}
+	})
 }
 
 // EmitForResource saves all the generated metrics under a new resource and updates the internal state to be ready for
@@ -3942,11 +5329,11 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 // needs to emit metrics from several resources. Otherwise calling this function is not required,
 // just `Emit` function can be called instead.
 // Resource attributes should be provided as ResourceMetricsOption arguments.
-func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
+func (mb *MetricsBuilder) EmitForResource(options ...ResourceMetricsOption) {
 	rm := pmetric.NewResourceMetrics()
 	rm.SetSchemaUrl(conventions.SchemaURL)
 	ils := rm.ScopeMetrics().AppendEmpty()
-	ils.Scope().SetName("otelcol/dockerstatsreceiver")
+	ils.Scope().SetName(ScopeName)
 	ils.Scope().SetVersion(mb.buildInfo.Version)
 	ils.Metrics().EnsureCapacity(mb.metricsCapacity)
 	mb.metricContainerBlockioIoMergedRecursive.emit(ils.Metrics())
@@ -4019,10 +5406,12 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricContainerPidsCount.emit(ils.Metrics())
 	mb.metricContainerPidsLimit.emit(ils.Metrics())
 	mb.metricContainerRestarts.emit(ils.Metrics())
+	mb.metricContainerStateHealthStatus.emit(ils.Metrics())
+	mb.metricContainerStateStatus.emit(ils.Metrics())
 	mb.metricContainerUptime.emit(ils.Metrics())
 
-	for _, op := range rmo {
-		op(rm)
+	for _, op := range options {
+		op.apply(rm)
 	}
 	for attr, filter := range mb.resourceAttributeIncludeFilter {
 		if val, ok := rm.Resource().Attributes().Get(attr); ok && !filter.Matches(val.AsString()) {
@@ -4044,8 +5433,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 // Emit returns all the metrics accumulated by the metrics builder and updates the internal state to be ready for
 // recording another set of metrics. This function will be responsible for applying all the transformations required to
 // produce metric representation defined in metadata and user config, e.g. delta or cumulative.
-func (mb *MetricsBuilder) Emit(rmo ...ResourceMetricsOption) pmetric.Metrics {
-	mb.EmitForResource(rmo...)
+func (mb *MetricsBuilder) Emit(options ...ResourceMetricsOption) pmetric.Metrics {
+	mb.EmitForResource(options...)
 	metrics := mb.metricsBuffer
 	mb.metricsBuffer = pmetric.NewMetrics()
 	return metrics
@@ -4401,6 +5790,16 @@ func (mb *MetricsBuilder) RecordContainerRestartsDataPoint(ts pcommon.Timestamp,
 	mb.metricContainerRestarts.recordDataPoint(mb.startTime, ts, val)
 }
 
+// RecordContainerStateHealthStatusDataPoint adds a data point to container.state.health.status metric.
+func (mb *MetricsBuilder) RecordContainerStateHealthStatusDataPoint(ts pcommon.Timestamp, val int64, containerStateHealthStateAttributeValue AttributeContainerStateHealthState) {
+	mb.metricContainerStateHealthStatus.recordDataPoint(mb.startTime, ts, val, containerStateHealthStateAttributeValue.String())
+}
+
+// RecordContainerStateStatusDataPoint adds a data point to container.state.status metric.
+func (mb *MetricsBuilder) RecordContainerStateStatusDataPoint(ts pcommon.Timestamp, val int64, containerStateStatusAttributeValue AttributeContainerStateStatus) {
+	mb.metricContainerStateStatus.recordDataPoint(mb.startTime, ts, val, containerStateStatusAttributeValue.String())
+}
+
 // RecordContainerUptimeDataPoint adds a data point to container.uptime metric.
 func (mb *MetricsBuilder) RecordContainerUptimeDataPoint(ts pcommon.Timestamp, val float64) {
 	mb.metricContainerUptime.recordDataPoint(mb.startTime, ts, val)
@@ -4408,9 +5807,9 @@ func (mb *MetricsBuilder) RecordContainerUptimeDataPoint(ts pcommon.Timestamp, v
 
 // Reset resets metrics builder to its initial state. It should be used when external metrics source is restarted,
 // and metrics builder should update its startTime and reset it's internal state accordingly.
-func (mb *MetricsBuilder) Reset(options ...metricBuilderOption) {
+func (mb *MetricsBuilder) Reset(options ...MetricBuilderOption) {
 	mb.startTime = pcommon.NewTimestampFromTime(time.Now())
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 }

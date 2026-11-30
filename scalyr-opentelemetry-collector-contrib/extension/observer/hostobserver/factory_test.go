@@ -4,7 +4,6 @@
 package hostobserver
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -17,10 +16,10 @@ func TestValidConfig(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestCreateMetricsReceiver(t *testing.T) {
+func TestCreateMetrics(t *testing.T) {
 	hostObserver, err := createExtension(
-		context.Background(),
-		extensiontest.NewNopSettings(),
+		t.Context(),
+		extensiontest.NewNopSettings(extensiontest.NopType),
 		&Config{},
 	)
 	require.NoError(t, err)

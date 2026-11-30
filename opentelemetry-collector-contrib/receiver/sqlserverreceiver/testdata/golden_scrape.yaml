@@ -1,6 +1,15 @@
 resourceMetrics:
   - resource:
       attributes:
+        - key: service.instance.id
+          value:
+            stringValue: placeholder
+        - key: service.name
+          value:
+            stringValue: unknown_service:microsoft.sql_server
+        - key: service.namespace
+          value:
+            stringValue: ""
         - key: sqlserver.database.name
           value:
             stringValue: db-instance
@@ -74,6 +83,10 @@ resourceMetrics:
             gauge:
               dataPoints:
                 - asInt: "3"
+                  attributes:
+                    - key: performance_counter.object_name
+                      value:
+                        stringValue: Buffer Manager
                   startTimeUnixNano: "1679438452495397400"
                   timeUnixNano: "1679438452496922500"
             name: sqlserver.page.life_expectancy
@@ -128,7 +141,7 @@ resourceMetrics:
                   startTimeUnixNano: "1679438452495397400"
                   timeUnixNano: "1679438452496922500"
             name: sqlserver.transaction_log.flush.data.rate
-            unit: By/s
+            unit: 'By/s'
           - description: Number of log flushes.
             gauge:
               dataPoints:

@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver"
-	"go.opentelemetry.io/collector/receiver/scrapererror"
+	"go.opentelemetry.io/collector/scraper/scrapererror"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/snowflakereceiver/internal/metadata"
 )
@@ -107,8 +107,11 @@ func (s *snowflakeMetricsScraper) scrape(ctx context.Context) (pmetric.Metrics, 
 }
 
 func (s *snowflakeMetricsScraper) scrapeBillingMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
-	billingMetrics, err := s.client.FetchBillingMetrics(ctx)
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakeBillingCloudServiceTotal.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeBillingTotalCreditTotal.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeBillingVirtualWarehouseTotal.Enabled {
+		return
+	}
 
+	billingMetrics, err := s.client.FetchBillingMetrics(ctx)
 	if err != nil {
 		errs <- err
 		return
@@ -122,8 +125,11 @@ func (s *snowflakeMetricsScraper) scrapeBillingMetrics(ctx context.Context, t pc
 }
 
 func (s *snowflakeMetricsScraper) scrapeWarehouseBillingMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
-	warehouseBillingMetrics, err := s.client.FetchWarehouseBillingMetrics(ctx)
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakeBillingWarehouseTotalCreditTotal.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeBillingWarehouseCloudServiceTotal.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeBillingWarehouseVirtualWarehouseTotal.Enabled {
+		return
+	}
 
+	warehouseBillingMetrics, err := s.client.FetchWarehouseBillingMetrics(ctx)
 	if err != nil {
 		errs <- err
 		return
@@ -137,8 +143,11 @@ func (s *snowflakeMetricsScraper) scrapeWarehouseBillingMetrics(ctx context.Cont
 }
 
 func (s *snowflakeMetricsScraper) scrapeLoginMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
-	loginMetrics, err := s.client.FetchLoginMetrics(ctx)
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakeLoginsTotal.Enabled {
+		return
+	}
 
+	loginMetrics, err := s.client.FetchLoginMetrics(ctx)
 	if err != nil {
 		errs <- err
 		return
@@ -150,8 +159,10 @@ func (s *snowflakeMetricsScraper) scrapeLoginMetrics(ctx context.Context, t pcom
 }
 
 func (s *snowflakeMetricsScraper) scrapeHighLevelQueryMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryExecuted.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryBlocked.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryQueuedOverload.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryQueuedProvision.Enabled {
+		return
+	}
 	highLevelQueryMetrics, err := s.client.FetchHighLevelQueryMetrics(ctx)
-
 	if err != nil {
 		errs <- err
 		return
@@ -166,14 +177,26 @@ func (s *snowflakeMetricsScraper) scrapeHighLevelQueryMetrics(ctx context.Contex
 }
 
 func (s *snowflakeMetricsScraper) scrapeDBMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakeDatabaseQueryCount.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeDatabaseBytesScannedAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryBytesDeletedAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryBytesSpilledLocalAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryBytesSpilledRemoteAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryBytesWrittenAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryCompilationTimeAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryDataScannedCacheAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryExecutionTimeAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueryPartitionsScannedAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueuedOverloadTimeAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueuedProvisioningTimeAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeQueuedRepairTimeAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeRowsInsertedAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeRowsDeletedAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeRowsProducedAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeRowsUnloadedAvg.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeRowsUpdatedAvg.Enabled &&
+		!s.conf.MetricsBuilderConfig.Metrics.SnowflakeTotalElapsedTimeAvg.Enabled {
+		return
+	}
 	DBMetrics, err := s.client.FetchDbMetrics(ctx)
-
 	if err != nil {
 		errs <- err
 		return
 	}
 
-	for _, row := range *DBMetrics {
+	for i := range *DBMetrics {
+		row := &(*DBMetrics)[i]
 		s.mb.RecordSnowflakeDatabaseQueryCountDataPoint(t, row.databaseQueryCount, row.attributes.schemaName.String, row.attributes.executionStatus.String, row.attributes.errorMessage.String, row.attributes.queryType.String, row.attributes.warehouseName.String, row.attributes.databaseName.String, row.attributes.warehouseSize.String)
 		s.mb.RecordSnowflakeDatabaseBytesScannedAvgDataPoint(t, row.avgBytesScanned, row.attributes.schemaName.String, row.attributes.executionStatus.String, row.attributes.errorMessage.String, row.attributes.queryType.String, row.attributes.warehouseName.String, row.attributes.databaseName.String, row.attributes.warehouseSize.String)
 		s.mb.RecordSnowflakeQueryBytesDeletedAvgDataPoint(t, row.avgBytesDeleted, row.attributes.schemaName.String, row.attributes.executionStatus.String, row.attributes.errorMessage.String, row.attributes.queryType.String, row.attributes.warehouseName.String, row.attributes.databaseName.String, row.attributes.warehouseSize.String)
@@ -197,8 +220,11 @@ func (s *snowflakeMetricsScraper) scrapeDBMetrics(ctx context.Context, t pcommon
 }
 
 func (s *snowflakeMetricsScraper) scrapeSessionMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
-	sessionMetrics, err := s.client.FetchSessionMetrics(ctx)
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakeSessionIDCount.Enabled {
+		return
+	}
 
+	sessionMetrics, err := s.client.FetchSessionMetrics(ctx)
 	if err != nil {
 		errs <- err
 		return
@@ -210,8 +236,11 @@ func (s *snowflakeMetricsScraper) scrapeSessionMetrics(ctx context.Context, t pc
 }
 
 func (s *snowflakeMetricsScraper) scrapeSnowpipeMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
-	snowpipeMetrics, err := s.client.FetchSnowpipeMetrics(ctx)
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakePipeCreditsUsedTotal.Enabled {
+		return
+	}
 
+	snowpipeMetrics, err := s.client.FetchSnowpipeMetrics(ctx)
 	if err != nil {
 		errs <- err
 		return
@@ -223,8 +252,11 @@ func (s *snowflakeMetricsScraper) scrapeSnowpipeMetrics(ctx context.Context, t p
 }
 
 func (s *snowflakeMetricsScraper) scrapeStorageMetrics(ctx context.Context, t pcommon.Timestamp, errs chan<- error) {
-	storageMetrics, err := s.client.FetchStorageMetrics(ctx)
+	if !s.conf.MetricsBuilderConfig.Metrics.SnowflakeStorageStorageBytesTotal.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeStorageStageBytesTotal.Enabled && !s.conf.MetricsBuilderConfig.Metrics.SnowflakeStorageFailsafeBytesTotal.Enabled {
+		return
+	}
 
+	storageMetrics, err := s.client.FetchStorageMetrics(ctx)
 	if err != nil {
 		errs <- err
 		return

@@ -4,7 +4,6 @@
 package carbonreceiver
 
 import (
-	"context"
 	"errors"
 	"runtime"
 	"testing"
@@ -13,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/confignet"
 	"go.opentelemetry.io/collector/consumer"
@@ -23,7 +23,8 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/carbonreceiver/internal/client"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/carbonreceiver/protocol"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/carbonreceiver/internal/metadata"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/carbonreceiver/internal/protocol"
 )
 
 func Test_carbonreceiver_New(t *testing.T) {
@@ -49,8 +50,8 @@ func Test_carbonreceiver_New(t *testing.T) {
 			args: args{
 				config: Config{
 					AddrConfig: confignet.AddrConfig{
-						Endpoint:  defaultConfig.Endpoint,
-						Transport: defaultConfig.Transport,
+						Endpoint:  defaultConfig.AddrConfig.Endpoint,
+						Transport: defaultConfig.AddrConfig.Transport,
 					},
 					TCPIdleTimeout: defaultConfig.TCPIdleTimeout,
 				},
@@ -90,11 +91,11 @@ func Test_carbonreceiver_New(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := newMetricsReceiver(receivertest.NewNopSettings(), tt.args.config, tt.args.nextConsumer)
+			got, err := newMetricsReceiver(receivertest.NewNopSettings(metadata.Type), tt.args.config, tt.args.nextConsumer)
 			assert.Equal(t, tt.wantErr, err)
 			if err == nil {
 				require.NotNil(t, got)
-				assert.NoError(t, got.Shutdown(context.Background()))
+				assert.NoError(t, got.Shutdown(t.Context()))
 			} else {
 				assert.Nil(t, got)
 			}
@@ -132,28 +133,27 @@ func Test_carbonreceiver_Start(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := newMetricsReceiver(receivertest.NewNopSettings(), tt.args.config, tt.args.nextConsumer)
+			got, err := newMetricsReceiver(receivertest.NewNopSettings(metadata.Type), tt.args.config, tt.args.nextConsumer)
 			require.NoError(t, err)
-			err = got.Start(context.Background(), componenttest.NewNopHost())
+			err = got.Start(t.Context(), componenttest.NewNopHost())
 			assert.Equal(t, tt.wantErr, err)
-			assert.NoError(t, got.Shutdown(context.Background()))
+			assert.NoError(t, got.Shutdown(t.Context()))
 		})
 	}
 }
 
 func Test_carbonreceiver_EndToEnd(t *testing.T) {
-	addr := testutil.GetAvailableLocalAddress(t)
 	tests := []struct {
 		name     string
 		configFn func() *Config
-		clientFn func(t *testing.T) func(client.Metric) error
+		clientFn func(t *testing.T, addr string) func(client.Metric) error
 	}{
 		{
 			name: "default_config",
 			configFn: func() *Config {
 				return createDefaultConfig().(*Config)
 			},
-			clientFn: func(t *testing.T) func(client.Metric) error {
+			clientFn: func(t *testing.T, addr string) func(client.Metric) error {
 				c, err := client.NewGraphite(client.TCP, addr)
 				require.NoError(t, err)
 				return c.SendMetric
@@ -164,7 +164,7 @@ func Test_carbonreceiver_EndToEnd(t *testing.T) {
 			configFn: func() *Config {
 				return createDefaultConfig().(*Config)
 			},
-			clientFn: func(t *testing.T) func(client.Metric) error {
+			clientFn: func(t *testing.T, addr string) func(client.Metric) error {
 				c, err := client.NewGraphite(client.TCP, addr)
 				require.NoError(t, err)
 				return c.SputterThenSendMetric
@@ -174,28 +174,28 @@ func Test_carbonreceiver_EndToEnd(t *testing.T) {
 			name: "default_config_udp",
 			configFn: func() *Config {
 				cfg := createDefaultConfig().(*Config)
-				cfg.Transport = confignet.TransportTypeUDP
+				cfg.AddrConfig.Transport = confignet.TransportTypeUDP
 				return cfg
 			},
-			clientFn: func(t *testing.T) func(client.Metric) error {
+			clientFn: func(t *testing.T, addr string) func(client.Metric) error {
 				c, err := client.NewGraphite(client.UDP, addr)
 				require.NoError(t, err)
 				return c.SendMetric
 			},
 		},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			addr := testutil.GetAvailableLocalAddress(t)
 			cfg := tt.configFn()
-			cfg.Endpoint = addr
+			cfg.AddrConfig.Endpoint = addr
+
 			sink := new(consumertest.MetricsSink)
 			recorder := tracetest.NewSpanRecorder()
 			rt := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-			cs := receivertest.NewNopSettings()
+			cs := receivertest.NewNopSettings(metadata.Type)
 			cs.TracerProvider = rt
-			cs.ReportStatus = func(event *component.StatusEvent) {
-				assert.NoError(t, event.Err())
-			}
 			rcv, err := newMetricsReceiver(cs, *cfg, sink)
 			require.NoError(t, err)
 			r := rcv.(*carbonReceiver)
@@ -204,13 +204,19 @@ func Test_carbonreceiver_EndToEnd(t *testing.T) {
 			require.NoError(t, err)
 			r.reporter = mr
 
-			require.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+			host := &nopHost{
+				reportFunc: func(event *componentstatus.Event) {
+					assert.NoError(t, event.Err())
+				},
+			}
+
+			require.NoError(t, r.Start(t.Context(), host))
 			runtime.Gosched()
 			defer func() {
-				require.NoError(t, r.Shutdown(context.Background()))
+				require.NoError(t, r.Shutdown(t.Context()))
 			}()
 
-			snd := tt.clientFn(t)
+			snd := tt.clientFn(t, addr)
 
 			ts := time.Now()
 			carbonMetric := client.Metric{
@@ -232,7 +238,21 @@ func Test_carbonreceiver_EndToEnd(t *testing.T) {
 			m := mdd[0].ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
 			assert.Equal(t, carbonMetric.Name, m.Name())
 			require.Equal(t, 1, m.Gauge().DataPoints().Len())
-			require.Equal(t, len(recorder.Ended()), len(recorder.Started()))
+			require.Len(t, recorder.Started(), len(recorder.Ended()))
 		})
 	}
+}
+
+var _ componentstatus.Reporter = (*nopHost)(nil)
+
+type nopHost struct {
+	reportFunc func(event *componentstatus.Event)
+}
+
+func (*nopHost) GetExtensions() map[component.ID]component.Component {
+	return nil
+}
+
+func (nh *nopHost) Report(event *componentstatus.Event) {
+	nh.reportFunc(event)
 }

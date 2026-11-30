@@ -10,8 +10,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/extension"
 	"go.uber.org/zap"
 )
@@ -22,6 +24,7 @@ type httpForwarder struct {
 	server     *http.Server
 	settings   component.TelemetrySettings
 	config     *Config
+	shutdownWG sync.WaitGroup
 }
 
 var _ extension.Extension = (*httpForwarder)(nil)
@@ -29,10 +32,10 @@ var _ extension.Extension = (*httpForwarder)(nil)
 func (h *httpForwarder) Start(ctx context.Context, host component.Host) error {
 	listener, err := h.config.Ingress.ToListener(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to bind to address %s: %w", h.config.Ingress.Endpoint, err)
+		return fmt.Errorf("failed to bind to address %s: %w", h.config.Ingress.NetAddr.Endpoint, err)
 	}
 
-	httpClient, err := h.config.Egress.ToClient(ctx, host, h.settings)
+	httpClient, err := h.config.Egress.ToClient(ctx, host.GetExtensions(), h.settings)
 	if err != nil {
 		return fmt.Errorf("failed to create HTTP Client: %w", err)
 	}
@@ -41,16 +44,17 @@ func (h *httpForwarder) Start(ctx context.Context, host component.Host) error {
 	handler := http.NewServeMux()
 	handler.HandleFunc("/", h.forwardRequest)
 
-	h.server, err = h.config.Ingress.ToServer(ctx, host, h.settings, handler)
+	h.server, err = h.config.Ingress.ToServer(ctx, host.GetExtensions(), h.settings, handler)
 	if err != nil {
 		return fmt.Errorf("failed to create HTTP Client: %w", err)
 	}
+	h.server.Addr = listener.Addr().String()
 
-	go func() {
+	h.shutdownWG.Go(func() {
 		if errHTTP := h.server.Serve(listener); !errors.Is(errHTTP, http.ErrServerClosed) && errHTTP != nil {
-			h.settings.ReportStatus(component.NewFatalErrorEvent(errHTTP))
+			componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(errHTTP))
 		}
-	}()
+	})
 
 	return nil
 }
@@ -59,7 +63,9 @@ func (h *httpForwarder) Shutdown(_ context.Context) error {
 	if h.server == nil {
 		return nil
 	}
-	return h.server.Close()
+	err := h.server.Close()
+	h.shutdownWG.Wait()
+	return err
 }
 
 func (h *httpForwarder) forwardRequest(writer http.ResponseWriter, request *http.Request) {
@@ -71,7 +77,7 @@ func (h *httpForwarder) forwardRequest(writer http.ResponseWriter, request *http
 	forwarderRequest.RequestURI = ""
 
 	// Add additional headers.
-	for k, v := range h.config.Egress.Headers {
+	for k, v := range h.config.Egress.Headers.Iter {
 		forwarderRequest.Header.Add(k, string(v))
 	}
 
@@ -90,23 +96,18 @@ func (h *httpForwarder) forwardRequest(writer http.ResponseWriter, request *http
 	defer response.Body.Close()
 
 	// Copy over response from the final destination.
-	for k := range response.Header {
-		writer.Header().Set(k, response.Header.Get(k))
+	for k, values := range response.Header {
+		writer.Header()[k] = append([]string(nil), values...)
 	}
 	addViaHeader(writer.Header(), response.Proto, request.Host)
 
 	writer.WriteHeader(response.StatusCode)
-	written, err := io.Copy(writer, response.Body)
-	if err != nil {
+	if _, err := io.Copy(writer, response.Body); err != nil {
 		h.settings.Logger.Warn("Error writing HTTP response message", zap.Error(err))
-	}
-
-	if response.ContentLength != written {
-		h.settings.Logger.Warn("Response from target not fully copied, body might be corrupted")
 	}
 }
 
-func addViaHeader(header http.Header, protocol string, host string) {
+func addViaHeader(header http.Header, protocol, host string) {
 	header.Add("Via", fmt.Sprintf("%s %s", protocol, host))
 }
 
@@ -115,7 +116,7 @@ func newHTTPForwarder(config *Config, settings component.TelemetrySettings) (ext
 		return nil, errors.New("'egress.endpoint' config option cannot be empty")
 	}
 
-	var url, err = url.Parse(config.Egress.Endpoint)
+	url, err := url.Parse(config.Egress.Endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("enter a valid URL for 'egress.endpoint': %w", err)
 	}

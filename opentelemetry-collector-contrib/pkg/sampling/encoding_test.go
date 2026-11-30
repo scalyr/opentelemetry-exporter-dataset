@@ -6,8 +6,7 @@ package sampling
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strconv"
 	"testing"
 
@@ -44,7 +43,7 @@ func must[T any](t T, err error) T {
 //	require.Error(t, value)
 func mustNot[T any](_ T, err error) error {
 	if err == nil {
-		return fmt.Errorf("expected an error, got nil")
+		return errors.New("expected an error, got nil")
 	}
 	return err
 }
@@ -187,7 +186,7 @@ func TestRValueSyntax(t *testing.T) {
 			rnd, err := RValueToRandomness(test.in)
 
 			if test.expectErr != nil {
-				require.True(t, errors.Is(err, test.expectErr),
+				require.ErrorIs(t, err, test.expectErr,
 					"%q: not expecting %v wanted %v", test.in, err, test.expectErr,
 				)
 				require.Equal(t, must(RValueToRandomness("00000000000000")), rnd)
@@ -201,15 +200,15 @@ func TestRValueSyntax(t *testing.T) {
 					// This explicitly constructs a TraceID from 9 random
 					// bytes plus the 7 lowest bytes of the input value.
 					pcommon.TraceID{
-						byte(rand.Intn(256)),   // 0
-						byte(rand.Intn(256)),   // 1
-						byte(rand.Intn(256)),   // 2
-						byte(rand.Intn(256)),   // 3
-						byte(rand.Intn(256)),   // 4
-						byte(rand.Intn(256)),   // 5
-						byte(rand.Intn(256)),   // 6
-						byte(rand.Intn(256)),   // 7
-						byte(rand.Intn(256)),   // 8
+						byte(rand.IntN(256)),   // 0
+						byte(rand.IntN(256)),   // 1
+						byte(rand.IntN(256)),   // 2
+						byte(rand.IntN(256)),   // 3
+						byte(rand.IntN(256)),   // 4
+						byte(rand.IntN(256)),   // 5
+						byte(rand.IntN(256)),   // 6
+						byte(rand.IntN(256)),   // 7
+						byte(rand.IntN(256)),   // 8
 						byte(val >> 48 & 0xff), // 9
 						byte(val >> 40 & 0xff), // 10
 						byte(val >> 32 & 0xff), // 11
@@ -241,7 +240,7 @@ func TestTValueSyntax(t *testing.T) {
 			_, err := TValueToThreshold(test.in)
 
 			if test.expectErr != nil {
-				require.True(t, errors.Is(err, test.expectErr),
+				require.ErrorIs(t, err, test.expectErr,
 					"%q: not expecting %v wanted %v", test.in, err, test.expectErr,
 				)
 			} else {
@@ -285,10 +284,10 @@ func BenchmarkThresholdCompareAsUint64(b *testing.B) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
+
 	yes := 0
 	no := 0
-	for i := 0; i < b.N; i++ {
+	for i := 0; b.Loop(); i++ {
 		idx := i % len(tids)
 		tid := tids[idx]
 		comp := comps[idx]

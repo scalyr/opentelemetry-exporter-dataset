@@ -39,12 +39,14 @@ func newPod(name, host string) *v1.Pod {
 	return pod
 }
 
-var pod1V1 = newPod("pod1", "localhost")
-var pod1V2 = func() *v1.Pod {
-	pod := pod1V1.DeepCopy()
-	pod.Labels["pod-version"] = "2"
-	return pod
-}()
+var (
+	pod1V1 = newPod("pod1", "localhost")
+	pod1V2 = func() *v1.Pod {
+		pod := pod1V1.DeepCopy()
+		pod.Labels["pod-version"] = "2"
+		return pod
+	}()
+)
 
 var container1 = v1.Container{
 	Name:  "container-1",
@@ -71,7 +73,7 @@ var container1StatusWaiting = v1.ContainerStatus{
 	RestartCount: 1,
 	Image:        "container-image-1",
 	ImageID:      "12345",
-	ContainerID:  "82389",
+	ContainerID:  "containerd://a808232bb4a57d421bb16f20dc9ab2a441343cb0aae8c369dc375838c7a49fd7",
 	Started:      nil,
 }
 
@@ -80,9 +82,10 @@ var container2StatusRunning = v1.ContainerStatus{
 	State: v1.ContainerState{
 		Running: &v1.ContainerStateRunning{StartedAt: metav1.Now()},
 	},
-	Ready:   true,
-	Image:   "container-image-1",
-	Started: pointerBool(true),
+	Ready:       true,
+	Image:       "container-image-1",
+	Started:     new(true),
+	ContainerID: "containerd://a808232bb4a57d421bb16f20dc9ab2a441343cb0aae8c369dc375838c7a49fd7",
 }
 
 var podWithNamedPorts = func() *v1.Pod {
@@ -100,10 +103,6 @@ var podWithNamedPorts = func() *v1.Pod {
 	}
 	return pod
 }()
-
-func pointerBool(val bool) *bool {
-	return &val
-}
 
 // newService is a helper function for creating Services for testing.
 func newService(name string) *v1.Service {
@@ -166,6 +165,12 @@ var ingress = &networkingv1.Ingress{
 		},
 	},
 }
+
+var ingressV2 = func() *networkingv1.Ingress {
+	i2 := ingress.DeepCopy()
+	i2.Labels["env"] = "hardening"
+	return i2
+}()
 
 var ingressMultipleHost = &networkingv1.Ingress{
 	ObjectMeta: metav1.ObjectMeta{
@@ -258,7 +263,6 @@ func newNode(name, hostname string) *v1.Node {
 				BootID:                  "boot-id",
 				ContainerRuntimeVersion: "runtime-version",
 				KernelVersion:           "kernel-version",
-				KubeProxyVersion:        "kube-proxy-version",
 				KubeletVersion:          "kubelet-version",
 				MachineID:               "machine-id",
 				OperatingSystem:         "operating-system",
@@ -269,9 +273,11 @@ func newNode(name, hostname string) *v1.Node {
 	}
 }
 
-var node1V1 = newNode("node1", "localhost")
-var node1V2 = func() *v1.Node {
-	node := node1V1.DeepCopy()
-	node.Labels["node-version"] = "2"
-	return node
-}()
+var (
+	node1V1 = newNode("node1", "localhost")
+	node1V2 = func() *v1.Node {
+		node := node1V1.DeepCopy()
+		node.Labels["node-version"] = "2"
+		return node
+	}()
+)

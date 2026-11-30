@@ -13,8 +13,11 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/routingconnector/internal/ptraceutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlotelcol"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlresource"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlspan"
 )
 
 type tracesConnector struct {
@@ -32,88 +35,157 @@ func newTracesConnector(
 	traces consumer.Traces,
 ) (*tracesConnector, error) {
 	cfg := config.(*Config)
-
 	tr, ok := traces.(connector.TracesRouterAndConsumer)
 	if !ok {
 		return nil, errUnexpectedConsumer
 	}
 
 	r, err := newRouter(
-		cfg.Table,
-		cfg.DefaultPipelines,
+		cfg,
 		tr.Consumer,
-		set.TelemetrySettings)
-
+		set.TelemetrySettings,
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	return &tracesConnector{
-		logger: set.TelemetrySettings.Logger,
+		logger: set.Logger,
 		config: cfg,
 		router: r,
 	}, nil
 }
 
 func (*tracesConnector) Capabilities() consumer.Capabilities {
-	return consumer.Capabilities{MutatesData: false}
+	return consumer.Capabilities{MutatesData: true}
 }
 
-func (c *tracesConnector) ConsumeTraces(ctx context.Context, t ptrace.Traces) error {
-	// groups is used to group ptrace.ResourceSpans that are routed to
-	// the same set of pipelines. This way we're not ending up with all the
-	// spans split up which would cause higher CPU usage.
+func (c *tracesConnector) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 	groups := make(map[consumer.Traces]ptrace.Traces)
-
-	var errs error
-	for i := 0; i < t.ResourceSpans().Len(); i++ {
-		rspans := t.ResourceSpans().At(i)
-		rtx := ottlresource.NewTransformContext(rspans.Resource(), rspans)
-
-		noRoutesMatch := true
-		for _, route := range c.router.routeSlice {
-			_, isMatch, err := route.statement.Execute(ctx, rtx)
+	matched := ptrace.NewTraces()
+	for i := 0; i < len(c.router.routeSlice) && td.ResourceSpans().Len() > 0; i++ {
+		var errs error
+		route := c.router.routeSlice[i]
+		switch route.statementContext {
+		case "request":
+			if route.requestCondition.matchRequest(ctx) {
+				switch route.action {
+				case Copy:
+					td.CopyTo(matched)
+				default:
+					// all traces are routed
+					td.MoveTo(matched)
+				}
+			}
+		case "otelcol":
+			otx := ottlotelcol.NewTransformContext()
+			_, isMatch, err := route.otelcolStatement.Execute(ctx, otx)
+			otx.Close()
 			if err != nil {
-				if c.config.ErrorMode == ottl.PropagateError {
-					return err
-				}
-				c.group(groups, c.router.defaultConsumer, rspans)
-				continue
-			}
-			if isMatch {
-				noRoutesMatch = false
-				c.group(groups, route.consumer, rspans)
-				if c.config.MatchOnce {
-					break
+				errs = errors.Join(errs, err)
+			} else if isMatch {
+				switch route.action {
+				case Copy:
+					td.CopyTo(matched)
+				default:
+					td.MoveTo(matched)
 				}
 			}
-
+		case "", "resource":
+			switch route.action {
+			case Copy:
+				ptraceutil.CopyResourcesIf(td, matched,
+					func(rs ptrace.ResourceSpans) bool {
+						rtx := ottlresource.NewTransformContext(rs.Resource(), rs)
+						defer rtx.Close()
+						_, isMatch, err := route.resourceStatement.Execute(ctx, rtx)
+						// If error during statement evaluation consider it as not a match.
+						if err != nil {
+							errs = errors.Join(errs, err)
+							return false
+						}
+						return isMatch
+					},
+				)
+			default:
+				ptraceutil.MoveResourcesIf(td, matched,
+					func(rs ptrace.ResourceSpans) bool {
+						rtx := ottlresource.NewTransformContext(rs.Resource(), rs)
+						defer rtx.Close()
+						_, isMatch, err := route.resourceStatement.Execute(ctx, rtx)
+						// If error during statement evaluation consider it as not a match.
+						if err != nil {
+							errs = errors.Join(errs, err)
+							return false
+						}
+						return isMatch
+					},
+				)
+			}
+		case "span":
+			switch route.action {
+			case Copy:
+				ptraceutil.CopySpansWithContextIf(td, matched,
+					func(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, s ptrace.Span) bool {
+						mtx := ottlspan.NewTransformContext(rs, ss, s)
+						defer mtx.Close()
+						_, isMatch, err := route.spanStatement.Execute(ctx, mtx)
+						// If error during statement evaluation consider it as not a match.
+						if err != nil {
+							errs = errors.Join(errs, err)
+							return false
+						}
+						return isMatch
+					},
+				)
+			default:
+				ptraceutil.MoveSpansWithContextIf(td, matched,
+					func(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, s ptrace.Span) bool {
+						mtx := ottlspan.NewTransformContext(rs, ss, s)
+						defer mtx.Close()
+						_, isMatch, err := route.spanStatement.Execute(ctx, mtx)
+						// If error during statement evaluation consider it as not a match.
+						if err != nil {
+							errs = errors.Join(errs, err)
+							return false
+						}
+						return isMatch
+					},
+				)
+			}
 		}
-
-		if noRoutesMatch {
-			// no route conditions are matched, add resource spans to default pipelines group
-			c.group(groups, c.router.defaultConsumer, rspans)
+		if errs != nil && c.config.ErrorMode == ottl.PropagateError {
+			return errs
 		}
+		groupAllTraces(groups, route.consumer, matched)
 	}
-
+	// anything left wasn't matched by any route. Send to default consumer
+	groupAllTraces(groups, c.router.defaultConsumer, td)
+	var errs error
 	for consumer, group := range groups {
-		errs = errors.Join(errs, consumer.ConsumeTraces(ctx, group))
+		err := consumer.ConsumeTraces(ctx, group)
+		if err != nil {
+			errs = errors.Join(errs, err)
+		}
 	}
 	return errs
 }
 
-func (c *tracesConnector) group(
+func groupAllTraces(
 	groups map[consumer.Traces]ptrace.Traces,
-	consumer consumer.Traces,
-	spans ptrace.ResourceSpans,
+	cons consumer.Traces,
+	traces ptrace.Traces,
 ) {
-	if consumer == nil {
+	if cons == nil {
 		return
 	}
-	group, ok := groups[consumer]
+	if traces.ResourceSpans().Len() == 0 {
+		return
+	}
+	group, ok := groups[cons]
 	if !ok {
 		group = ptrace.NewTraces()
+		groups[cons] = group
 	}
-	spans.CopyTo(group.ResourceSpans().AppendEmpty())
-	groups[consumer] = group
+	traces.ResourceSpans().MoveAndAppendTo(group.ResourceSpans())
 }

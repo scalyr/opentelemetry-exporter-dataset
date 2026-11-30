@@ -8,16 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/vmware/govmomi"
+	"github.com/vmware/govmomi/fault"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/performance"
+	"github.com/vmware/govmomi/session"
 	"github.com/vmware/govmomi/view"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -30,14 +33,14 @@ import (
 
 // vcenterClient is a client that collects data from a vCenter endpoint.
 type vcenterClient struct {
-	logger     *zap.Logger
-	moClient   *govmomi.Client
-	vimDriver  *vim25.Client
-	vsanDriver *vsan.Client
-	finder     *find.Finder
-	pm         *performance.Manager
-	vm         *view.Manager
-	cfg        *Config
+	logger         *zap.Logger
+	sessionManager *session.Manager
+	vimDriver      *vim25.Client
+	vsanDriver     *vsan.Client
+	finder         *find.Finder
+	pm             *performance.Manager
+	vm             *view.Manager
+	cfg            *Config
 }
 
 var newVcenterClient = defaultNewVcenterClient
@@ -49,11 +52,42 @@ func defaultNewVcenterClient(l *zap.Logger, c *Config) *vcenterClient {
 	}
 }
 
+// applyProxy points the transport at the configured proxy. When proxy_url is
+// unset the transport keeps govmomi's default of http.ProxyFromEnvironment.
+func applyProxy(transport *http.Transport, proxyURL string) error {
+	if proxyURL == "" {
+		return nil
+	}
+
+	parsed, err := url.Parse(proxyURL)
+	if err != nil {
+		return fmt.Errorf("unable to parse proxy_url %s: %w", proxyURL, err)
+	}
+	transport.Proxy = http.ProxyURL(parsed)
+
+	// net/http hands govmomi's DialTLSContext the proxy's address when the proxy
+	// speaks https, and that hook reuses TLSClientConfig as-is, so the vCenter
+	// tls settings would be verified against the proxy's certificate. It only
+	// adds a thumbprint fallback this receiver never configures.
+	transport.DialTLSContext = nil
+
+	return nil
+}
+
 // EnsureConnection will establish a connection to the vSphere SDK if not already established
 func (vc *vcenterClient) EnsureConnection(ctx context.Context) error {
-	if vc.moClient != nil {
-		sessionActive, _ := vc.moClient.SessionManager.SessionIsActive(ctx)
-		if sessionActive {
+	if vc.sessionManager != nil {
+		// SessionIsActive needs the Sessions.ValidateSession privilege, which a read-only user
+		// lacks, and ESXi does not implement it. Reading the current session needs neither.
+		// UserSession returns no error and no session when the session has expired, and
+		// ManagedObjectNotFound when the session no longer exists on the server, as govmomi's
+		// session cache treats it. Any other error may be transient, so it is returned instead of
+		// logging in again and leaking the session.
+		userSession, err := vc.sessionManager.UserSession(ctx)
+		if err != nil && !fault.Is(err, &vt.ManagedObjectNotFound{}) {
+			return fmt.Errorf("unable to check the vSphere SDK session: %w", err)
+		}
+		if userSession != nil {
 			return nil
 		}
 	}
@@ -62,24 +96,35 @@ func (vc *vcenterClient) EnsureConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	client, err := govmomi.NewClient(ctx, sdkURL, vc.cfg.Insecure)
-	if err != nil {
-		return fmt.Errorf("unable to connect to vSphere SDK on listed endpoint: %w", err)
+
+	soapClient := soap.NewClient(sdkURL, vc.cfg.ClientConfig.Insecure)
+	// The vSAN client below reuses this transport, so both drivers are covered.
+	if proxyErr := applyProxy(soapClient.DefaultTransport(), vc.cfg.ProxyURL); proxyErr != nil {
+		return proxyErr
 	}
-	tlsCfg, err := vc.cfg.LoadTLSConfig(ctx)
+
+	tlsCfg, err := vc.cfg.ClientConfig.LoadTLSConfig(ctx)
 	if err != nil {
 		return err
 	}
 	if tlsCfg != nil {
-		client.DefaultTransport().TLSClientConfig = tlsCfg
+		soapClient.DefaultTransport().TLSClientConfig = tlsCfg
 	}
+
+	client, err := vim25.NewClient(ctx, soapClient)
+	if err != nil {
+		return fmt.Errorf("unable to connect to vSphere SDK on listed endpoint: %w", err)
+	}
+
+	sessionManager := session.NewManager(client)
+
 	user := url.UserPassword(vc.cfg.Username, string(vc.cfg.Password))
-	err = client.Login(ctx, user)
+	err = sessionManager.Login(ctx, user)
 	if err != nil {
 		return fmt.Errorf("unable to login to vcenter sdk: %w", err)
 	}
-	vc.moClient = client
-	vc.vimDriver = client.Client
+	vc.sessionManager = sessionManager
+	vc.vimDriver = client
 	vc.finder = find.NewFinder(vc.vimDriver)
 	vc.pm = performance.NewManager(vc.vimDriver)
 	vc.vm = view.NewManager(vc.vimDriver)
@@ -92,10 +137,10 @@ func (vc *vcenterClient) EnsureConnection(ctx context.Context) error {
 	return nil
 }
 
-// Disconnect will logout of the autenticated session
+// Disconnect will logout of the authenticated session
 func (vc *vcenterClient) Disconnect(ctx context.Context) error {
-	if vc.moClient != nil {
-		return vc.moClient.Logout(ctx)
+	if vc.sessionManager != nil {
+		return vc.sessionManager.Logout(ctx)
 	}
 	return nil
 }
@@ -132,6 +177,8 @@ func (vc *vcenterClient) Datastores(ctx context.Context, containerMoRef vt.Manag
 		"name",
 		"summary.capacity",
 		"summary.freeSpace",
+		"summary.maintenanceMode",
+		"triggeredAlarmState",
 	}, &datastores)
 	if err != nil {
 		return nil, fmt.Errorf("unable to retrieve Datastores: %w", err)
@@ -175,13 +222,16 @@ func (vc *vcenterClient) HostSystems(ctx context.Context, containerMoRef vt.Mana
 	err = v.Retrieve(ctx, []string{"HostSystem"}, []string{
 		"name",
 		"runtime.powerState",
+		"runtime.connectionState",
 		"summary.hardware.memorySize",
 		"summary.hardware.numCpuCores",
 		"summary.hardware.cpuMhz",
 		"config.vsanHostConfig.clusterInfo.nodeUuid",
 		"summary.quickStats.overallMemoryUsage",
 		"summary.quickStats.overallCpuUsage",
+		"summary.quickStats.uptime",
 		"summary.overallStatus",
+		"triggeredAlarmState",
 		"vm",
 		"parent",
 	}, &hosts)
@@ -235,6 +285,7 @@ func (vc *vcenterClient) VMs(ctx context.Context, containerMoRef vt.ManagedObjec
 		"summary.quickStats.swappedMemory",
 		"summary.quickStats.ssdSwappedMemory",
 		"summary.quickStats.overallCpuUsage",
+		"summary.quickStats.overallCpuReadiness",
 		"summary.overallStatus",
 		"summary.config.memorySizeMB",
 		"summary.storage.committed",
@@ -293,8 +344,7 @@ func (vc *vcenterClient) VAppInventoryListObjects(
 			continue
 		}
 
-		var notFoundErr *find.NotFoundError
-		if !errors.As(err, &notFoundErr) {
+		if _, ok := errors.AsType[*find.NotFoundError](err); !ok {
 			return nil, fmt.Errorf("unable to retrieve vApps with InventoryLists for datacenter %s: %w", dc.InventoryPath, err)
 		}
 	}
@@ -302,8 +352,8 @@ func (vc *vcenterClient) VAppInventoryListObjects(
 	return allVApps, nil
 }
 
-// PerfMetricsQueryResult contains performance metric related data
-type PerfMetricsQueryResult struct {
+// perfMetricsQueryResult contains performance metric related data
+type perfMetricsQueryResult struct {
 	// Contains performance metrics keyed by MoRef string
 	resultsByRef map[string]*performance.EntityMetric
 }
@@ -315,45 +365,110 @@ func (vc *vcenterClient) PerfMetricsQuery(
 	spec vt.PerfQuerySpec,
 	names []string,
 	objs []vt.ManagedObjectReference,
-) (*PerfMetricsQueryResult, error) {
+) (*perfMetricsQueryResult, error) {
 	if vc.pm == nil {
-		return &PerfMetricsQueryResult{}, nil
+		return &perfMetricsQueryResult{}, nil
 	}
 	vc.pm.Sort = true
-	sample, err := vc.pm.SampleByName(ctx, spec, names, objs)
-	if err != nil {
-		return nil, err
-	}
-	result, err := vc.pm.ToMetricSeries(ctx, sample)
-	if err != nil {
-		return nil, err
+	batchSize := vc.batchSizeForMetrics(len(names))
+	if batchSize <= 0 || batchSize >= len(objs) {
+		batchSize = max(len(objs), 1)
 	}
 
 	resultsByRef := map[string]*performance.EntityMetric{}
-	for i := range result {
-		resultsByRef[result[i].Entity.Value] = &result[i]
+	for batchChunk := range slices.Chunk(objs, batchSize) {
+		batch := slices.Clone(batchChunk)
+		for len(batch) > 0 {
+			sample, err := vc.pm.SampleByName(ctx, spec, names, batch)
+			if err == nil {
+				result, metricErr := vc.pm.ToMetricSeries(ctx, sample)
+				if metricErr != nil {
+					return nil, metricErr
+				}
+
+				for i := range result {
+					resultsByRef[result[i].Entity.Value] = &result[i]
+				}
+				break
+			}
+
+			// Try to find if a specific object caused the batch to fail
+			var f *soap.Fault
+			for faultErr := err; faultErr != nil; faultErr = errors.Unwrap(faultErr) {
+				if soap.IsSoapFault(faultErr) {
+					f = soap.ToSoapFault(faultErr)
+					break
+				}
+			}
+
+			if f != nil && f.Detail.Fault != nil {
+				if notFound, ok := f.Detail.Fault.(*vt.ManagedObjectNotFound); ok {
+					vc.logger.Debug("Object not found during perf metric query, removing from batch and retrying", zap.String("obj", notFound.Obj.Value))
+					batch = slices.DeleteFunc(batch, func(ref vt.ManagedObjectReference) bool {
+						return ref.Value == notFound.Obj.Value
+					})
+					continue
+				}
+			}
+
+			// Batch query failed for an unhandled reason -- fall back to querying objects one at a time.
+			var errs []error
+			for _, obj := range batch {
+				singleSample, singleErr := vc.pm.SampleByName(ctx, spec, names, []vt.ManagedObjectReference{obj})
+				if singleErr != nil {
+					errs = append(errs, fmt.Errorf("failed to collect perf metric for object %s: %w", obj.Value, singleErr))
+					continue
+				}
+
+				singleResult, singleErr := vc.pm.ToMetricSeries(ctx, singleSample)
+				if singleErr != nil {
+					errs = append(errs, fmt.Errorf("failed to convert perf metric for object %s: %w", obj.Value, singleErr))
+					continue
+				}
+
+				for i := range singleResult {
+					resultsByRef[singleResult[i].Entity.Value] = &singleResult[i]
+				}
+			}
+			if len(errs) > 0 {
+				vc.logger.Debug("Batch perf metrics query failed, fell back to single queries with errors", zap.Error(errors.Join(errs...)))
+			}
+			break
+		}
 	}
-	return &PerfMetricsQueryResult{
+
+	return &perfMetricsQueryResult{
 		resultsByRef: resultsByRef,
 	}, nil
 }
 
-// VSANQueryResults contains all returned vSAN metric related data
-type VSANQueryResults struct {
-	// Contains vSAN metric data keyed by UUID string
-	MetricResultsByUUID map[string]*VSANMetricResults
+func (vc *vcenterClient) batchSizeForMetrics(numMetrics int) int {
+	if vc.cfg == nil {
+		return 0
+	}
+	limit := vc.cfg.MaxQueryMetrics
+	if limit <= 0 || numMetrics == 0 {
+		return 0
+	}
+	return limit / numMetrics
 }
 
-// VSANMetricResults contains vSAN metric related data for a single resource
-type VSANMetricResults struct {
+// vSANQueryResults contains all returned vSAN metric related data
+type vSANQueryResults struct {
+	// Contains vSAN metric data keyed by UUID string
+	MetricResultsByUUID map[string]*vSANMetricResults
+}
+
+// vSANMetricResults contains vSAN metric related data for a single resource
+type vSANMetricResults struct {
 	// Contains UUID info for related resource
 	UUID string
 	// Contains returned metric value info for all metrics
-	MetricDetails []*VSANMetricDetails
+	MetricDetails []*vSANMetricDetails
 }
 
-// VSANMetricDetails contains vSAN metric data for a single metric
-type VSANMetricDetails struct {
+// vSANMetricDetails contains vSAN metric data for a single metric
+type vSANMetricDetails struct {
 	// Contains the metric label
 	MetricLabel string
 	// Contains the metric interval in seconds
@@ -368,25 +483,25 @@ type VSANMetricDetails struct {
 type vSANQueryType string
 
 const (
-	VSANQueryTypeClusters        vSANQueryType = "cluster-domclient:*"
-	VSANQueryTypeHosts           vSANQueryType = "host-domclient:*"
-	VSANQueryTypeVirtualMachines vSANQueryType = "virtual-machine:*"
+	vSANQueryTypeClusters        vSANQueryType = "cluster-domclient:*"
+	vSANQueryTypeHosts           vSANQueryType = "host-domclient:*"
+	vSANQueryTypeVirtualMachines vSANQueryType = "virtual-machine:*"
 )
 
 // getLabelsForQueryType returns the appropriate labels for each query type
-func (vc *vcenterClient) getLabelsForQueryType(queryType vSANQueryType) []string {
+func (*vcenterClient) getLabelsForQueryType(queryType vSANQueryType) []string {
 	switch queryType {
-	case VSANQueryTypeClusters:
+	case vSANQueryTypeClusters:
 		return []string{
 			"iopsRead", "iopsWrite", "throughputRead", "throughputWrite",
 			"latencyAvgRead", "latencyAvgWrite", "congestion",
 		}
-	case VSANQueryTypeHosts:
+	case vSANQueryTypeHosts:
 		return []string{
 			"iopsRead", "iopsWrite", "throughputRead", "throughputWrite",
 			"latencyAvgRead", "latencyAvgWrite", "congestion", "clientCacheHitRate",
 		}
-	case VSANQueryTypeVirtualMachines:
+	case vSANQueryTypeVirtualMachines:
 		return []string{
 			"iopsRead", "iopsWrite", "throughputRead", "throughputWrite",
 			"latencyRead", "latencyWrite",
@@ -400,9 +515,9 @@ func (vc *vcenterClient) getLabelsForQueryType(queryType vSANQueryType) []string
 func (vc *vcenterClient) VSANClusters(
 	ctx context.Context,
 	clusterRefs []*vt.ManagedObjectReference,
-) (*VSANQueryResults, error) {
-	results, err := vc.vSANQuery(ctx, VSANQueryTypeClusters, clusterRefs)
-	err = vc.handleVSANError(err, VSANQueryTypeClusters)
+) (*vSANQueryResults, error) {
+	results, err := vc.vSANQuery(ctx, vSANQueryTypeClusters, clusterRefs)
+	err = vc.handleVSANError(err, vSANQueryTypeClusters)
 	return results, err
 }
 
@@ -410,9 +525,9 @@ func (vc *vcenterClient) VSANClusters(
 func (vc *vcenterClient) VSANHosts(
 	ctx context.Context,
 	clusterRefs []*vt.ManagedObjectReference,
-) (*VSANQueryResults, error) {
-	results, err := vc.vSANQuery(ctx, VSANQueryTypeHosts, clusterRefs)
-	err = vc.handleVSANError(err, VSANQueryTypeHosts)
+) (*vSANQueryResults, error) {
+	results, err := vc.vSANQuery(ctx, vSANQueryTypeHosts, clusterRefs)
+	err = vc.handleVSANError(err, vSANQueryTypeHosts)
 	return results, err
 }
 
@@ -420,9 +535,9 @@ func (vc *vcenterClient) VSANHosts(
 func (vc *vcenterClient) VSANVirtualMachines(
 	ctx context.Context,
 	clusterRefs []*vt.ManagedObjectReference,
-) (*VSANQueryResults, error) {
-	results, err := vc.vSANQuery(ctx, VSANQueryTypeVirtualMachines, clusterRefs)
-	err = vc.handleVSANError(err, VSANQueryTypeVirtualMachines)
+) (*vSANQueryResults, error) {
+	results, err := vc.vSANQuery(ctx, vSANQueryTypeVirtualMachines, clusterRefs)
+	err = vc.handleVSANError(err, vSANQueryTypeVirtualMachines)
 	return results, err
 }
 
@@ -431,9 +546,9 @@ func (vc *vcenterClient) vSANQuery(
 	ctx context.Context,
 	queryType vSANQueryType,
 	clusterRefs []*vt.ManagedObjectReference,
-) (*VSANQueryResults, error) {
-	allResults := VSANQueryResults{
-		MetricResultsByUUID: map[string]*VSANMetricResults{},
+) (*vSANQueryResults, error) {
+	allResults := vSANQueryResults{
+		MetricResultsByUUID: map[string]*vSANMetricResults{},
 	}
 
 	for _, clusterRef := range clusterRefs {
@@ -453,9 +568,9 @@ func (vc *vcenterClient) vSANQueryByCluster(
 	ctx context.Context,
 	queryType vSANQueryType,
 	clusterRef *vt.ManagedObjectReference,
-) (*VSANQueryResults, error) {
-	queryResults := VSANQueryResults{
-		MetricResultsByUUID: map[string]*VSANMetricResults{},
+) (*vSANQueryResults, error) {
+	queryResults := vSANQueryResults{
+		MetricResultsByUUID: map[string]*vSANMetricResults{},
 	}
 	// Not all vCenters support vSAN so just return an empty result
 	if vc.vsanDriver == nil {
@@ -476,7 +591,7 @@ func (vc *vcenterClient) vSANQueryByCluster(
 		return nil, fmt.Errorf("problem retrieving %s vSAN metrics for cluster %s: %w", queryType, clusterRef.Value, err)
 	}
 
-	queryResults.MetricResultsByUUID = map[string]*VSANMetricResults{}
+	queryResults.MetricResultsByUUID = map[string]*vSANMetricResults{}
 	for _, rawResult := range rawResults {
 		metricResults, err := vc.convertVSANResultToMetricResults(rawResult)
 		if err != nil && metricResults != nil {
@@ -521,15 +636,23 @@ func (vc *vcenterClient) handleVSANError(
 	}
 }
 
-func (vc *vcenterClient) convertVSANResultToMetricResults(vSANResult types.VsanPerfEntityMetricCSV) (*VSANMetricResults, error) {
+func (vc *vcenterClient) convertVSANResultToMetricResults(vSANResult types.VsanPerfEntityMetricCSV) (*vSANMetricResults, error) {
 	uuid, err := vc.uuidFromEntityRefID(vSANResult.EntityRefId)
 	if err != nil {
 		return nil, err
 	}
 
-	metricResults := VSANMetricResults{
+	metricResults := vSANMetricResults{
 		UUID:          uuid,
-		MetricDetails: []*VSANMetricDetails{},
+		MetricDetails: []*vSANMetricDetails{},
+	}
+
+	// The vSAN performance API returns an empty SampleInfo when an entity has no
+	// recent performance data (e.g. a freshly provisioned cluster or a vSAN
+	// performance service that is temporarily unavailable). Skip such entities
+	// instead of failing the whole scrape cycle trying to parse an empty timestamp.
+	if strings.TrimSpace(vSANResult.SampleInfo) == "" {
+		return &metricResults, nil
 	}
 
 	// Parse all timestamps
@@ -549,7 +672,8 @@ func (vc *vcenterClient) convertVSANResultToMetricResults(vSANResult types.VsanP
 	}
 
 	// Parse all metrics
-	for _, vSANValue := range vSANResult.Value {
+	for i := range vSANResult.Value {
+		vSANValue := vSANResult.Value[i]
 		metricDetails, err := vc.convertVSANValueToMetricDetails(vSANValue, timestamps)
 		if err != nil {
 			return &metricResults, err
@@ -563,7 +687,7 @@ func (vc *vcenterClient) convertVSANResultToMetricResults(vSANResult types.VsanP
 func (vc *vcenterClient) convertVSANValueToMetricDetails(
 	vSANValue types.VsanPerfMetricSeriesCSV,
 	timestamps []time.Time,
-) (*VSANMetricDetails, error) {
+) (*vSANMetricDetails, error) {
 	metricLabel := vSANValue.MetricId.Label
 	metricInterval := vSANValue.MetricId.MetricsCollectInterval
 	// If not found assume the interval is 5m
@@ -571,7 +695,7 @@ func (vc *vcenterClient) convertVSANValueToMetricDetails(
 		vc.logger.Warn(fmt.Sprintf("no interval found for vSAN metric [%s] so assuming 5m", metricLabel))
 		metricInterval = 300
 	}
-	metricDetails := VSANMetricDetails{
+	metricDetails := vSANMetricDetails{
 		MetricLabel: metricLabel,
 		Interval:    metricInterval,
 		Timestamps:  []*time.Time{},
@@ -597,10 +721,10 @@ func (vc *vcenterClient) convertVSANValueToMetricDetails(
 }
 
 // uuidFromEntityRefID returns the UUID portion of the EntityRefId
-func (vc *vcenterClient) uuidFromEntityRefID(id string) (string, error) {
-	colonIndex := strings.Index(id, ":")
-	if colonIndex != -1 {
-		uuid := id[colonIndex+1:]
+func (*vcenterClient) uuidFromEntityRefID(id string) (string, error) {
+	_, after, ok := strings.Cut(id, ":")
+	if ok {
+		uuid := after
 		return uuid, nil
 	}
 

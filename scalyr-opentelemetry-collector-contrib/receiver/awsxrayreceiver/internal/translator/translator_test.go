@@ -11,16 +11,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/xray"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/xray/types"
 	"github.com/stretchr/testify/assert"
+	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
 
 	awsxray "github.com/open-telemetry/opentelemetry-collector-contrib/internal/aws/xray"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/aws/xray/telemetry"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/ptracetest"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/awsxrayreceiver/internal/metadata"
 )
 
 type perSpanProperties struct {
@@ -46,17 +47,57 @@ type eventProps struct {
 	attrs pcommon.Map
 }
 
+func populateHTTPAttrsForTests(m map[string]any, httpInfo *awsxray.HTTPData) {
+	if httpInfo == nil {
+		return
+	}
+	if req := httpInfo.Request; req != nil {
+		if req.Method != nil {
+			if !metadata.ReceiverAwsxrayDontEmitV0HTTPConventionsFeatureGate.IsEnabled() {
+				m["http.method"] = *req.Method
+			}
+			if metadata.ReceiverAwsxrayEmitV1HTTPConventionsFeatureGate.IsEnabled() {
+				m["http.request.method"] = *req.Method
+			}
+		}
+		if req.URL != nil {
+			if !metadata.ReceiverAwsxrayDontEmitV0HTTPConventionsFeatureGate.IsEnabled() {
+				m["http.url"] = *req.URL
+			}
+			if metadata.ReceiverAwsxrayEmitV1HTTPConventionsFeatureGate.IsEnabled() {
+				m["url.full"] = *req.URL
+			}
+		}
+		if req.ClientIP != nil {
+			if !metadata.ReceiverAwsxrayDontEmitV0HTTPConventionsFeatureGate.IsEnabled() {
+				m["http.client_ip"] = *req.ClientIP
+			}
+			if metadata.ReceiverAwsxrayEmitV1HTTPConventionsFeatureGate.IsEnabled() {
+				m["client.address"] = *req.ClientIP
+			}
+		}
+	}
+	if resp := httpInfo.Response; resp != nil {
+		if resp.Status != nil {
+			if !metadata.ReceiverAwsxrayDontEmitV0HTTPConventionsFeatureGate.IsEnabled() {
+				m["http.status_code"] = *resp.Status
+			}
+			if metadata.ReceiverAwsxrayEmitV1HTTPConventionsFeatureGate.IsEnabled() {
+				m["http.response.status_code"] = *resp.Status
+			}
+		}
+	}
+}
+
 func TestTranslation(t *testing.T) {
-	var defaultServerSpanAttrs = func(seg *awsxray.Segment) pcommon.Map {
+	defaultServerSpanAttrs := func(seg *awsxray.Segment) pcommon.Map {
 		m := pcommon.NewMap()
-		assert.NoError(t, m.FromRaw(map[string]any{
-			conventions.AttributeHTTPMethod:       *seg.HTTP.Request.Method,
-			conventions.AttributeHTTPClientIP:     *seg.HTTP.Request.ClientIP,
-			conventions.AttributeHTTPUserAgent:    *seg.HTTP.Request.UserAgent,
+		rawMap := map[string]any{
+			"http.user_agent":                     *seg.HTTP.Request.UserAgent,
 			awsxray.AWSXRayXForwardedForAttribute: *seg.HTTP.Request.XForwardedFor,
-			conventions.AttributeHTTPStatusCode:   *seg.HTTP.Response.Status,
-			conventions.AttributeHTTPURL:          *seg.HTTP.Request.URL,
-		}))
+		}
+		populateHTTPAttrsForTests(rawMap, seg.HTTP)
+		assert.NoError(t, m.FromRaw(rawMap))
 		return m
 	}
 
@@ -65,8 +106,8 @@ func TestTranslation(t *testing.T) {
 		expectedUnmarshallFailure bool
 		samplePath                string
 		expectedResourceAttrs     func(seg *awsxray.Segment) map[string]any
-		expectedRecord            xray.TelemetryRecord
-		propsPerSpan              func(testCase string, t *testing.T, seg *awsxray.Segment) []perSpanProperties
+		expectedRecord            types.TelemetryRecord
+		propsPerSpan              func(t *testing.T, testCase string, seg *awsxray.Segment) []perSpanProperties
 		verification              func(testCase string,
 			actualSeg *awsxray.Segment,
 			expectedRs ptrace.ResourceSpans,
@@ -78,21 +119,21 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "serverSample.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:          *seg.Name,
-					conventions.AttributeCloudProvider:        conventions.AttributeCloudProviderAWS,
-					conventions.AttributeTelemetrySDKVersion:  *seg.AWS.XRay.SDKVersion,
-					conventions.AttributeTelemetrySDKName:     *seg.AWS.XRay.SDK,
-					conventions.AttributeTelemetrySDKLanguage: "Go",
-					conventions.AttributeK8SClusterName:       *seg.AWS.EKS.ClusterName,
-					conventions.AttributeK8SPodName:           *seg.AWS.EKS.Pod,
-					conventions.AttributeContainerID:          *seg.AWS.EKS.ContainerID,
+					"service.name":           *seg.Name,
+					"cloud.provider":         "aws",
+					"telemetry.sdk.version":  *seg.AWS.XRay.SDKVersion,
+					"telemetry.sdk.name":     *seg.AWS.XRay.SDK,
+					"telemetry.sdk.language": "Go",
+					"k8s.cluster.name":       *seg.AWS.EKS.ClusterName,
+					"k8s.pod.name":           *seg.AWS.EKS.Pod,
+					"container.id":           *seg.AWS.EKS.ContainerID,
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				attrs := defaultServerSpanAttrs(seg)
 				res := perSpanProperties{
 					traceID:      *seg.TraceID,
@@ -110,7 +151,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -124,20 +166,20 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "ddbSample.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:          *seg.Name,
-					conventions.AttributeCloudProvider:        conventions.AttributeCloudProviderAWS,
-					conventions.AttributeTelemetrySDKVersion:  *seg.AWS.XRay.SDKVersion,
-					conventions.AttributeTelemetrySDKName:     *seg.AWS.XRay.SDK,
-					conventions.AttributeTelemetrySDKLanguage: "java",
+					"service.name":           *seg.Name,
+					"cloud.provider":         "aws",
+					"telemetry.sdk.version":  *seg.AWS.XRay.SDKVersion,
+					"telemetry.sdk.name":     *seg.AWS.XRay.SDK,
+					"telemetry.sdk.language": "java",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(18),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(18),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(testCase string, t *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(t *testing.T, testCase string, seg *awsxray.Segment) []perSpanProperties {
 				rootSpanAttrs := pcommon.NewMap()
-				rootSpanAttrs.PutStr(conventions.AttributeEnduserID, *seg.User)
+				rootSpanAttrs.PutStr("enduser.id", *seg.User)
 				rootSpanEvts := initExceptionEvents(seg)
 				assert.Len(t, rootSpanEvts, 1, testCase+": rootSpanEvts has incorrect size")
 				rootSpan := perSpanProperties{
@@ -187,16 +229,17 @@ func TestTranslation(t *testing.T) {
 
 				subseg7318 := seg.Subsegments[0].Subsegments[0]
 				childSpan7318Attrs := pcommon.NewMap()
-				assert.NoError(t, childSpan7318Attrs.FromRaw(map[string]any{
-					awsxray.AWSServiceAttribute:                    *subseg7318.Name,
-					conventions.AttributeHTTPResponseContentLength: int64(subseg7318.HTTP.Response.ContentLength.(float64)),
-					conventions.AttributeHTTPStatusCode:            *subseg7318.HTTP.Response.Status,
-					awsxray.AWSOperationAttribute:                  *subseg7318.AWS.Operation,
-					awsxray.AWSRegionAttribute:                     *subseg7318.AWS.RemoteRegion,
-					awsxray.AWSRequestIDAttribute:                  *subseg7318.AWS.RequestID,
-					awsxray.AWSTableNameAttribute:                  *subseg7318.AWS.TableName,
-					awsxray.AWSXrayRetriesAttribute:                *subseg7318.AWS.Retries,
-				}))
+				rawMap7318 := map[string]any{
+					awsxray.AWSServiceAttribute:     *subseg7318.Name,
+					"http.response_content_length":  int64(subseg7318.HTTP.Response.ContentLength.(float64)),
+					awsxray.AWSOperationAttribute:   *subseg7318.AWS.Operation,
+					awsxray.AWSRegionAttribute:      *subseg7318.AWS.RemoteRegion,
+					awsxray.AWSRequestIDAttribute:   *subseg7318.AWS.RequestID,
+					awsxray.AWSTableNameAttribute:   *subseg7318.AWS.TableName,
+					awsxray.AWSXrayRetriesAttribute: *subseg7318.AWS.Retries,
+				}
+				populateHTTPAttrsForTests(rawMap7318, subseg7318.HTTP)
+				assert.NoError(t, childSpan7318Attrs.FromRaw(rawMap7318))
 
 				childSpan7318 := perSpanProperties{
 					traceID:      *seg.TraceID,
@@ -383,16 +426,17 @@ func TestTranslation(t *testing.T) {
 
 				subseg7163 := seg.Subsegments[0].Subsegments[1]
 				childSpan7163Attrs := pcommon.NewMap()
-				assert.NoError(t, childSpan7163Attrs.FromRaw(map[string]any{
-					awsxray.AWSServiceAttribute:                    *subseg7163.Name,
-					conventions.AttributeHTTPStatusCode:            *subseg7163.HTTP.Response.Status,
-					conventions.AttributeHTTPResponseContentLength: int64(subseg7163.HTTP.Response.ContentLength.(float64)),
-					awsxray.AWSOperationAttribute:                  *subseg7163.AWS.Operation,
-					awsxray.AWSRegionAttribute:                     *subseg7163.AWS.RemoteRegion,
-					awsxray.AWSRequestIDAttribute:                  *subseg7163.AWS.RequestID,
-					awsxray.AWSTableNameAttribute:                  *subseg7163.AWS.TableName,
-					awsxray.AWSXrayRetriesAttribute:                *subseg7163.AWS.Retries,
-				}))
+				rawMap7163 := map[string]any{
+					awsxray.AWSServiceAttribute:     *subseg7163.Name,
+					"http.response_content_length":  int64(subseg7163.HTTP.Response.ContentLength.(float64)),
+					awsxray.AWSOperationAttribute:   *subseg7163.AWS.Operation,
+					awsxray.AWSRegionAttribute:      *subseg7163.AWS.RemoteRegion,
+					awsxray.AWSRequestIDAttribute:   *subseg7163.AWS.RequestID,
+					awsxray.AWSTableNameAttribute:   *subseg7163.AWS.TableName,
+					awsxray.AWSXrayRetriesAttribute: *subseg7163.AWS.Retries,
+				}
+				populateHTTPAttrsForTests(rawMap7163, subseg7163.HTTP)
+				assert.NoError(t, childSpan7163Attrs.FromRaw(rawMap7163))
 
 				childSpan7163Evts := initExceptionEvents(&subseg7163)
 				assert.Len(t, childSpan7163Evts, 1, testCase+": childSpan7163Evts has incorrect size")
@@ -495,7 +539,8 @@ func TestTranslation(t *testing.T) {
 					attrs:       pcommon.NewMap(),
 				}
 
-				return []perSpanProperties{rootSpan,
+				return []perSpanProperties{
+					rootSpan,
 					childSpan7df6,
 					childSpan7318,
 					childSpan0239,
@@ -517,7 +562,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					"one segment should translate to 1 ResourceSpans")
@@ -531,15 +577,15 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "awsMissingAwsField.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:   *seg.Name,
-					conventions.AttributeCloudProvider: "unknown",
+					"service.name":   *seg.Name,
+					"cloud.provider": "unknown",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				attrs := defaultServerSpanAttrs(seg)
 				res := perSpanProperties{
 					traceID:      *seg.TraceID,
@@ -557,7 +603,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -571,28 +618,28 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "awsValidAwsFields.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:           *seg.Name,
-					conventions.AttributeCloudProvider:         conventions.AttributeCloudProviderAWS,
-					conventions.AttributeCloudAccountID:        *seg.AWS.AccountID,
-					conventions.AttributeCloudAvailabilityZone: *seg.AWS.EC2.AvailabilityZone,
-					conventions.AttributeHostID:                *seg.AWS.EC2.InstanceID,
-					conventions.AttributeHostType:              *seg.AWS.EC2.InstanceSize,
-					conventions.AttributeHostImageID:           *seg.AWS.EC2.AmiID,
-					conventions.AttributeContainerName:         *seg.AWS.ECS.ContainerName,
-					conventions.AttributeContainerID:           *seg.AWS.ECS.ContainerID,
-					conventions.AttributeServiceNamespace:      *seg.AWS.Beanstalk.Environment,
-					conventions.AttributeServiceInstanceID:     "32",
-					conventions.AttributeServiceVersion:        *seg.AWS.Beanstalk.VersionLabel,
-					conventions.AttributeTelemetrySDKVersion:   *seg.AWS.XRay.SDKVersion,
-					conventions.AttributeTelemetrySDKName:      *seg.AWS.XRay.SDK,
-					conventions.AttributeTelemetrySDKLanguage:  "Go",
+					"service.name":            *seg.Name,
+					"cloud.provider":          "aws",
+					"cloud.account.id":        *seg.AWS.AccountID,
+					"cloud.availability_zone": *seg.AWS.EC2.AvailabilityZone,
+					"host.id":                 *seg.AWS.EC2.InstanceID,
+					"host.type":               *seg.AWS.EC2.InstanceSize,
+					"host.image.id":           *seg.AWS.EC2.AmiID,
+					"container.name":          *seg.AWS.ECS.ContainerName,
+					"container.id":            *seg.AWS.ECS.ContainerID,
+					"service.namespace":       *seg.AWS.Beanstalk.Environment,
+					"service.instance.id":     "32",
+					"service.version":         *seg.AWS.Beanstalk.VersionLabel,
+					"telemetry.sdk.version":   *seg.AWS.XRay.SDKVersion,
+					"telemetry.sdk.name":      *seg.AWS.XRay.SDK,
+					"telemetry.sdk.language":  "Go",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				attrs := defaultServerSpanAttrs(seg)
 				attrs.PutStr(awsxray.AWSAccountAttribute, *seg.AWS.AccountID)
 				res := perSpanProperties{
@@ -611,7 +658,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -625,15 +673,15 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "minCauseIsExceptionId.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:   *seg.Name,
-					conventions.AttributeCloudProvider: "unknown",
+					"service.name":   *seg.Name,
+					"cloud.provider": "unknown",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				res := perSpanProperties{
 					traceID:      *seg.TraceID,
 					spanID:       *seg.ID,
@@ -651,7 +699,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -666,19 +715,19 @@ func TestTranslation(t *testing.T) {
 			expectedResourceAttrs: func(*awsxray.Segment) map[string]any {
 				return nil
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(18),
-				SegmentsRejectedCount: aws.Int64(18),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(18),
+				SegmentsRejectedCount: aws.Int32(18),
 			},
-			propsPerSpan: func(string, *testing.T, *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(*testing.T, string, *awsxray.Segment) []perSpanProperties {
 				return nil
 			},
 			verification: func(testCase string,
 				actualSeg *awsxray.Segment,
-				_ ptrace.ResourceSpans, _ ptrace.Traces, err error) {
+				_ ptrace.ResourceSpans, _ ptrace.Traces, err error,
+			) {
 				assert.EqualError(t, err,
-					fmt.Sprintf("unexpected namespace: %s",
-						*actualSeg.Subsegments[0].Subsegments[0].Namespace),
+					"unexpected namespace: "+*actualSeg.Subsegments[0].Subsegments[0].Namespace,
 					testCase+": translation should've failed")
 			},
 		},
@@ -687,23 +736,22 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "indepSubsegment.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:   *seg.Name,
-					conventions.AttributeCloudProvider: "unknown",
+					"service.name":   *seg.Name,
+					"cloud.provider": "unknown",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				attrs := pcommon.NewMap()
-				assert.NoError(t, attrs.FromRaw(map[string]any{
-					conventions.AttributeHTTPMethod:                *seg.HTTP.Request.Method,
-					conventions.AttributeHTTPStatusCode:            *seg.HTTP.Response.Status,
-					conventions.AttributeHTTPURL:                   *seg.HTTP.Request.URL,
-					conventions.AttributeHTTPResponseContentLength: int64(seg.HTTP.Response.ContentLength.(float64)),
-					awsxray.AWSXRayTracedAttribute:                 true,
-				}))
+				rawMap := map[string]any{
+					"http.response_content_length": int64(seg.HTTP.Response.ContentLength.(float64)),
+					awsxray.AWSXRayTracedAttribute: true,
+				}
+				populateHTTPAttrsForTests(rawMap, seg.HTTP)
+				assert.NoError(t, attrs.FromRaw(rawMap))
 				res := perSpanProperties{
 					traceID:      *seg.TraceID,
 					spanID:       *seg.ID,
@@ -721,7 +769,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -735,23 +784,22 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "indepSubsegmentWithContentLengthString.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:   *seg.Name,
-					conventions.AttributeCloudProvider: "unknown",
+					"service.name":   *seg.Name,
+					"cloud.provider": "unknown",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				attrs := pcommon.NewMap()
-				assert.NoError(t, attrs.FromRaw(map[string]any{
-					conventions.AttributeHTTPMethod:                *seg.HTTP.Request.Method,
-					conventions.AttributeHTTPStatusCode:            *seg.HTTP.Response.Status,
-					conventions.AttributeHTTPURL:                   *seg.HTTP.Request.URL,
-					conventions.AttributeHTTPResponseContentLength: seg.HTTP.Response.ContentLength.(string),
-					awsxray.AWSXRayTracedAttribute:                 true,
-				}))
+				rawMap := map[string]any{
+					"http.response_content_length": seg.HTTP.Response.ContentLength.(string),
+					awsxray.AWSXRayTracedAttribute: true,
+				}
+				populateHTTPAttrsForTests(rawMap, seg.HTTP)
+				assert.NoError(t, attrs.FromRaw(rawMap))
 
 				res := perSpanProperties{
 					traceID:      *seg.TraceID,
@@ -770,7 +818,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -784,23 +833,23 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "indepSubsegmentWithSql.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:   *seg.Name,
-					conventions.AttributeCloudProvider: "unknown",
+					"service.name":   *seg.Name,
+					"cloud.provider": "unknown",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				attrs := pcommon.NewMap()
 				assert.NoError(t, attrs.FromRaw(map[string]any{
-					conventions.AttributeDBConnectionString: "jdbc:postgresql://aawijb5u25wdoy.cpamxznpdoq8.us-west-2." +
+					"db.connection_string": "jdbc:postgresql://aawijb5u25wdoy.cpamxznpdoq8.us-west-2." +
 						"rds.amazonaws.com:5432",
-					conventions.AttributeDBName:      "ebdb",
-					conventions.AttributeDBSystem:    *seg.SQL.DatabaseType,
-					conventions.AttributeDBStatement: *seg.SQL.SanitizedQuery,
-					conventions.AttributeDBUser:      *seg.SQL.User,
+					"db.name":      "ebdb",
+					"db.system":    *seg.SQL.DatabaseType,
+					"db.statement": *seg.SQL.SanitizedQuery,
+					"db.user":      *seg.SQL.User,
 				}))
 				res := perSpanProperties{
 					traceID:      *seg.TraceID,
@@ -819,7 +868,8 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -834,21 +884,19 @@ func TestTranslation(t *testing.T) {
 			expectedResourceAttrs: func(*awsxray.Segment) map[string]any {
 				return nil
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(1),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(1),
 			},
-			propsPerSpan: func(string, *testing.T, *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(*testing.T, string, *awsxray.Segment) []perSpanProperties {
 				return nil
 			},
 			verification: func(testCase string,
 				actualSeg *awsxray.Segment,
-				_ ptrace.ResourceSpans, _ ptrace.Traces, err error) {
+				_ ptrace.ResourceSpans, _ ptrace.Traces, err error,
+			) {
 				assert.EqualError(t, err,
-					fmt.Sprintf(
-						"failed to parse out the database name in the \"sql.url\" field, rawUrl: %s",
-						*actualSeg.SQL.URL,
-					),
+					"failed to parse out the database name in the \"sql.url\" field, rawUrl: "+*actualSeg.SQL.URL,
 					testCase+": translation should've failed")
 			},
 		},
@@ -857,15 +905,15 @@ func TestTranslation(t *testing.T) {
 			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "indepSubsegmentWithLocalNamespace.txt"),
 			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
 				return map[string]any{
-					conventions.AttributeServiceName:   *seg.Name,
-					conventions.AttributeCloudProvider: "unknown",
+					"service.name":   *seg.Name,
+					"cloud.provider": "unknown",
 				}
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(_ string, _ *testing.T, seg *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
 				attrs := pcommon.NewMap()
 				assert.NoError(t, attrs.FromRaw(map[string]any{
 					awsxray.AWSXRayTracedAttribute: true,
@@ -888,7 +936,51 @@ func TestTranslation(t *testing.T) {
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error) {
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
+				assert.NoError(t, err, testCase+": translation should've succeeded")
+				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
+					testCase+": one segment should translate to 1 ResourceSpans")
+
+				actualRs := actualTraces.ResourceSpans().At(0)
+				assert.NoError(t, ptracetest.CompareResourceSpans(expectedRs, actualRs))
+			},
+		},
+		{
+			testCase:   "TranslateSegmentWithParentId",
+			samplePath: filepath.Join("../../../../internal/aws/xray", "testdata", "segmentWithParentId.txt"),
+			expectedResourceAttrs: func(seg *awsxray.Segment) map[string]any {
+				return map[string]any{
+					"service.name":   *seg.Name,
+					"cloud.provider": "unknown",
+				}
+			},
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(0),
+			},
+			propsPerSpan: func(_ *testing.T, _ string, seg *awsxray.Segment) []perSpanProperties {
+				attrs := pcommon.NewMap()
+				res := perSpanProperties{
+					traceID:      *seg.TraceID,
+					spanID:       *seg.ID,
+					parentSpanID: seg.ParentID,
+					name:         *seg.Name,
+					startTimeSec: *seg.StartTime,
+					endTimeSec:   seg.EndTime,
+					spanKind:     ptrace.SpanKindServer,
+					spanStatus: spanSt{
+						code: ptrace.StatusCodeUnset,
+					},
+					attrs: attrs,
+				}
+				return []perSpanProperties{res}
+				// return nil
+			},
+			verification: func(testCase string,
+				_ *awsxray.Segment,
+				expectedRs ptrace.ResourceSpans, actualTraces ptrace.Traces, err error,
+			) {
 				assert.NoError(t, err, testCase+": translation should've succeeded")
 				assert.Equal(t, 1, actualTraces.ResourceSpans().Len(),
 					testCase+": one segment should translate to 1 ResourceSpans")
@@ -904,16 +996,17 @@ func TestTranslation(t *testing.T) {
 			expectedResourceAttrs: func(*awsxray.Segment) map[string]any {
 				return nil
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(0),
-				SegmentsRejectedCount: aws.Int64(0),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(0),
+				SegmentsRejectedCount: aws.Int32(0),
 			},
-			propsPerSpan: func(string, *testing.T, *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(*testing.T, string, *awsxray.Segment) []perSpanProperties {
 				return nil
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				_ ptrace.ResourceSpans, _ ptrace.Traces, err error) {
+				_ ptrace.ResourceSpans, _ ptrace.Traces, err error,
+			) {
 				assert.EqualError(t, err,
 					fmt.Sprintf(
 						"the value assigned to the `cause` field does not appear to be a string: %v",
@@ -928,57 +1021,73 @@ func TestTranslation(t *testing.T) {
 			expectedResourceAttrs: func(*awsxray.Segment) map[string]any {
 				return nil
 			},
-			expectedRecord: xray.TelemetryRecord{
-				SegmentsReceivedCount: aws.Int64(1),
-				SegmentsRejectedCount: aws.Int64(1),
+			expectedRecord: types.TelemetryRecord{
+				SegmentsReceivedCount: aws.Int32(1),
+				SegmentsRejectedCount: aws.Int32(1),
 			},
-			propsPerSpan: func(string, *testing.T, *awsxray.Segment) []perSpanProperties {
+			propsPerSpan: func(*testing.T, string, *awsxray.Segment) []perSpanProperties {
 				return nil
 			},
 			verification: func(testCase string,
 				_ *awsxray.Segment,
-				_ ptrace.ResourceSpans, _ ptrace.Traces, err error) {
-				assert.EqualError(t, err, `segment "start_time" can not be nil`,
+				_ ptrace.ResourceSpans, _ ptrace.Traces, err error,
+			) {
+				assert.EqualError(t, err, `segment "start_time" cannot be nil`,
 					testCase+": translation should've failed")
 			},
 		},
 	}
 
+	origDontEmitV0 := metadata.ReceiverAwsxrayDontEmitV0HTTPConventionsFeatureGate.IsEnabled()
+	origEmitV1 := metadata.ReceiverAwsxrayEmitV1HTTPConventionsFeatureGate.IsEnabled()
+
 	for _, tc := range tests {
-		t.Run(tc.testCase, func(t *testing.T) {
-			content, err := os.ReadFile(tc.samplePath)
-			assert.NoError(t, err, "can not read raw segment")
-			assert.True(t, len(content) > 0, "content length is 0")
+		for _, emitV0 := range []bool{true, false} {
+			for _, emitV1 := range []bool{true, false} {
+				if !emitV0 && !emitV1 {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/emitV0=%t/emitV1=%t", tc.testCase, emitV0, emitV1), func(t *testing.T) {
+					assert.NoError(t, featuregate.GlobalRegistry().Set(metadata.ReceiverAwsxrayDontEmitV0HTTPConventionsFeatureGate.ID(), !emitV0))
+					assert.NoError(t, featuregate.GlobalRegistry().Set(metadata.ReceiverAwsxrayEmitV1HTTPConventionsFeatureGate.ID(), emitV1))
 
-			var (
-				actualSeg  awsxray.Segment
-				expectedRs ptrace.ResourceSpans
-			)
-			if !tc.expectedUnmarshallFailure {
-				err = json.Unmarshal(content, &actualSeg)
-				// the correctness of the actual segment
-				// has been verified in the tracesegment_test.go
-				assert.NoError(t, err, "failed to unmarhal raw segment")
-				expectedRs = initResourceSpans(t,
-					&actualSeg,
-					tc.expectedResourceAttrs(&actualSeg),
-					tc.propsPerSpan(tc.testCase, t, &actualSeg),
-				)
-			}
+					content, err := os.ReadFile(tc.samplePath)
+					assert.NoError(t, err, "cannot read raw segment")
+					assert.NotEmpty(t, content, "content length is 0")
 
-			recorder := telemetry.NewRecorder()
-			traces, totalSpanCount, err := ToTraces(content, recorder)
-			if err == nil || (!tc.expectedUnmarshallFailure && expectedRs.ScopeSpans().Len() > 0 && expectedRs.ScopeSpans().At(0).Spans().Len() > 0) {
-				assert.Equal(t, totalSpanCount,
-					expectedRs.ScopeSpans().At(0).Spans().Len(),
-					"generated span count is different from the expected",
-				)
+					var (
+						actualSeg  awsxray.Segment
+						expectedRs ptrace.ResourceSpans
+					)
+					if !tc.expectedUnmarshallFailure {
+						err = json.Unmarshal(content, &actualSeg)
+						// the correctness of the actual segment
+						// has been verified in the tracesegment_test.go
+						assert.NoError(t, err, "failed to unmarshal raw segment")
+						expectedRs = initResourceSpans(t,
+							&actualSeg,
+							tc.expectedResourceAttrs(&actualSeg),
+							tc.propsPerSpan(t, tc.testCase, &actualSeg),
+						)
+					}
+
+					recorder := telemetry.NewRecorder()
+					traces, totalSpanCount, err := ToTraces(content, recorder)
+					if err == nil || (!tc.expectedUnmarshallFailure && expectedRs.ScopeSpans().Len() > 0 && expectedRs.ScopeSpans().At(0).Spans().Len() > 0) {
+						assert.Equal(t, totalSpanCount,
+							expectedRs.ScopeSpans().At(0).Spans().Len(),
+							"generated span count is different from the expected",
+						)
+					}
+					tc.verification(tc.testCase, &actualSeg, expectedRs, traces, err)
+					record := recorder.Rotate()
+					assert.Equal(t, *tc.expectedRecord.SegmentsReceivedCount, *record.SegmentsReceivedCount)
+					assert.Equal(t, *tc.expectedRecord.SegmentsRejectedCount, *record.SegmentsRejectedCount)
+					assert.NoError(t, featuregate.GlobalRegistry().Set(metadata.ReceiverAwsxrayDontEmitV0HTTPConventionsFeatureGate.ID(), origDontEmitV0))
+					assert.NoError(t, featuregate.GlobalRegistry().Set(metadata.ReceiverAwsxrayEmitV1HTTPConventionsFeatureGate.ID(), origEmitV1))
+				})
 			}
-			tc.verification(tc.testCase, &actualSeg, expectedRs, traces, err)
-			record := recorder.Rotate()
-			assert.Equal(t, *tc.expectedRecord.SegmentsReceivedCount, *record.SegmentsReceivedCount)
-			assert.Equal(t, *tc.expectedRecord.SegmentsRejectedCount, *record.SegmentsRejectedCount)
-		})
+		}
 	}
 }
 
@@ -988,11 +1097,11 @@ func initExceptionEvents(expectedSeg *awsxray.Segment) []eventProps {
 		attrs := pcommon.NewMap()
 		attrs.PutStr(awsxray.AWSXrayExceptionIDAttribute, *excp.ID)
 		if excp.Message != nil {
-			attrs.PutStr(conventions.AttributeExceptionMessage, *excp.Message)
+			attrs.PutStr("exception.message", *excp.Message)
 		}
 
 		if excp.Type != nil {
-			attrs.PutStr(conventions.AttributeExceptionType, *excp.Type)
+			attrs.PutStr("exception.type", *excp.Type)
 		}
 
 		if excp.Remote != nil {
@@ -1012,7 +1121,7 @@ func initExceptionEvents(expectedSeg *awsxray.Segment) []eventProps {
 		}
 
 		if len(excp.Stack) > 0 {
-			attrs.PutStr(conventions.AttributeExceptionStacktrace, convertStackFramesToStackTraceStr(excp))
+			attrs.PutStr("exception.stacktrace", convertStackFramesToStackTraceStr(excp))
 		}
 		res = append(res, eventProps{
 			name:  ExceptionEventName,
@@ -1046,7 +1155,8 @@ func initResourceSpans(t *testing.T, expectedSeg *awsxray.Segment,
 	ls := rs.ScopeSpans().AppendEmpty()
 	ls.Spans().EnsureCapacity(len(propsPerSpan))
 
-	for _, props := range propsPerSpan {
+	for i := range propsPerSpan {
+		props := &propsPerSpan[i]
 		sp := ls.Spans().AppendEmpty()
 		spanID := props.spanID
 		spanIDBytes, _ := decodeXRaySpanID(&spanID)
@@ -1092,7 +1202,7 @@ func TestDecodeXRayTraceID(t *testing.T) {
 	traceIDBytes, err := decodeXRayTraceID(&traceID)
 	expectedTraceIDBytes := [16]byte{0x5f, 0x84, 0xc7, 0xa1, 0xe7, 0xd1, 0x85, 0x2d, 0xb8, 0xc4, 0xfd, 0x35, 0xd8, 0x8b, 0xf4, 0x9a}
 	if assert.NoError(t, err) {
-		assert.Equal(t, traceIDBytes, expectedTraceIDBytes)
+		assert.Equal(t, expectedTraceIDBytes, traceIDBytes)
 	}
 
 	// invalid format
@@ -1111,7 +1221,7 @@ func TestDecodeXRaySpanID(t *testing.T) {
 	spanIDBytes, err := decodeXRaySpanID(&spanID)
 	expectedSpanIDBytes := [8]byte{0xde, 0xfd, 0xfd, 0x99, 0x12, 0xdc, 0x5a, 0x56}
 	if assert.NoError(t, err) {
-		assert.Equal(t, spanIDBytes, expectedSpanIDBytes)
+		assert.Equal(t, expectedSpanIDBytes, spanIDBytes)
 	}
 
 	// invalid format
@@ -1122,5 +1232,4 @@ func TestDecodeXRaySpanID(t *testing.T) {
 	// null point
 	_, err = decodeXRaySpanID(nil)
 	assert.Error(t, err)
-
 }

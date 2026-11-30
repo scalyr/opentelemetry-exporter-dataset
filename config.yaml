@@ -24,12 +24,10 @@ processors:
     check_interval: 15s
 extensions:
   zpages:
-  memory_ballast:
-    size_mib: 256
 
 exporters:
-  logging:
-    loglevel: debug
+  debug:
+    verbosity: detailed
   dataset/logs:
     dataset_url: ${env:DATASET_URL}
     api_key: ${env:DATASET_API_KEY}
@@ -51,6 +49,8 @@ exporters:
     api_key: ${env:DATASET_API_KEY}
     buffer:
       max_lifetime: 15s
+      # dataset-go requires max_lifetime <= purge_older_than / 3 (default 30s).
+      purge_older_than: 45s
       group_by:
         - resource_service.instance.id
       retry_initial_interval: 10s
@@ -61,17 +61,17 @@ exporters:
       max_elapsed_time: 600s
 
 service:
-  extensions: [zpages, memory_ballast]
+  extensions: [zpages]
   pipelines:
     traces:
       receivers: [ otlp ]
       processors: [ memory_limiter, batch ]
-      exporters: [ logging, dataset/traces ]
+      exporters: [ debug, dataset/traces ]
     metrics:
       receivers: [ otlp ]
       processors: [ memory_limiter, batch ]
-      exporters: [ logging ]
+      exporters: [ debug ]
     logs:
       receivers: [ otlp, filelog/flog ]
       processors: [ memory_limiter, batch ]
-      exporters: [ logging, dataset/logs ]
+      exporters: [ debug, dataset/logs ]

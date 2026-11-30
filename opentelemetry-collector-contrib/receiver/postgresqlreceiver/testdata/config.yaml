@@ -2,6 +2,9 @@ postgresql/minimal:
   endpoint: localhost:5432
   username: otel
   password: ${env:POSTGRESQL_PASSWORD}
+  top_query_collection:
+    top_n_query: 1234
+    query_plan_cache_ttl: 123s
 postgresql/pool:
   endpoint: localhost:5432
   transport: tcp
@@ -19,6 +22,7 @@ postgresql/all:
     - otel
   exclude_databases:
     - template0
+  connect_database: monitoring
   collection_interval: 10s
   tls:
     insecure: false

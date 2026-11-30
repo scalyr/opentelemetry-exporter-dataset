@@ -4,7 +4,6 @@
 package deltatorateprocessor
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
 
@@ -27,7 +26,7 @@ func TestType(t *testing.T) {
 func TestCreateDefaultConfig(t *testing.T) {
 	factory := NewFactory()
 	cfg := factory.CreateDefaultConfig()
-	assert.Equal(t, cfg, &Config{})
+	assert.Equal(t, &Config{}, cfg)
 	assert.NoError(t, componenttest.CheckConfigStruct(cfg))
 }
 
@@ -47,20 +46,22 @@ func TestCreateProcessors(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sub.Unmarshal(cfg))
 
-			tp, tErr := factory.CreateTracesProcessor(
-				context.Background(),
-				processortest.NewNopSettings(),
+			tp, tErr := factory.CreateTraces(
+				t.Context(),
+				processortest.NewNopSettings(metadata.Type),
 				cfg,
-				consumertest.NewNop())
+				consumertest.NewNop(),
+			)
 			// Not implemented error
 			assert.Error(t, tErr)
 			assert.Nil(t, tp)
 
-			mp, mErr := factory.CreateMetricsProcessor(
-				context.Background(),
-				processortest.NewNopSettings(),
+			mp, mErr := factory.CreateMetrics(
+				t.Context(),
+				processortest.NewNopSettings(metadata.Type),
 				cfg,
-				consumertest.NewNop())
+				consumertest.NewNop(),
+			)
 			assert.NotNil(t, mp)
 			assert.NoError(t, mErr)
 		})

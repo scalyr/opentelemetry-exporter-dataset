@@ -4,66 +4,64 @@
 package prometheusreceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver"
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
+	"log/slog"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/goccy/go-yaml"
 	commonconfig "github.com/prometheus/common/config"
 	promconfig "github.com/prometheus/prometheus/config"
-	promHTTP "github.com/prometheus/prometheus/discovery/http"
+	"github.com/prometheus/prometheus/discovery"
 	"github.com/prometheus/prometheus/discovery/kubernetes"
-	"go.opentelemetry.io/collector/config/confighttp"
+	"github.com/prometheus/prometheus/discovery/targetgroup"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/confmap"
-	"gopkg.in/yaml.v2"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver/internal/apiserver"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver/internal/targetallocator"
 )
 
 // Config defines configuration for Prometheus receiver.
 type Config struct {
 	PrometheusConfig   *PromConfig `mapstructure:"config"`
 	TrimMetricSuffixes bool        `mapstructure:"trim_metric_suffixes"`
-	// UseStartTimeMetric enables retrieving the start time of all counter metrics
-	// from the process_start_time_seconds metric. This is only correct if all counters on that endpoint
-	// started after the process start time, and the process is the only actor exporting the metric after
-	// the process started. It should not be used in "exporters" which export counters that may have
-	// started before the process itself. Use only if you know what you are doing, as this may result
-	// in incorrect rate calculations.
-	UseStartTimeMetric   bool   `mapstructure:"use_start_time_metric"`
-	StartTimeMetricRegex string `mapstructure:"start_time_metric_regex"`
 
-	// ReportExtraScrapeMetrics - enables reporting of additional metrics for Prometheus client like scrape_body_size_bytes
-	ReportExtraScrapeMetrics bool `mapstructure:"report_extra_scrape_metrics"`
+	TargetAllocator configoptional.Optional[targetallocator.Config] `mapstructure:"target_allocator"`
 
-	TargetAllocator *TargetAllocator `mapstructure:"target_allocator"`
+	//  APIServer has the settings to enable the receiver to host the Prometheus API
+	// server in agent mode. This allows the user to call the endpoint to get
+	// the config, service discovery, and targets for debugging purposes.
+	APIServer apiserver.Config `mapstructure:"api_server"`
+
+	// ScrapeOnShutdown enables a final scrape before the receiver closes.
+	//
+	// NOTE: This final scrape ignores the configured scrape interval.
+	ScrapeOnShutdown bool `mapstructure:"scrape_on_shutdown"`
+
+	// DiscoveryReloadOnStartup enables discovering targets immediately on start up as opposed
+	// to waiting for the configured interval before initializing the scrape pools.
+	DiscoveryReloadOnStartup bool `mapstructure:"discovery_reload_on_startup"`
+
+	// InitialScrapeOffset adds a fixed delay before the initial scrape of targets.
+	// This duration is applied on top of the receiver's internal load balancing offset.
+	// It avoids readiness races and backend rate limits immediately after startup.
+	InitialScrapeOffset time.Duration `mapstructure:"initial_scrape_offset"`
+
+	// For testing only.
+	ignoreMetadata bool
+	skipOffsetting bool
 }
 
 // Validate checks the receiver configuration is valid.
 func (cfg *Config) Validate() error {
-	if (cfg.PrometheusConfig == nil || len(cfg.PrometheusConfig.ScrapeConfigs) == 0) && cfg.TargetAllocator == nil {
+	if !cfg.PrometheusConfig.ContainsScrapeConfigs() && !cfg.TargetAllocator.HasValue() {
 		return errors.New("no Prometheus scrape_configs or target_allocator set")
-	}
-	return nil
-}
-
-type TargetAllocator struct {
-	confighttp.ClientConfig `mapstructure:",squash"`
-	Interval                time.Duration         `mapstructure:"interval"`
-	CollectorID             string                `mapstructure:"collector_id"`
-	HTTPSDConfig            *PromHTTPSDConfig     `mapstructure:"http_sd_config"`
-	HTTPScrapeConfig        *PromHTTPClientConfig `mapstructure:"http_scrape_config"`
-}
-
-func (cfg *TargetAllocator) Validate() error {
-	// ensure valid endpoint
-	if _, err := url.ParseRequestURI(cfg.Endpoint); err != nil {
-		return fmt.Errorf("TargetAllocator endpoint is not valid: %s", cfg.Endpoint)
-	}
-	// ensure valid collectorID without variables
-	if cfg.CollectorID == "" || strings.Contains(cfg.CollectorID, "${") {
-		return fmt.Errorf("CollectorID is not a valid ID")
 	}
 
 	return nil
@@ -75,12 +73,21 @@ type PromConfig promconfig.Config
 
 var _ confmap.Unmarshaler = (*PromConfig)(nil)
 
+// ContainsScrapeConfigs returns true if the Prometheus config contains any scrape configs.
+func (cfg *PromConfig) ContainsScrapeConfigs() bool {
+	return cfg != nil && (len(cfg.ScrapeConfigs) > 0 || len(cfg.ScrapeConfigFiles) > 0)
+}
+
+func (cfg *PromConfig) Reload() error {
+	return reloadPromConfig(cfg, cfg)
+}
+
 func (cfg *PromConfig) Unmarshal(componentParser *confmap.Conf) error {
 	cfgMap := componentParser.ToStringMap()
 	if len(cfgMap) == 0 {
 		return nil
 	}
-	return unmarshalYAML(cfgMap, (*promconfig.Config)(cfg))
+	return reloadPromConfig(cfg, cfgMap)
 }
 
 func (cfg *PromConfig) Validate() error {
@@ -110,70 +117,107 @@ func (cfg *PromConfig) Validate() error {
 		return fmt.Errorf("unsupported features:\n\t%s", strings.Join(unsupportedFeatures, "\n\t"))
 	}
 
-	for _, sc := range cfg.ScrapeConfigs {
-		if err := validateHTTPClientConfig(&sc.HTTPClientConfig); err != nil {
-			return err
+	if cfg.ContainsScrapeConfigs() {
+		scrapeConfigs, err := (*promconfig.Config)(cfg).GetScrapeConfigs()
+		if err != nil {
+			return fmt.Errorf("failed to get scrape configs: %w", err)
 		}
 
-		for _, c := range sc.ServiceDiscoveryConfigs {
-			if c, ok := c.(*kubernetes.SDConfig); ok {
-				if err := validateHTTPClientConfig(&c.HTTPClientConfig); err != nil {
-					return err
+		// Since Prometheus 3.0, the scrape manager started to fail scrapes that don't have proper
+		// Content-Type headers, but they provided an extra configuration option to fallback to the
+		// previous behavior. We need to make sure that this option is set for all scrape configs
+		// to avoid introducing a breaking change.
+		for _, sc := range scrapeConfigs {
+			if sc.ScrapeFallbackProtocol == "" {
+				sc.ScrapeFallbackProtocol = promconfig.PrometheusText0_0_4
+			}
+		}
+
+		for _, sc := range scrapeConfigs {
+			if err := validateHTTPClientConfig(&sc.HTTPClientConfig); err != nil {
+				return err
+			}
+
+			for _, c := range sc.ServiceDiscoveryConfigs {
+				if c, ok := c.(*kubernetes.SDConfig); ok {
+					if err := validateHTTPClientConfig(&c.HTTPClientConfig); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
+
 	return nil
 }
 
-// PromHTTPSDConfig is a redeclaration of promHTTP.SDConfig because we need custom unmarshaling
-// as prometheus "config" uses `yaml` tags.
-type PromHTTPSDConfig promHTTP.SDConfig
-
-var _ confmap.Unmarshaler = (*PromHTTPSDConfig)(nil)
-
-func (cfg *PromHTTPSDConfig) Unmarshal(componentParser *confmap.Conf) error {
-	cfgMap := componentParser.ToStringMap()
-	if len(cfgMap) == 0 {
-		return nil
+// copyStaticConfig copies static service discovery configs from src to dst to assure that labels in StaticConfig are retained.
+func copyStaticConfig(dst *PromConfig, src any) {
+	// only deal with PromConfig
+	srcCfg, ok := src.(*PromConfig)
+	if !ok {
+		return
 	}
-	cfgMap["url"] = "http://placeholder" // we have to set it as else marshaling will fail
-	return unmarshalYAML(cfgMap, (*promHTTP.SDConfig)(cfg))
+
+	// Job name -> static config list
+	// The static configs are grouped by job name, so that we can
+	// copy them over to the destination config.
+	srcCfgMap := make(map[string][]*targetgroup.Group, len(srcCfg.ScrapeConfigs))
+	for _, srcSC := range srcCfg.ScrapeConfigs {
+		for _, srcSDC := range srcSC.ServiceDiscoveryConfigs {
+			if sc, ok := srcSDC.(discovery.StaticConfig); ok {
+				srcCfgMap[srcSC.JobName] = append(srcCfgMap[srcSC.JobName], sc...)
+			}
+		}
+	}
+
+	for _, dstSC := range dst.ScrapeConfigs {
+		if len(srcCfgMap[dstSC.JobName]) == 0 {
+			continue
+		}
+
+		dstSC.ServiceDiscoveryConfigs = slices.DeleteFunc(dstSC.ServiceDiscoveryConfigs, func(cfg discovery.Config) bool {
+			// Remove all static configs for this job name.
+			_, ok := cfg.(discovery.StaticConfig)
+			return ok
+		})
+		dstSC.ServiceDiscoveryConfigs = append(dstSC.ServiceDiscoveryConfigs, discovery.StaticConfig(srcCfgMap[dstSC.JobName]))
+	}
 }
 
-type PromHTTPClientConfig commonconfig.HTTPClientConfig
-
-var _ confmap.Unmarshaler = (*PromHTTPClientConfig)(nil)
-
-func (cfg *PromHTTPClientConfig) Unmarshal(componentParser *confmap.Conf) error {
-	cfgMap := componentParser.ToStringMap()
-	if len(cfgMap) == 0 {
-		return nil
-	}
-	return unmarshalYAML(cfgMap, (*commonconfig.HTTPClientConfig)(cfg))
-}
-
-func (cfg *PromHTTPClientConfig) Validate() error {
-	httpCfg := (*commonconfig.HTTPClientConfig)(cfg)
-	if err := validateHTTPClientConfig(httpCfg); err != nil {
-		return err
-	}
-	// Prometheus UnmarshalYaml implementation by default calls Validate,
-	// but it is safer to do it here as well.
-	return httpCfg.Validate()
-}
-
-func unmarshalYAML(in map[string]any, out any) error {
-	yamlOut, err := yaml.Marshal(in)
+func reloadPromConfig(dst *PromConfig, src any) error {
+	yamlOut, err := yaml.MarshalWithOptions(
+		src,
+		yaml.CustomMarshaler(func(s commonconfig.Secret) ([]byte, error) {
+			return json.Marshal(string(s))
+		}),
+		// URL.MarshalYAML redacts the password, so emit the full URL instead.
+		yaml.CustomMarshaler(marshalUnredactedURL),
+		yaml.CustomMarshaler(func(u *commonconfig.URL) ([]byte, error) {
+			if u == nil {
+				return []byte("null"), nil
+			}
+			return marshalUnredactedURL(*u)
+		}),
+	)
 	if err != nil {
 		return fmt.Errorf("prometheus receiver: failed to marshal config to yaml: %w", err)
 	}
 
-	err = yaml.UnmarshalStrict(yamlOut, out)
+	newCfg, err := promconfig.Load(string(yamlOut), slog.Default())
 	if err != nil {
 		return fmt.Errorf("prometheus receiver: failed to unmarshal yaml to prometheus config object: %w", err)
 	}
+	copyStaticConfig((*PromConfig)(newCfg), src)
+	*dst = PromConfig(*newCfg)
 	return nil
+}
+
+func marshalUnredactedURL(u commonconfig.URL) ([]byte, error) {
+	if u.URL == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(u.String())
 }
 
 func validateHTTPClientConfig(cfg *commonconfig.HTTPClientConfig) error {
@@ -187,7 +231,6 @@ func validateHTTPClientConfig(cfg *commonconfig.HTTPClientConfig) error {
 		return err
 	}
 	return nil
-
 }
 
 func checkFile(fn string) error {

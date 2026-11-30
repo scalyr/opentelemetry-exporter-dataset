@@ -16,12 +16,29 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/rabbitmqreceiver/internal/models"
 )
 
-// queuePath is the path to queues endpoint
-const queuePath = "/api/queues"
+const (
+	// queuePath is the endpoint for RabbitMQ queues.
+	queuePath = "/api/queues"
+
+	// nodePath is the endpoint for RabbitMQ nodes.
+	nodePath = "/api/nodes"
+
+	// exchangePath is the endpoint for RabbitMQ exchanges.
+	exchangePath = "/api/exchanges"
+
+	// clusterNamePath is the endpoint for the RabbitMQ cluster name.
+	clusterNamePath = "/api/cluster-name"
+)
 
 type client interface {
 	// GetQueues calls "/api/queues" endpoint to get list of queues for the target node
 	GetQueues(ctx context.Context) ([]*models.Queue, error)
+	// GetNodes calls "/api/nodes" endpoint to get list of nodes for the target node
+	GetNodes(ctx context.Context) ([]*models.Node, error)
+	// GetExchanges calls "/api/exchanges" endpoint to get list of exchanges for the target node
+	GetExchanges(ctx context.Context) ([]*models.Exchange, error)
+	// GetClusterName calls "/api/cluster-name" endpoint to get the cluster name.
+	GetClusterName(ctx context.Context) (string, error)
 }
 
 var _ client = (*rabbitmqClient)(nil)
@@ -39,14 +56,14 @@ type rabbitmqCredentials struct {
 }
 
 func newClient(ctx context.Context, cfg *Config, host component.Host, settings component.TelemetrySettings, logger *zap.Logger) (client, error) {
-	httpClient, err := cfg.ToClient(ctx, host, settings)
+	httpClient, err := cfg.ClientConfig.ToClient(ctx, host.GetExtensions(), settings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP Client: %w", err)
 	}
 
 	return &rabbitmqClient{
 		client:       httpClient,
-		hostEndpoint: cfg.Endpoint,
+		hostEndpoint: cfg.ClientConfig.Endpoint,
 		creds: rabbitmqCredentials{
 			username: cfg.Username,
 			password: string(cfg.Password),
@@ -64,6 +81,39 @@ func (c *rabbitmqClient) GetQueues(ctx context.Context) ([]*models.Queue, error)
 	}
 
 	return queues, nil
+}
+
+func (c *rabbitmqClient) GetNodes(ctx context.Context) ([]*models.Node, error) {
+	var nodes []*models.Node
+
+	if err := c.get(ctx, nodePath, &nodes); err != nil {
+		c.logger.Debug("Failed to retrieve nodes", zap.Error(err))
+		return nil, err
+	}
+
+	return nodes, nil
+}
+
+func (c *rabbitmqClient) GetExchanges(ctx context.Context) ([]*models.Exchange, error) {
+	var exchanges []*models.Exchange
+
+	if err := c.get(ctx, exchangePath, &exchanges); err != nil {
+		c.logger.Debug("Failed to retrieve exchanges", zap.Error(err))
+		return nil, err
+	}
+
+	return exchanges, nil
+}
+
+func (c *rabbitmqClient) GetClusterName(ctx context.Context) (string, error) {
+	var clusterName models.ClusterName
+
+	if err := c.get(ctx, clusterNamePath, &clusterName); err != nil {
+		c.logger.Debug("Failed to retrieve cluster name", zap.Error(err))
+		return "", err
+	}
+
+	return clusterName.Name, nil
 }
 
 func (c *rabbitmqClient) get(ctx context.Context, path string, respObj any) error {

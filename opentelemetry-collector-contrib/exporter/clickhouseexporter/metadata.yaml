@@ -1,14 +1,20 @@
 type: clickhouse
+display_name: ClickHouse Exporter
 
 status:
   class: exporter
   stability:
-    alpha: [traces, metrics]
-    beta: [logs]
+    development: [profiles]
+    alpha: [metrics]
+    beta: [traces, logs]
   distributions: [contrib]
   codeowners:
-    active: [hanjm, dmitryax, Frapschen, SpencerTorres]
+    active: [Frapschen, SpencerTorres]
+    emeritus: [dmitryax, hanjm]
 
-# TODO: Update the exporter to pass the tests
+sending_queue:
+  support: default
+
 tests:
-  skip_lifecycle: true
+  config:
+    endpoint: clickhouse://localhost:9000

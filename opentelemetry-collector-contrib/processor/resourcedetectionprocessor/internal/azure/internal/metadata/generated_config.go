@@ -25,13 +25,15 @@ func (rac *ResourceAttributeConfig) Unmarshal(parser *confmap.Conf) error {
 	return nil
 }
 
-// ResourceAttributesConfig provides config for resourcedetectionprocessor/azure resource attributes.
+// ResourceAttributesConfig provides config for azuredetector resource attributes.
 type ResourceAttributesConfig struct {
+	AzureResourceGroupName ResourceAttributeConfig `mapstructure:"azure.resource_group.name"`
 	AzureResourcegroupName ResourceAttributeConfig `mapstructure:"azure.resourcegroup.name"`
 	AzureVMName            ResourceAttributeConfig `mapstructure:"azure.vm.name"`
 	AzureVMScalesetName    ResourceAttributeConfig `mapstructure:"azure.vm.scaleset.name"`
 	AzureVMSize            ResourceAttributeConfig `mapstructure:"azure.vm.size"`
 	CloudAccountID         ResourceAttributeConfig `mapstructure:"cloud.account.id"`
+	CloudAvailabilityZone  ResourceAttributeConfig `mapstructure:"cloud.availability_zone"`
 	CloudPlatform          ResourceAttributeConfig `mapstructure:"cloud.platform"`
 	CloudProvider          ResourceAttributeConfig `mapstructure:"cloud.provider"`
 	CloudRegion            ResourceAttributeConfig `mapstructure:"cloud.region"`
@@ -41,6 +43,9 @@ type ResourceAttributesConfig struct {
 
 func DefaultResourceAttributesConfig() ResourceAttributesConfig {
 	return ResourceAttributesConfig{
+		AzureResourceGroupName: ResourceAttributeConfig{
+			Enabled: true,
+		},
 		AzureResourcegroupName: ResourceAttributeConfig{
 			Enabled: true,
 		},
@@ -55,6 +60,9 @@ func DefaultResourceAttributesConfig() ResourceAttributesConfig {
 		},
 		CloudAccountID: ResourceAttributeConfig{
 			Enabled: true,
+		},
+		CloudAvailabilityZone: ResourceAttributeConfig{
+			Enabled: false,
 		},
 		CloudPlatform: ResourceAttributeConfig{
 			Enabled: true,

@@ -5,9 +5,8 @@ components:
     exporter:
         - file
         - kafka
-        - opencensus
         - prometheus
-        - prometheusremotewrite
+        - prometheus_remote_write
         - zipkin
     extension:
         - health_check
@@ -17,11 +16,26 @@ components:
         - filter
         - probabilistic_sampler
         - resource
+        - resource_detection
         - span
+        - transform
     receiver:
-        - hostmetrics
+        - file_log
+        - host_metrics
         - jaeger
         - kafka
-        - opencensus
         - prometheus
         - zipkin
+    scraper:
+        - cpu
+        - disk
+        - filesystem
+        - hardware
+        - load
+        - memory
+        - network
+        - nfs
+        - paging
+        - process
+        - processes
+        - system

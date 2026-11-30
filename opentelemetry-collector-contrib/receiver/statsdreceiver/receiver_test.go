@@ -6,19 +6,27 @@ package statsdreceiver
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/confignet"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/statsdreceiver/internal/metadata"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/statsdreceiver/internal/metadatatest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/statsdreceiver/internal/transport/client"
 )
 
@@ -48,35 +56,104 @@ func Test_statsdreceiver_Start(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			receiver, err := newReceiver(receivertest.NewNopSettings(), tt.args.config, tt.args.nextConsumer)
+			receiver, err := newReceiver(receivertest.NewNopSettings(metadata.Type), tt.args.config, tt.args.nextConsumer)
 			require.NoError(t, err)
-			err = receiver.Start(context.Background(), componenttest.NewNopHost())
+			err = receiver.Start(t.Context(), componenttest.NewNopHost())
 			assert.Equal(t, tt.wantErr, err)
 
-			assert.NoError(t, receiver.Shutdown(context.Background()))
+			assert.NoError(t, receiver.Shutdown(t.Context()))
 		})
 	}
 }
 
 func TestStatsdReceiver_ShutdownBeforeStart(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := createDefaultConfig().(*Config)
 	nextConsumer := consumertest.NewNop()
-	rcv, err := newReceiver(receivertest.NewNopSettings(), *cfg, nextConsumer)
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *cfg, nextConsumer)
 	assert.NoError(t, err)
 	r := rcv.(*statsdReceiver)
 	assert.NoError(t, r.Shutdown(ctx))
 }
 
+type statusRecordingHost struct {
+	component.Host
+	events chan *componentstatus.Event
+}
+
+func (h *statusRecordingHost) Report(ev *componentstatus.Event) {
+	h.events <- ev
+}
+
+// The collector delivers fatal errors on an unbuffered channel nobody reads during shutdown, so reporting one hangs.
+func TestStatsdReceiver_TCPShutdownReportsNoFatalError(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.NetAddr = confignet.AddrConfig{
+		Endpoint:  testutil.GetAvailableLocalNetworkAddress(t, "tcp"),
+		Transport: confignet.TransportTypeTCP,
+	}
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *cfg, consumertest.NewNop())
+	require.NoError(t, err)
+	host := &statusRecordingHost{Host: componenttest.NewNopHost(), events: make(chan *componentstatus.Event, 1)}
+	require.NoError(t, rcv.Start(t.Context(), host))
+
+	require.NoError(t, rcv.Shutdown(t.Context()))
+	select {
+	case ev := <-host.events:
+		t.Fatalf("unexpected status reported on shutdown: %v %v", ev.Status(), ev.Err())
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestStatsdReceiver_ParseCounts(t *testing.T) {
+	tel := componenttest.NewTelemetry()
+	t.Cleanup(func() { require.NoError(t, tel.Shutdown(context.WithoutCancel(t.Context()))) })
+	addr := testutil.GetAvailableLocalNetworkAddress(t, "udp")
+	cfg := createDefaultConfig().(*Config)
+	cfg.NetAddr.Endpoint = addr
+	cfg.AggregationInterval = 500 * time.Millisecond
+	rcv, err := newReceiver(metadatatest.NewSettings(tel), *cfg, consumertest.NewNop())
+	require.NoError(t, err)
+	require.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { assert.NoError(t, rcv.Shutdown(context.WithoutCancel(t.Context()))) })
+
+	statsdClient, err := client.NewStatsD("udp", addr)
+	require.NoError(t, err)
+	for range 150 {
+		require.NoError(t, statsdClient.SendMetric(client.Metric{Name: "bad", Value: "abc", Type: "ms"}))
+	}
+	for range 3 {
+		require.NoError(t, statsdClient.SendMetric(client.Metric{Name: "good", Value: "1", Type: "c"}))
+	}
+
+	assert.Eventually(t, func() bool {
+		got, err := tel.GetMetric("otelcol_receiver_received_statsd_metrics")
+		if err != nil {
+			return false
+		}
+		var total int64
+		for _, dp := range got.Data.(metricdata.Sum[int64]).DataPoints {
+			total += dp.Value
+		}
+		return total == 153
+	}, 5*time.Second, 100*time.Millisecond)
+
+	receiverAttr := attribute.String("receiver", "statsd")
+	metadatatest.AssertEqualReceiverReceivedStatsdMetrics(t, tel, []metricdata.DataPoint[int64]{
+		{Attributes: attribute.NewSet(receiverAttr, attribute.String("parse_success", "false")), Value: 150},
+		{Attributes: attribute.NewSet(receiverAttr, attribute.String("parse_success", "true")), Value: 3},
+	}, metricdatatest.IgnoreTimestamp())
+}
+
 func TestStatsdReceiver_Flush(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := createDefaultConfig().(*Config)
 	nextConsumer := consumertest.NewNop()
-	rcv, err := newReceiver(receivertest.NewNopSettings(), *cfg, nextConsumer)
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *cfg, nextConsumer)
 	assert.NoError(t, err)
 	r := rcv.(*statsdReceiver)
-	var metrics = pmetric.NewMetrics()
-	assert.Nil(t, r.Flush(ctx, metrics, nextConsumer))
+	metrics := pmetric.NewMetrics()
+	assert.NoError(t, r.Flush(ctx, metrics, nextConsumer))
 	assert.NoError(t, r.Start(ctx, componenttest.NewNopHost()))
 	assert.NoError(t, r.Shutdown(ctx))
 }
@@ -97,6 +174,7 @@ func Test_statsdreceiver_EndToEnd(t *testing.T) {
 						Endpoint:  defaultBindEndpoint,
 						Transport: confignet.TransportTypeUDP,
 					},
+					SocketPermissions:   defaultSocketPermissions,
 					AggregationInterval: 4 * time.Second,
 				}
 			},
@@ -106,19 +184,41 @@ func Test_statsdreceiver_EndToEnd(t *testing.T) {
 				return c
 			},
 		},
+		{
+			name: "UDS server with 4s interval",
+			addr: "/tmp/statsd_test.sock",
+			configFn: func() *Config {
+				return &Config{
+					NetAddr: confignet.AddrConfig{
+						Endpoint:  "/tmp/statsd_test.sock",
+						Transport: confignet.TransportTypeUnixgram,
+					},
+					SocketPermissions:   defaultSocketPermissions,
+					AggregationInterval: 4 * time.Second,
+				}
+			},
+			clientFn: func(t *testing.T, addr string) *client.StatsD {
+				c, err := client.NewStatsD("unixgram", addr)
+				require.NoError(t, err)
+				return c
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := tt.configFn()
+			if runtime.GOOS == "windows" && (cfg.NetAddr.Transport == confignet.TransportTypeUnix || cfg.NetAddr.Transport == confignet.TransportTypeUnixgram || cfg.NetAddr.Transport == confignet.TransportTypeUnixPacket) {
+				t.Skip("skipping UDS test on windows")
+			}
 			cfg.NetAddr.Endpoint = tt.addr
 			sink := new(consumertest.MetricsSink)
-			rcv, err := newReceiver(receivertest.NewNopSettings(), *cfg, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *cfg, sink)
 			require.NoError(t, err)
 			r := rcv.(*statsdReceiver)
 
-			require.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+			require.NoError(t, r.Start(t.Context(), componenttest.NewNopHost()))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, r.Shutdown(t.Context()))
 			}()
 
 			statsdClient := tt.clientFn(t, tt.addr)

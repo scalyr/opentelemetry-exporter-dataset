@@ -1,3 +1,4 @@
 status:
   codeowners:
-    active: [dmitryax, rmfitzpatrick]
+    active: [jinja2, pjanotti]
+    emeritus: [rmfitzpatrick, dmitryax]

@@ -15,7 +15,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/splunk"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/splunkhecexporter/internal/metadata"
+	translator "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/splunk"
 )
 
 const (
@@ -35,7 +36,23 @@ func getMetricsName(overrides map[string]string, metricName string) string {
 	return metricName
 }
 
-func newHeartbeater(config *Config, buildInfo component.BuildInfo, pushLogFn func(ctx context.Context, ld plog.Logs) error, meter metric.Meter) *heartbeater {
+// heartbeatCounter returns the counter defined in metadata.yaml unless the user
+// configured a custom name for it through telemetry.override_metrics_names, in
+// which case a counter with the overridden name is created on the meter. The
+// override mechanism is retained for backwards compatibility and is expected to
+// be removed together with telemetry.enabled.
+func heartbeatCounter(meter metric.Meter, defaultCounter metric.Int64Counter, overrides map[string]string, defaultName, description string) (metric.Int64Counter, error) {
+	if name := getMetricsName(overrides, defaultName); name != defaultName {
+		return meter.Int64Counter(
+			name,
+			metric.WithDescription(description),
+			metric.WithUnit("1"),
+		)
+	}
+	return defaultCounter, nil
+}
+
+func newHeartbeater(config *Config, buildInfo component.BuildInfo, pushLogFn func(ctx context.Context, ld plog.Logs) error, telemetryBuilder *metadata.TelemetryBuilder, meter metric.Meter) *heartbeater {
 	interval := config.Heartbeat.Interval
 	if interval == 0 {
 		return nil
@@ -52,20 +69,12 @@ func newHeartbeater(config *Config, buildInfo component.BuildInfo, pushLogFn fun
 		}
 		attrs = attribute.NewSet(tags...)
 		var err error
-		heartbeatsSent, err = meter.Int64Counter(
-			getMetricsName(overrides, defaultHBSentMetricsName),
-			metric.WithDescription("number of heartbeats sent"),
-			metric.WithUnit("1"),
-		)
+		heartbeatsSent, err = heartbeatCounter(meter, telemetryBuilder.ExporterSplunkhecHeartbeatsSent, overrides, defaultHBSentMetricsName, "number of heartbeats sent")
 		if err != nil {
 			return nil
 		}
 
-		heartbeatsFailed, err = meter.Int64Counter(
-			getMetricsName(overrides, defaultHBFailedMetricsName),
-			metric.WithDescription("number of heartbeats failed"),
-			metric.WithUnit("1"),
-		)
+		heartbeatsFailed, err = heartbeatCounter(meter, telemetryBuilder.ExporterSplunkhecHeartbeatsFailed, overrides, defaultHBFailedMetricsName, "number of heartbeats failed")
 		if err != nil {
 			return nil
 		}
@@ -96,8 +105,8 @@ func (h *heartbeater) shutdown() {
 	close(h.hbDoneChan)
 }
 
-func (h *heartbeater) sendHeartbeat(config *Config, buildInfo component.BuildInfo, pushLogFn func(ctx context.Context, ld plog.Logs) error) error {
-	return pushLogFn(context.Background(), generateHeartbeatLog(config.HecToOtelAttrs, buildInfo))
+func (*heartbeater) sendHeartbeat(config *Config, buildInfo component.BuildInfo, pushLogFn func(ctx context.Context, ld plog.Logs) error) error {
+	return pushLogFn(context.Background(), generateHeartbeatLog(config.OtelAttrsToHec, buildInfo))
 }
 
 // there is only use case for open census metrics recording for now. Extend to use open telemetry in the future.
@@ -107,10 +116,9 @@ func observe(heartbeatsSent, heartbeatsFailed metric.Int64Counter, attrs attribu
 	} else {
 		heartbeatsFailed.Add(context.Background(), 1, metric.WithAttributeSet(attrs))
 	}
-
 }
 
-func generateHeartbeatLog(hecToOtelAttrs splunk.HecToOtelAttrs, buildInfo component.BuildInfo) plog.Logs {
+func generateHeartbeatLog(hecToOtelAttrs translator.HecToOtelAttrs, buildInfo component.BuildInfo) plog.Logs {
 	host, err := os.Hostname()
 	if err != nil {
 		host = "unknownhost"
@@ -131,6 +139,7 @@ func generateHeartbeatLog(hecToOtelAttrs splunk.HecToOtelAttrs, buildInfo compon
 		buildInfo.Version,
 		buildInfo.Description,
 		runtime.GOOS,
-		runtime.GOARCH))
+		runtime.GOARCH,
+	))
 	return ret
 }

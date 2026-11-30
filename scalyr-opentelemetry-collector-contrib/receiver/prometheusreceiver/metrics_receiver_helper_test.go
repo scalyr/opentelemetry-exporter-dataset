@@ -13,13 +13,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gokitlog "github.com/go-kit/log"
+	"github.com/goccy/go-yaml"
 	"github.com/gogo/protobuf/proto"
+	"github.com/prometheus/common/promslog"
 	promcfg "github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
@@ -27,27 +29,27 @@ import (
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"gopkg.in/yaml.v2"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver/internal"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/prometheusreceiver/internal/metadata"
 )
 
 type mockPrometheusResponse struct {
 	code           int
 	data           string
 	useOpenMetrics bool
+	contentType    string
+	onRequest      func(*http.Request)
 
 	useProtoBuf bool // This overrides data and useOpenMetrics above
 	buf         []byte
 }
 
 type mockPrometheus struct {
-	mu          sync.Mutex // mu protects the fields below.
 	endpoints   map[string][]mockPrometheusResponse
 	accessIndex map[string]*atomic.Int32
 	wg          *sync.WaitGroup
@@ -72,24 +74,32 @@ func newMockPrometheus(endpoints map[string][]mockPrometheusResponse) *mockProme
 }
 
 func (mp *mockPrometheus) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	mp.mu.Lock()
-	defer mp.mu.Unlock()
-	iptr, ok := mp.accessIndex[req.URL.Path]
-	if !ok {
-		rw.WriteHeader(404)
+	if req.Context().Err() != nil {
 		return
 	}
-	index := int(iptr.Load())
-	iptr.Add(1)
+	iptr, ok := mp.accessIndex[req.URL.Path]
+	if !ok {
+		rw.WriteHeader(http.StatusNotFound)
+		return
+	}
+	index := int(iptr.Add(1) - 1)
 	pages := mp.endpoints[req.URL.Path]
 	if index >= len(pages) {
 		if index == len(pages) {
 			mp.wg.Done()
 		}
-		rw.WriteHeader(404)
-		return
+		if len(pages) == 0 {
+			rw.WriteHeader(http.StatusNotFound)
+			return
+		}
+		index = len(pages) - 1
+	}
+	if pages[index].onRequest != nil {
+		pages[index].onRequest(req)
 	}
 	switch {
+	case pages[index].contentType != "":
+		rw.Header().Set("Content-Type", pages[index].contentType)
 	case pages[index].useProtoBuf:
 		rw.Header().Set("Content-Type", "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited")
 	case pages[index].useOpenMetrics:
@@ -105,6 +115,71 @@ func (mp *mockPrometheus) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 func (mp *mockPrometheus) Close() {
 	mp.srv.Close()
+}
+
+// signalingSink wraps MetricsSink to signal when expected scrapes are consumed.
+// This provides deterministic synchronization for tests, replacing polling-based waits.
+type signalingSink struct {
+	*consumertest.MetricsSink
+	scrapeCount atomic.Int32
+	done        chan struct{}
+	closeOnce   sync.Once
+	expected    int
+}
+
+func newSignalingSink(expectedScrapes int) *signalingSink {
+	return &signalingSink{
+		MetricsSink: new(consumertest.MetricsSink),
+		done:        make(chan struct{}),
+		expected:    expectedScrapes,
+	}
+}
+
+func (s *signalingSink) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) error {
+	if err := s.MetricsSink.ConsumeMetrics(ctx, md); err != nil {
+		return err
+	}
+
+	if int(s.scrapeCount.Add(1)) >= s.expected {
+		s.closeOnce.Do(func() { close(s.done) })
+	}
+	return nil
+}
+
+func (s *signalingSink) Wait(t *testing.T, timeout time.Duration) {
+	select {
+	case <-s.done:
+		// Success - all expected scrapes received
+	case <-time.After(timeout):
+		t.Fatalf("timeout waiting for %d scrapes, got %d", s.expected, s.scrapeCount.Load())
+	}
+}
+
+// countExpectedScrapes counts the number of scrapes expected from targets.
+// Only pages that are not 404 are counted (matching mock ServerHTTP logic).
+func countExpectedScrapes(targets []*testData) int {
+	count := 0
+	for _, target := range targets {
+		count += getTargetExpectedScrapes(target)
+	}
+	return count
+}
+
+func getTargetExpectedScrapes(target *testData) int {
+	wantTotal := 0
+	for _, p := range target.pages {
+		if p.code != 404 {
+			wantTotal++
+		}
+	}
+	return wantTotal
+}
+
+func getTargetName(target *testData) string {
+	if target.relabeledJob != "" {
+		return target.relabeledJob
+	}
+	return target.name
 }
 
 // -------------------------
@@ -139,12 +214,11 @@ func setupMockPrometheus(tds ...*testData) (*mockPrometheus, *PromConfig, error)
 	}
 	mp := newMockPrometheus(endpoints)
 	u, _ := url.Parse(mp.srv.URL)
-	for i := 0; i < len(tds); i++ {
+	for i := range tds {
 		job := make(map[string]any)
 		job["job_name"] = tds[i].name
 		job["metrics_path"] = metricPaths[i]
-		job["scrape_interval"] = "1s"
-		job["scrape_timeout"] = "500ms"
+		job["scrape_interval"] = "500ms"
 		job["static_configs"] = []map[string]any{{"targets": []string{u.Host}}}
 		jobs = append(jobs, job)
 	}
@@ -160,39 +234,26 @@ func setupMockPrometheus(tds ...*testData) (*mockPrometheus, *PromConfig, error)
 	// update attributes value (will use for validation)
 	l := []labels.Label{{Name: "__scheme__", Value: "http"}}
 	for _, t := range tds {
-		t.attributes = internal.CreateResource(t.name, u.Host, labels.New(l...)).Attributes()
+		t.attributes = internal.CreateResource(t.name, u.Host, u.Host, "http", labels.New(l...)).Attributes()
 	}
-	pCfg, err := promcfg.Load(string(cfg), false, gokitlog.NewNopLogger())
+	pCfg, err := promcfg.Load(string(cfg), promslog.NewNopLogger())
 	return mp, (*PromConfig)(pCfg), err
 }
 
-func waitForScrapeResults(t *testing.T, targets []*testData, cms *consumertest.MetricsSink) {
-	assert.Eventually(t, func() bool {
-		// This is the receiver's pov as to what should have been collected from the server
-		metrics := cms.AllMetrics()
-		pResults := splitMetricsByTarget(metrics)
-		for _, target := range targets {
-			want := 0
-			name := target.name
-			if target.relabeledJob != "" {
-				name = target.relabeledJob
-			}
-			scrapes := pResults[name]
-			// count the number of pages we expect for a target endpoint
-			for _, p := range target.pages {
-				if p.code != 404 {
-					// only count target pages that are not 404, matching mock ServerHTTP func response logic
-					want++
-				}
+func setupMockPrometheusWithExtraScrapeMetrics(globalExtra, scrapeExtra *bool, tds ...*testData) (*mockPrometheus, *PromConfig, error) {
+	mp, cfg, err := setupMockPrometheus(tds...)
+	if err != nil {
+		return mp, cfg, err
+	}
 
-			}
-			if len(scrapes) < want {
-				// If we don't have enough scrapes yet lets return false and wait for another tick
-				return false
-			}
-		}
-		return true
-	}, 30*time.Second, 500*time.Millisecond)
+	if globalExtra != nil {
+		cfg.GlobalConfig.ExtraScrapeMetrics = globalExtra
+	}
+	for _, sc := range cfg.ScrapeConfigs {
+		sc.ExtraScrapeMetrics = scrapeExtra
+	}
+
+	return mp, cfg, nil
 }
 
 func verifyNumValidScrapeResults(t *testing.T, td *testData, resourceMetrics []pmetric.ResourceMetrics) {
@@ -237,26 +298,83 @@ func metricsCount(resourceMetric pmetric.ResourceMetrics) int {
 	return metricsCount
 }
 
-func getValidScrapes(t *testing.T, rms []pmetric.ResourceMetrics, normalizedNames bool) []pmetric.ResourceMetrics {
+func getValidScrapes(t *testing.T, rms []pmetric.ResourceMetrics, target *testData) []pmetric.ResourceMetrics {
 	var out []pmetric.ResourceMetrics
 	// rms will include failed scrapes and scrapes that received no metrics but have internal scrape metrics, filter those out
-	for i := 0; i < len(rms); i++ {
+	// for metrics retrieved with 'honor_labels: true', there will be a resource metric containing the scrape metrics, based on the scrape job config,
+	// and resources containing only the retrieved metrics, without additional scrape metrics, based on the job/instance label pairs that are detected
+	// during a scrape
+	for i := range rms {
 		allMetrics := getMetrics(rms[i])
-		if expectedScrapeMetricCount < len(allMetrics) && countScrapeMetrics(allMetrics, normalizedNames) == expectedScrapeMetricCount ||
-			expectedExtraScrapeMetricCount < len(allMetrics) && countScrapeMetrics(allMetrics, normalizedNames) == expectedExtraScrapeMetricCount {
-			if isFirstFailedScrape(allMetrics, normalizedNames) {
+		scrapeCount := countScrapeMetrics(allMetrics)
+		hasExpectedCount := (len(allMetrics) >= expectedScrapeMetricCount && scrapeCount == expectedScrapeMetricCount) ||
+			(len(allMetrics) >= expectedExtraScrapeMetricCount && scrapeCount == expectedExtraScrapeMetricCount)
+		if hasExpectedCount {
+			if isFirstFailedScrape(allMetrics) {
 				continue
 			}
 			assertUp(t, 1, allMetrics)
 			out = append(out, rms[i])
 		} else {
-			assertUp(t, 0, allMetrics)
+			if isScrapeConfigResource(rms[i], target) {
+				assertUp(t, 0, allMetrics)
+			} else {
+				out = append(out, rms[i])
+			}
 		}
 	}
 	return out
 }
 
-func isFirstFailedScrape(metrics []pmetric.Metric, normalizedNames bool) bool {
+func isValidScrape(rm pmetric.ResourceMetrics) bool {
+	allMetrics := getMetrics(rm)
+	scrapeCount := countScrapeMetrics(allMetrics)
+
+	// A valid scrape must contain exactly the expected number of default scrape metrics
+	// (either with or without extra scrape metrics enabled).
+	hasExpectedCount := (len(allMetrics) >= expectedScrapeMetricCount && scrapeCount == expectedScrapeMetricCount) ||
+		(len(allMetrics) >= expectedExtraScrapeMetricCount && scrapeCount == expectedExtraScrapeMetricCount)
+
+	if hasExpectedCount {
+		// Skip the first failed scrape if it only contains default metrics with up=0.
+		if isFirstFailedScrape(allMetrics) {
+			return false
+		}
+		// Ensure the scrape was successful (up=1).
+		for _, m := range allMetrics {
+			if m.Name() == "up" {
+				if m.Gauge().DataPoints().At(0).DoubleValue() == 1 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isScrapeConfigResource(rms pmetric.ResourceMetrics, target *testData) bool {
+	targetJobName, ok := target.attributes.Get("service.name")
+	if !ok {
+		return false
+	}
+	targetInstanceID, ok := target.attributes.Get("service.instance.id")
+	if !ok {
+		return false
+	}
+
+	resourceJobName, ok := rms.Resource().Attributes().Get("service.name")
+	if !ok {
+		return false
+	}
+	resourceInstanceID, ok := rms.Resource().Attributes().Get("service.instance.id")
+	if !ok {
+		return false
+	}
+
+	return resourceJobName.AsString() == targetJobName.AsString() && resourceInstanceID.AsString() == targetInstanceID.AsString()
+}
+
+func isFirstFailedScrape(metrics []pmetric.Metric) bool {
 	for _, m := range metrics {
 		if m.Name() == "up" {
 			if m.Gauge().DataPoints().At(0).DoubleValue() == 1 { // assumed up will not have multiple datapoints
@@ -266,7 +384,7 @@ func isFirstFailedScrape(metrics []pmetric.Metric, normalizedNames bool) bool {
 	}
 
 	for _, m := range metrics {
-		if isDefaultMetrics(m, normalizedNames) || isExtraScrapeMetrics(m) {
+		if isDefaultMetrics(m) || isExtraScrapeMetrics(m) {
 			continue
 		}
 
@@ -317,13 +435,22 @@ func assertUp(t *testing.T, expected float64, metrics []pmetric.Metric) {
 	t.Error("No 'up' metric found")
 }
 
-func countScrapeMetricsRM(got pmetric.ResourceMetrics, normalizedNames bool) int {
+func getUpValue(metrics []pmetric.Metric) float64 {
+	for _, m := range metrics {
+		if m.Name() == "up" {
+			return m.Gauge().DataPoints().At(0).DoubleValue()
+		}
+	}
+	return -1
+}
+
+func countScrapeMetricsRM(got pmetric.ResourceMetrics) int {
 	n := 0
 	ilms := got.ScopeMetrics()
 	for j := 0; j < ilms.Len(); j++ {
 		ilm := ilms.At(j)
 		for i := 0; i < ilm.Metrics().Len(); i++ {
-			if isDefaultMetrics(ilm.Metrics().At(i), normalizedNames) {
+			if isDefaultMetrics(ilm.Metrics().At(i)) {
 				n++
 			}
 		}
@@ -331,30 +458,25 @@ func countScrapeMetricsRM(got pmetric.ResourceMetrics, normalizedNames bool) int
 	return n
 }
 
-func countScrapeMetrics(metrics []pmetric.Metric, normalizedNames bool) int {
+func countScrapeMetrics(metrics []pmetric.Metric) int {
 	n := 0
 	for _, m := range metrics {
-		if isDefaultMetrics(m, normalizedNames) || isExtraScrapeMetrics(m) {
+		if isDefaultMetrics(m) || isExtraScrapeMetrics(m) {
 			n++
 		}
 	}
 	return n
 }
 
-func isDefaultMetrics(m pmetric.Metric, normalizedNames bool) bool {
+func isDefaultMetrics(m pmetric.Metric) bool {
 	switch m.Name() {
-	case "up", "scrape_samples_scraped", "scrape_samples_post_metric_relabeling", "scrape_series_added":
+	case "up", "scrape_samples_scraped", "scrape_samples_post_metric_relabeling", "scrape_series_added", "scrape_duration_seconds", "scrape_duration":
 		return true
-
-	// if normalizedNames is true, we expect unit `_seconds` to be trimmed.
-	case "scrape_duration_seconds":
-		return !normalizedNames
-	case "scrape_duration":
-		return normalizedNames
 	default:
 	}
 	return false
 }
+
 func isExtraScrapeMetrics(m pmetric.Metric) bool {
 	switch m.Name() {
 	case "scrape_body_size_bytes", "scrape_sample_limit", "scrape_timeout_seconds":
@@ -364,11 +486,12 @@ func isExtraScrapeMetrics(m pmetric.Metric) bool {
 	}
 }
 
-type metricTypeComparator func(*testing.T, pmetric.Metric)
-type numberPointComparator func(*testing.T, pmetric.NumberDataPoint)
-type histogramPointComparator func(*testing.T, pmetric.HistogramDataPoint)
-type summaryPointComparator func(*testing.T, pmetric.SummaryDataPoint)
-type exponentialHistogramComparator func(*testing.T, pmetric.ExponentialHistogramDataPoint)
+type (
+	numberPointComparator          func(*testing.T, pmetric.NumberDataPoint)
+	histogramPointComparator       func(*testing.T, pmetric.HistogramDataPoint)
+	summaryPointComparator         func(*testing.T, pmetric.SummaryDataPoint)
+	exponentialHistogramComparator func(*testing.T, pmetric.ExponentialHistogramDataPoint)
+)
 
 type dataPointExpectation struct {
 	numberPointComparator          []numberPointComparator
@@ -377,98 +500,192 @@ type dataPointExpectation struct {
 	exponentialHistogramComparator []exponentialHistogramComparator
 }
 
-type testExpectation func(*testing.T, pmetric.ResourceMetrics)
+type metricChecker func(*testing.T, pmetric.Metric)
 
-func doCompare(t *testing.T, name string, want pcommon.Map, got pmetric.ResourceMetrics, expectations []testExpectation) {
-	doCompareNormalized(t, name, want, got, expectations, false)
+type metricExpectation struct {
+	name                  string
+	mtype                 pmetric.MetricType
+	munit                 string
+	dataPointExpectations []dataPointExpectation
+	extraExpectation      metricChecker
 }
 
-func doCompareNormalized(t *testing.T, name string, want pcommon.Map, got pmetric.ResourceMetrics, expectations []testExpectation, normalizedNames bool) {
+// doCompare is a helper function to compare the expected metrics with the actual metrics
+// name is the test name
+// want is the map of expected attributes
+// got is the actual metrics
+// metricExpections is the list of expected metrics, exluding the internal scrape metrics
+func doCompare(t *testing.T, name string, want pcommon.Map, got pmetric.ResourceMetrics, metricExpectations []metricExpectation) {
+	doCompareNormalized(t, name, want, got, metricExpectations, false)
+}
+
+func doCompareNormalized(t *testing.T, name string, want pcommon.Map, got pmetric.ResourceMetrics, metricExpectations []metricExpectation, normalizedNames bool) {
 	t.Run(name, func(t *testing.T) {
-		assert.Equal(t, expectedScrapeMetricCount, countScrapeMetricsRM(got, normalizedNames))
-		assert.Equal(t, want.Len(), got.Resource().Attributes().Len())
-		for k, v := range want.AsRaw() {
-			val, ok := got.Resource().Attributes().Get(k)
-			assert.True(t, ok, "%q attribute is missing", k)
-			if ok {
-				assert.EqualValues(t, v, val.AsString())
-			}
-		}
-		for _, e := range expectations {
-			e(t, got)
-		}
+		assert.Equal(t, expectedScrapeMetricCount, countScrapeMetricsRM(got))
+		assertExpectedAttributes(t, want, got)
+		assertExpectedMetrics(t, metricExpectations, got, normalizedNames, false)
 	})
 }
 
-func assertMetricPresent(name string, metricTypeExpectations metricTypeComparator, metricUnitExpectations metricTypeComparator, dataPointExpectations []dataPointExpectation) testExpectation {
-	return func(t *testing.T, rm pmetric.ResourceMetrics) {
-		allMetrics := getMetrics(rm)
-		var present bool
-		for _, m := range allMetrics {
-			if name != m.Name() {
+func assertExpectedAttributes(t *testing.T, want pcommon.Map, got pmetric.ResourceMetrics) {
+	assert.Equal(t, want.Len(), got.Resource().Attributes().Len())
+	for k, v := range want.AsRaw() {
+		val, ok := got.Resource().Attributes().Get(k)
+		assert.True(t, ok, "%q attribute is missing", k)
+		if ok {
+			assert.EqualValues(t, v, val.AsString())
+		}
+	}
+}
+
+func assertExpectedMetrics(t *testing.T, metricExpectations []metricExpectation, got pmetric.ResourceMetrics, normalizedNames, existsOnly bool) {
+	var defaultExpectations []metricExpectation
+	switch {
+	case existsOnly:
+	case normalizedNames:
+		defaultExpectations = []metricExpectation{
+			{
+				"scrape_duration",
+				pmetric.MetricTypeGauge,
+				"s",
+				nil,
+				nil,
+			},
+			{
+				"scrape_samples_post_metric_relabeling",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+			{
+				"scrape_samples_scraped",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+			{
+				"scrape_series_added",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+			{
+				"up",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+		}
+	case !normalizedNames:
+		defaultExpectations = []metricExpectation{
+			{
+				"scrape_duration_seconds",
+				pmetric.MetricTypeGauge,
+				"s",
+				nil,
+				nil,
+			},
+			{
+				"scrape_samples_post_metric_relabeling",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+			{
+				"scrape_samples_scraped",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+			{
+				"scrape_series_added",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+			{
+				"up",
+				pmetric.MetricTypeGauge,
+				"",
+				nil,
+				nil,
+			},
+		}
+	}
+
+	metricExpectations = append(defaultExpectations, metricExpectations...)
+
+	allMetrics := getMetrics(got)
+	for _, me := range metricExpectations {
+		id := fmt.Sprintf("name '%s' type '%s' unit '%s'", me.name, me.mtype.String(), me.munit)
+		pos := -1
+		for k, m := range allMetrics {
+			if me.name != m.Name() || me.mtype != m.Type() || me.munit != m.Unit() {
 				continue
 			}
 
-			present = true
-			metricTypeExpectations(t, m)
-			metricUnitExpectations(t, m)
-			for i, de := range dataPointExpectations {
+			require.Equal(t, -1, pos, "metric %s is not unique", id)
+			pos = k
+
+			for i, de := range me.dataPointExpectations {
 				switch m.Type() {
 				case pmetric.MetricTypeGauge:
 					for _, npc := range de.numberPointComparator {
-						require.Equal(t, m.Gauge().DataPoints().Len(), len(dataPointExpectations), "Expected number of data-points in Gauge metric '%s' does not match to testdata", name)
+						require.Len(t, me.dataPointExpectations, m.Gauge().DataPoints().Len(), "Expected number of data-points in Gauge metric '%s' does not match to testdata", id)
 						npc(t, m.Gauge().DataPoints().At(i))
 					}
 				case pmetric.MetricTypeSum:
 					for _, npc := range de.numberPointComparator {
-						require.Equal(t, m.Sum().DataPoints().Len(), len(dataPointExpectations), "Expected number of data-points in Sum metric '%s' does not match to testdata", name)
+						require.Len(t, me.dataPointExpectations, m.Sum().DataPoints().Len(), "Expected number of data-points in Sum metric '%s' does not match to testdata", id)
 						npc(t, m.Sum().DataPoints().At(i))
 					}
 				case pmetric.MetricTypeHistogram:
 					for _, hpc := range de.histogramPointComparator {
-						require.Equal(t, m.Histogram().DataPoints().Len(), len(dataPointExpectations), "Expected number of data-points in Histogram metric '%s' does not match to testdata", name)
+						require.Len(t, me.dataPointExpectations, m.Histogram().DataPoints().Len(), "Expected number of data-points in Histogram metric '%s' does not match to testdata", id)
 						hpc(t, m.Histogram().DataPoints().At(i))
 					}
 				case pmetric.MetricTypeSummary:
 					for _, spc := range de.summaryPointComparator {
-						require.Equal(t, m.Summary().DataPoints().Len(), len(dataPointExpectations), "Expected number of data-points in Summary metric '%s' does not match to testdata", name)
+						require.Len(t, me.dataPointExpectations, m.Summary().DataPoints().Len(), "Expected number of data-points in Summary metric '%s' does not match to testdata", id)
 						spc(t, m.Summary().DataPoints().At(i))
 					}
 				case pmetric.MetricTypeExponentialHistogram:
 					for _, ehc := range de.exponentialHistogramComparator {
-						require.Equal(t, m.ExponentialHistogram().DataPoints().Len(), len(dataPointExpectations), "Expected number of data-points in Exponential Histogram metric '%s' does not match to testdata", name)
+						require.Len(t, me.dataPointExpectations, m.ExponentialHistogram().DataPoints().Len(), "Expected number of data-points in Exponential Histogram metric '%s' does not match to testdata", id)
 						ehc(t, m.ExponentialHistogram().DataPoints().At(i))
 					}
 				case pmetric.MetricTypeEmpty:
 				}
 			}
+
+			if me.extraExpectation != nil {
+				me.extraExpectation(t, m)
+			}
 		}
-		require.True(t, present, "expected metric '%s' is not present", name)
+		require.GreaterOrEqual(t, pos, 0, "expected metric %s is not present", id)
+		allMetrics = append(allMetrics[:pos], allMetrics[pos+1:]...)
 	}
+
+	if existsOnly {
+		return
+	}
+
+	remainingMetrics := []string{}
+	for _, m := range allMetrics {
+		remainingMetrics = append(remainingMetrics, fmt.Sprintf("%s(%s,%s)", m.Name(), m.Type().String(), m.Unit()))
+	}
+
+	require.Empty(t, allMetrics, "not all metrics were validated: %v", strings.Join(remainingMetrics, ", "))
 }
 
-func assertMetricAbsent(name string) testExpectation {
-	return func(t *testing.T, rm pmetric.ResourceMetrics) {
-		allMetrics := getMetrics(rm)
-		for _, m := range allMetrics {
-			assert.NotEqual(t, name, m.Name(), "Metric is present, but was expected absent")
-		}
-	}
-}
-
-func compareMetricType(typ pmetric.MetricType) metricTypeComparator {
-	return func(t *testing.T, metric pmetric.Metric) {
-		assert.Equal(t, typ.String(), metric.Type().String(), "Metric type does not match")
-	}
-}
-
-func compareMetricUnit(unit string) metricTypeComparator {
-	return func(t *testing.T, metric pmetric.Metric) {
-		assert.Equal(t, unit, metric.Unit(), "Metric unit does not match")
-	}
-}
-
-func compareMetricIsMonotonic(isMonotonic bool) metricTypeComparator {
+func compareMetricIsMonotonic(isMonotonic bool) metricChecker {
 	return func(t *testing.T, metric pmetric.Metric) {
 		assert.Equal(t, pmetric.MetricTypeSum.String(), metric.Type().String(), "IsMonotonic only exists for sums")
 		assert.Equal(t, isMonotonic, metric.Sum().IsMonotonic(), "IsMonotonic does not match")
@@ -592,7 +809,7 @@ func compareDoubleValue(doubleVal float64) numberPointComparator {
 
 func assertNormalNan() numberPointComparator {
 	return func(t *testing.T, numberDataPoint pmetric.NumberDataPoint) {
-		assert.True(t, math.Float64bits(numberDataPoint.DoubleValue()) == value.NormalNaN,
+		assert.Equal(t, value.NormalNaN, math.Float64bits(numberDataPoint.DoubleValue()),
 			"Metric double value is not normalNaN as expected")
 	}
 }
@@ -629,7 +846,7 @@ func compareSummary(count uint64, sum float64, quantiles [][]float64) summaryPoi
 				assert.Equal(t, quantiles[i][0], summaryDataPoint.QuantileValues().At(i).Quantile(),
 					"Summary quantile do not match")
 				if math.IsNaN(quantiles[i][1]) {
-					assert.True(t, math.Float64bits(summaryDataPoint.QuantileValues().At(i).Value()) == value.NormalNaN,
+					assert.Equal(t, value.NormalNaN, math.Float64bits(summaryDataPoint.QuantileValues().At(i).Value()),
 						"Summary quantile value is not normalNaN as expected")
 				} else {
 					assert.Equal(t, quantiles[i][1], summaryDataPoint.QuantileValues().At(i).Value(),
@@ -642,64 +859,75 @@ func compareSummary(count uint64, sum float64, quantiles [][]float64) summaryPoi
 
 // starts prometheus receiver with custom config, retrieves metrics from MetricsSink
 func testComponent(t *testing.T, targets []*testData, alterConfig func(*Config), cfgMuts ...func(*PromConfig)) {
-	ctx := context.Background()
 	mp, cfg, err := setupMockPrometheus(targets...)
 	for _, cfgMut := range cfgMuts {
 		cfgMut(cfg)
 	}
-	require.Nilf(t, err, "Failed to create Prometheus config: %v", err)
+	require.NoErrorf(t, err, "Failed to create Prometheus config: %v", err)
 	defer mp.Close()
 
 	config := &Config{
-		PrometheusConfig:     cfg,
-		StartTimeMetricRegex: "",
+		PrometheusConfig: cfg,
+		skipOffsetting:   true,
 	}
 	if alterConfig != nil {
 		alterConfig(config)
 	}
 
-	cms := new(consumertest.MetricsSink)
-	receiver := newPrometheusReceiver(receivertest.NewNopSettings(), config, cms)
-	receiver.skipOffsetting = true
-
-	require.NoError(t, receiver.Start(ctx, componenttest.NewNopHost()))
-	// verify state after shutdown is called
-	t.Cleanup(func() {
-		// verify state after shutdown is called
-		assert.Lenf(t, flattenTargets(receiver.scrapeManager.TargetsAll()), len(targets), "expected %v targets to be running", len(targets))
-		require.NoError(t, receiver.Shutdown(context.Background()))
-		assert.Len(t, flattenTargets(receiver.scrapeManager.TargetsAll()), 0, "expected scrape manager to have no targets")
-	})
+	// Calculate expected scrapes (pages that will return metrics, not 404s).
+	expectedScrapes := countExpectedScrapes(targets)
+	// Use signaling sink for deterministic synchronization.
+	cms := newSignalingSink(expectedScrapes)
+	set := receivertest.NewNopSettings(metadata.Type)
+	receiver := newTestReceiverSettingsConsumer(t, config, set, cms)
+	defer func() {
+		// Check targets prior to shutdown. The cleanup installed by newTestReceiver
+		// will check that there are no running targets after shutdown.
+		assert.Lenf(t,
+			flattenTargets(receiver.scrapeManager.TargetsAll()),
+			len(targets), "expected %v targets to be running", len(targets),
+		)
+	}()
 
 	// waitgroup Wait() is strictly from a server POV indicating the sufficient number and type of requests have been seen
 	mp.wg.Wait()
 
-	// Note:waitForScrapeResult is an attempt to address a possible race between waitgroup Done() being called in the ServerHTTP function
-	//      and when the receiver actually processes the http request responses into metrics.
-	//      this is a eventually timeout,tick that just waits for some condition.
-	//      however the condition to wait for may be suboptimal and may need to be adjusted.
-	waitForScrapeResults(t, targets, cms)
+	// Wait for consumer to receive all expected scrapes (deterministic, replaces polling).
+	cms.Wait(t, 30*time.Second)
 
-	// This begins the processing of the scrapes collected by the receiver
-	metrics := cms.AllMetrics()
-	// split and store results by target name
-	pResults := splitMetricsByTarget(metrics)
-	lres, lep := len(pResults), len(mp.endpoints)
-	// There may be an additional scrape entry between when the mock server provided
-	// all responses and when we capture the metrics.  It will be ignored later.
-	assert.GreaterOrEqualf(t, lep, lres, "want at least %d targets, but got %v\n", lep, lres)
+	// Wait for per-target scrape counts, capturing the snapshot used for validation.
+	var pResults map[string][]pmetric.ResourceMetrics
+	require.Eventually(t, func() bool {
+		metrics := cms.AllMetrics()
+		pResults = splitMetricsByTarget(metrics)
+		for _, target := range targets[:len(mp.endpoints)] {
+			scrapes := pResults[getTargetName(target)]
+
+			expected := getTargetExpectedScrapes(target)
+			if !target.validateScrapes {
+				validCount := 0
+				for _, s := range scrapes {
+					if isValidScrape(s) {
+						validCount++
+					}
+				}
+				if validCount < expected {
+					return false
+				}
+			} else if len(scrapes) < expected {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 10*time.Millisecond, "failed to receive expected scrapes")
 
 	// loop to validate outputs for each targets
 	// Stop once we have evaluated all expected results, any others are superfluous.
-	for _, target := range targets[:lep] {
+	for _, target := range targets[:len(mp.endpoints)] {
 		t.Run(target.name, func(t *testing.T) {
-			name := target.name
-			if target.relabeledJob != "" {
-				name = target.relabeledJob
-			}
-			scrapes := pResults[name]
+			scrapes := pResults[getTargetName(target)]
 			if !target.validateScrapes {
-				scrapes = getValidScrapes(t, pResults[name], target.normalizedName)
+				scrapes = getValidScrapes(t, scrapes, target)
 			}
 			target.validateFunc(t, target, scrapes)
 		})

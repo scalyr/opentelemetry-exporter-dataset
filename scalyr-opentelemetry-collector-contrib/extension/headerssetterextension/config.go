@@ -4,25 +4,35 @@
 package headerssetterextension // import "github.com/open-telemetry/opentelemetry-collector-contrib/extension/headerssetterextension"
 
 import (
-	"fmt"
+	"errors"
+
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configopaque"
 )
 
 var (
-	errMissingHeader        = fmt.Errorf("missing header name")
-	errMissingHeadersConfig = fmt.Errorf("missing headers configuration")
-	errMissingSource        = fmt.Errorf("missing header source, must be 'from_context' or 'value'")
-	errConflictingSources   = fmt.Errorf("invalid header source, must either 'from_context' or 'value'")
+	errMissingHeader        = errors.New("missing header name")
+	errMissingHeadersConfig = errors.New("missing headers configuration")
+	errMissingSource        = errors.New("missing header source, must be 'from_context', 'from_attribute', 'value', or 'value_file'")
+	errConflictingSources   = errors.New("invalid header source, must be only one of 'from_context', 'from_attribute', 'value', or 'value_file'")
 )
 
 type Config struct {
-	HeadersConfig []HeaderConfig `mapstructure:"headers"`
+	HeadersConfig  []HeaderConfig `mapstructure:"headers"`
+	AdditionalAuth *component.ID  `mapstructure:"additional_auth"`
+
+	// prevent unkeyed literal initialization
+	_ struct{}
 }
 
 type HeaderConfig struct {
-	Action      ActionValue `mapstructure:"action"`
-	Key         *string     `mapstructure:"key"`
-	Value       *string     `mapstructure:"value"`
-	FromContext *string     `mapstructure:"from_context"`
+	Action        ActionValue          `mapstructure:"action"`
+	Key           *string              `mapstructure:"key"`
+	Value         *configopaque.String `mapstructure:"value"`
+	ValueFile     *string              `mapstructure:"value_file"`
+	FromContext   *string              `mapstructure:"from_context"`
+	FromAttribute *string              `mapstructure:"from_attribute"`
+	DefaultValue  *configopaque.String `mapstructure:"default_value"`
 }
 
 // ActionValue is the enum to capture the four types of actions to perform on a header
@@ -45,7 +55,7 @@ const (
 
 // Validate checks if the extension configuration is valid
 func (cfg *Config) Validate() error {
-	if cfg.HeadersConfig == nil || len(cfg.HeadersConfig) == 0 {
+	if len(cfg.HeadersConfig) == 0 {
 		return errMissingHeadersConfig
 	}
 	for _, header := range cfg.HeadersConfig {
@@ -54,10 +64,23 @@ func (cfg *Config) Validate() error {
 		}
 
 		if header.Action != DELETE {
-			if header.FromContext == nil && header.Value == nil {
+			if header.FromContext == nil && header.FromAttribute == nil && header.Value == nil && header.ValueFile == nil {
 				return errMissingSource
 			}
-			if header.FromContext != nil && header.Value != nil {
+			sourceCount := 0
+			if header.FromContext != nil {
+				sourceCount++
+			}
+			if header.FromAttribute != nil {
+				sourceCount++
+			}
+			if header.Value != nil {
+				sourceCount++
+			}
+			if header.ValueFile != nil {
+				sourceCount++
+			}
+			if sourceCount > 1 {
 				return errConflictingSources
 			}
 		}

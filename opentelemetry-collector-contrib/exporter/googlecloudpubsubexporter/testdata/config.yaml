@@ -8,3 +8,15 @@ googlecloudpubsub/customname:
   watermark:
     behavior: earliest
     allowed_drift: 1h
+  ordering:
+    enabled: true
+    from_resource_attribute: ordering_key
+    remove_resource_attribute: true
+googlecloudpubsub/sovereign:
+  project: universe-prefix:my-sovereign-project
+  topic: projects/universe-prefix:my-sovereign-project/topics/otlp-topic
+  universe_domain: apis.example.com
+googlecloudpubsub/vanilla:
+  project: my-vanilla-project
+  topic: projects/my-vanilla-project/topics/otlp-topic
+  universe_domain: googleapis.com

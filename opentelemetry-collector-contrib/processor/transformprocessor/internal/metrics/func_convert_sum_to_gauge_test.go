@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"go.opentelemetry.io/collector/pdata/pcommon"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlmetric"
@@ -83,17 +83,42 @@ func Test_convertSumToGauge(t *testing.T) {
 			metric := pmetric.NewMetric()
 			tt.input.CopyTo(metric)
 
-			ctx := ottlmetric.NewTransformContext(metric, pmetric.NewMetricSlice(), pcommon.NewInstrumentationScope(), pcommon.NewResource(), pmetric.NewScopeMetrics(), pmetric.NewResourceMetrics())
+			ctx := ottlmetric.NewTransformContext(pmetric.NewResourceMetrics(), pmetric.NewScopeMetrics(), metric)
+			defer ctx.Close()
 
 			exprFunc, _ := convertSumToGauge()
 
-			_, err := exprFunc(nil, ctx)
-			assert.NoError(t, err)
+			_, err := exprFunc(t.Context(), ctx)
+			require.NoError(t, err)
 
 			expected := pmetric.NewMetric()
 			tt.want(expected)
 
 			assert.Equal(t, expected, metric)
 		})
+	}
+}
+
+func BenchmarkConvertSumToGauge(b *testing.B) {
+	template := pmetric.NewMetric()
+	dp1 := template.SetEmptySum().DataPoints().AppendEmpty()
+	dp1.SetIntValue(10)
+	dp2 := template.Sum().DataPoints().AppendEmpty()
+	dp2.SetDoubleValue(14.5)
+
+	exprFunc, err := convertSumToGauge()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	metric := pmetric.NewMetric()
+	transformContext := ottlmetric.NewTransformContext(pmetric.NewResourceMetrics(), pmetric.NewScopeMetrics(), metric)
+	b.Cleanup(transformContext.Close)
+	b.ReportAllocs()
+	for b.Loop() {
+		template.CopyTo(metric)
+		if _, err = exprFunc(b.Context(), transformContext); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

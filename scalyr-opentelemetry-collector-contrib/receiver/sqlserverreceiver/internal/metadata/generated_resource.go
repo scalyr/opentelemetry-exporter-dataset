@@ -21,6 +21,55 @@ func NewResourceBuilder(rac ResourceAttributesConfig) *ResourceBuilder {
 	}
 }
 
+// SetDbSystemVersion sets provided value as "db.system.version" attribute.
+func (rb *ResourceBuilder) SetDbSystemVersion(val string) {
+	if rb.config.DbSystemVersion.Enabled {
+		rb.res.Attributes().PutStr("db.system.version", val)
+	}
+}
+
+// SetHostName sets provided value as "host.name" attribute.
+func (rb *ResourceBuilder) SetHostName(val string) {
+	if rb.config.HostName.Enabled {
+		rb.res.Attributes().PutStr("host.name", val)
+	}
+}
+
+// SetServerAddress sets provided value as "server.address" attribute.
+func (rb *ResourceBuilder) SetServerAddress(val string) {
+	if rb.config.ServerAddress.Enabled {
+		rb.res.Attributes().PutStr("server.address", val)
+	}
+}
+
+// SetServerPort sets provided value as "server.port" attribute.
+func (rb *ResourceBuilder) SetServerPort(val int64) {
+	if rb.config.ServerPort.Enabled {
+		rb.res.Attributes().PutInt("server.port", val)
+	}
+}
+
+// SetServiceInstanceID sets provided value as "service.instance.id" attribute.
+func (rb *ResourceBuilder) SetServiceInstanceID(val string) {
+	if rb.config.ServiceInstanceID.Enabled {
+		rb.res.Attributes().PutStr("service.instance.id", val)
+	}
+}
+
+// SetServiceName sets provided value as "service.name" attribute.
+func (rb *ResourceBuilder) SetServiceName(val string) {
+	if rb.config.ServiceName.Enabled {
+		rb.res.Attributes().PutStr("service.name", val)
+	}
+}
+
+// SetServiceNamespace sets provided value as "service.namespace" attribute.
+func (rb *ResourceBuilder) SetServiceNamespace(val string) {
+	if rb.config.ServiceNamespace.Enabled {
+		rb.res.Attributes().PutStr("service.namespace", val)
+	}
+}
+
 // SetSqlserverComputerName sets provided value as "sqlserver.computer.name" attribute.
 func (rb *ResourceBuilder) SetSqlserverComputerName(val string) {
 	if rb.config.SqlserverComputerName.Enabled {
@@ -35,6 +84,48 @@ func (rb *ResourceBuilder) SetSqlserverDatabaseName(val string) {
 	}
 }
 
+// SetSqlserverDbEditionStandard sets "sqlserver.db.edition=standard" attribute.
+func (rb *ResourceBuilder) SetSqlserverDbEditionStandard() {
+	if rb.config.SqlserverDbEdition.Enabled {
+		rb.res.Attributes().PutStr("sqlserver.db.edition", "standard")
+	}
+}
+
+// SetSqlserverDbEditionEnterprise sets "sqlserver.db.edition=enterprise" attribute.
+func (rb *ResourceBuilder) SetSqlserverDbEditionEnterprise() {
+	if rb.config.SqlserverDbEdition.Enabled {
+		rb.res.Attributes().PutStr("sqlserver.db.edition", "enterprise")
+	}
+}
+
+// SetSqlserverDbEditionExpress sets "sqlserver.db.edition=express" attribute.
+func (rb *ResourceBuilder) SetSqlserverDbEditionExpress() {
+	if rb.config.SqlserverDbEdition.Enabled {
+		rb.res.Attributes().PutStr("sqlserver.db.edition", "express")
+	}
+}
+
+// SetSqlserverDbEditionAzureSQLDatabase sets "sqlserver.db.edition=azure_sql_database" attribute.
+func (rb *ResourceBuilder) SetSqlserverDbEditionAzureSQLDatabase() {
+	if rb.config.SqlserverDbEdition.Enabled {
+		rb.res.Attributes().PutStr("sqlserver.db.edition", "azure_sql_database")
+	}
+}
+
+// SetSqlserverDbEditionManagedInstance sets "sqlserver.db.edition=managed_instance" attribute.
+func (rb *ResourceBuilder) SetSqlserverDbEditionManagedInstance() {
+	if rb.config.SqlserverDbEdition.Enabled {
+		rb.res.Attributes().PutStr("sqlserver.db.edition", "managed_instance")
+	}
+}
+
+// SetSqlserverDbEditionUnknown sets "sqlserver.db.edition=unknown" attribute.
+func (rb *ResourceBuilder) SetSqlserverDbEditionUnknown() {
+	if rb.config.SqlserverDbEdition.Enabled {
+		rb.res.Attributes().PutStr("sqlserver.db.edition", "unknown")
+	}
+}
+
 // SetSqlserverInstanceName sets provided value as "sqlserver.instance.name" attribute.
 func (rb *ResourceBuilder) SetSqlserverInstanceName(val string) {
 	if rb.config.SqlserverInstanceName.Enabled {
@@ -44,6 +135,7 @@ func (rb *ResourceBuilder) SetSqlserverInstanceName(val string) {
 
 // Emit returns the built resource and resets the internal builder state.
 func (rb *ResourceBuilder) Emit() pcommon.Resource {
+	rb.config.applyOverrideValues(rb.res)
 	r := rb.res
 	rb.res = pcommon.NewResource()
 	return r

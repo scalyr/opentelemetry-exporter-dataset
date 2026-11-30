@@ -8,18 +8,20 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
-	awsP "github.com/aws/aws-sdk-go/aws"
-	"go.opentelemetry.io/collector/featuregate"
+	awsP "github.com/aws/aws-sdk-go-v2/aws"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	conventions "go.opentelemetry.io/collector/semconv/v1.8.0"
+	conventions "go.opentelemetry.io/otel/semconv/v1.38.0"
 
+	xraymetadata "github.com/open-telemetry/opentelemetry-collector-contrib/exporter/awsxrayexporter/internal/metadata"
 	awsxray "github.com/open-telemetry/opentelemetry-collector-contrib/internal/aws/xray"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/traceutil"
 )
@@ -46,22 +48,11 @@ const (
 	k8sRemoteNamespace = "K8s.RemoteNamespace"
 )
 
-var (
-	// reInvalidSpanCharacters defines the invalid letters in a span name as per
-	// Allowed characters for X-Ray Segment Name:
-	// Unicode letters, numbers, and whitespace, and the following symbols: _, ., :, /, %, &, #, =, +, \, -, @
-	// Doc: https://docs.aws.amazon.com/xray/latest/devguide/xray-api-segmentdocuments.html
-	reInvalidSpanCharacters = regexp.MustCompile(`[^ 0-9\p{L}N_.:/%&#=+\-@]`)
-)
-
-var (
-	remoteXrayExporterDotConverter = featuregate.GlobalRegistry().MustRegister(
-		"exporter.xray.allowDot",
-		featuregate.StageBeta,
-		featuregate.WithRegisterDescription("X-Ray Exporter will no longer convert . to _ in annotation keys when this feature gate is enabled. "),
-		featuregate.WithRegisterFromVersion("v0.97.0"),
-	)
-)
+// reInvalidSpanCharacters defines the invalid letters in a span name as per
+// Allowed characters for X-Ray Segment Name:
+// Unicode letters, numbers, and whitespace, and the following symbols: _, ., :, /, %, &, #, =, +, \, -, @
+// Doc: https://docs.aws.amazon.com/xray/latest/devguide/xray-api-segmentdocuments.html
+var reInvalidSpanCharacters = regexp.MustCompile(`[^ 0-9\p{L}N_.:/%&#=+\-@]`)
 
 const (
 	// defaultMetadataNamespace is used for non-namespaced non-indexed attributes.
@@ -90,9 +81,7 @@ var removeAnnotationsFromServiceSegment = []string{
 	k8sRemoteNamespace,
 }
 
-var (
-	writers = newWriterPool(2048)
-)
+var writers = newWriterPool(2048)
 
 // MakeSegmentDocuments converts spans to json documents
 func MakeSegmentDocuments(span ptrace.Span, resource pcommon.Resource, indexedAttrs []string, indexAllAttrs bool, logGroupNames []string, skipTimestampValidation bool) ([]string, error) {
@@ -143,13 +132,12 @@ func addNamespaceToSubsegmentWithRemoteService(span ptrace.Span, segment *awsxra
 }
 
 func MakeDependencySubsegmentForLocalRootDependencySpan(span ptrace.Span, resource pcommon.Resource, indexedAttrs []string, indexAllAttrs bool, logGroupNames []string, skipTimestampValidation bool, serviceSegmentID pcommon.SpanID) (*awsxray.Segment, error) {
-	var dependencySpan = ptrace.NewSpan()
+	dependencySpan := ptrace.NewSpan()
 	span.CopyTo(dependencySpan)
 
 	dependencySpan.SetParentSpanID(serviceSegmentID)
 
 	dependencySubsegment, err := MakeSegment(dependencySpan, resource, indexedAttrs, indexAllAttrs, logGroupNames, skipTimestampValidation)
-
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +164,7 @@ func MakeDependencySubsegmentForLocalRootDependencySpan(span ptrace.Span, resour
 
 func MakeServiceSegmentForLocalRootDependencySpan(span ptrace.Span, resource pcommon.Resource, indexedAttrs []string, indexAllAttrs bool, logGroupNames []string, skipTimestampValidation bool, serviceSegmentID pcommon.SpanID) (*awsxray.Segment, error) {
 	// We always create a segment for the service
-	var serviceSpan ptrace.Span = ptrace.NewSpan()
+	serviceSpan := ptrace.NewSpan()
 	span.CopyTo(serviceSpan)
 
 	// Set the span id to the one internally generated
@@ -187,14 +175,15 @@ func MakeServiceSegmentForLocalRootDependencySpan(span ptrace.Span, resource pco
 	}
 
 	serviceSegment, err := MakeSegment(serviceSpan, resource, indexedAttrs, indexAllAttrs, logGroupNames, skipTimestampValidation)
-
 	if err != nil {
 		return nil, err
 	}
 
-	// Set the name
+	// Set the name: prefer aws.local.service, fall back to resource service name (mirrors Server span behavior).
 	if myAwsLocalService, ok := span.Attributes().Get(awsLocalService); ok {
 		serviceSegment.Name = awsxray.String(myAwsLocalService.Str())
+	} else if resourceServiceName, ok := resource.Attributes().Get(string(conventions.ServiceNameKey)); ok {
+		serviceSegment.Name = awsxray.String(resourceServiceName.Str())
 	}
 
 	// Remove the HTTP field
@@ -234,7 +223,6 @@ func MakeServiceSegmentForLocalRootDependencySpan(span ptrace.Span, resource pco
 
 func MakeServiceSegmentForLocalRootSpanWithoutDependency(span ptrace.Span, resource pcommon.Resource, indexedAttrs []string, indexAllAttrs bool, logGroupNames []string, skipTimestampValidation bool) ([]*awsxray.Segment, error) {
 	segment, err := MakeSegment(span, resource, indexedAttrs, indexAllAttrs, logGroupNames, skipTimestampValidation)
-
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +235,6 @@ func MakeServiceSegmentForLocalRootSpanWithoutDependency(span ptrace.Span, resou
 
 func MakeNonLocalRootSegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []string, indexAllAttrs bool, logGroupNames []string, skipTimestampValidation bool) ([]*awsxray.Segment, error) {
 	segment, err := MakeSegment(span, resource, indexedAttrs, indexAllAttrs, logGroupNames, skipTimestampValidation)
-
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +246,7 @@ func MakeNonLocalRootSegment(span ptrace.Span, resource pcommon.Resource, indexe
 
 func MakeServiceSegmentAndDependencySubsegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []string, indexAllAttrs bool, logGroupNames []string, skipTimestampValidation bool) ([]*awsxray.Segment, error) {
 	// If it is a local root span and a dependency span, we need to make a segment and subsegment representing the local service and remote service, respectively.
-	var serviceSegmentID = newSegmentID()
+	serviceSegmentID := newSegmentID()
 	var segments []*awsxray.Segment
 
 	// Make Dependency Subsegment
@@ -296,7 +283,6 @@ func MakeSegmentsFromSpan(span ptrace.Span, resource pcommon.Resource, indexedAt
 // MakeSegmentDocumentString will be deprecated in the future
 func MakeSegmentDocumentString(span ptrace.Span, resource pcommon.Resource, indexedAttrs []string, indexAllAttrs bool, logGroupNames []string, skipTimestampValidation bool) (string, error) {
 	segment, err := MakeSegment(span, resource, indexedAttrs, indexAllAttrs, logGroupNames, skipTimestampValidation)
-
 	if err != nil {
 		return "", err
 	}
@@ -317,7 +303,7 @@ func MakeDocumentFromSegment(segment *awsxray.Segment) (string, error) {
 
 func isAwsSdkSpan(span ptrace.Span) bool {
 	attributes := span.Attributes()
-	if rpcSystem, ok := attributes.Get(conventions.AttributeRPCSystem); ok {
+	if rpcSystem, ok := attributes.Get(string(conventions.RPCSystemKey)); ok {
 		return rpcSystem.Str() == awsAPIRPCSystem
 	}
 	return false
@@ -329,6 +315,7 @@ func MakeSegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []str
 
 	storeResource := true
 	if span.Kind() != ptrace.SpanKindServer &&
+		span.Kind() != ptrace.SpanKindConsumer &&
 		!span.ParentSpanID().IsEmpty() {
 		segmentType = "subsegment"
 		// We only store the resource information for segments, the local root.
@@ -344,8 +331,8 @@ func MakeSegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []str
 	attributes := span.Attributes()
 
 	var (
-		startTime                                          = timestampToFloatSeconds(span.StartTimestamp())
-		endTime                                            = timestampToFloatSeconds(span.EndTimestamp())
+		startTimePtr                                       = awsP.Float64(timestampToFloatSeconds(span.StartTimestamp()))
+		endTimePtr, inProgress                             = makeEndTimeAndInProgress(span, attributes)
 		httpfiltered, http                                 = makeHTTP(span)
 		isError, isFault, isThrottle, causefiltered, cause = makeCause(span, httpfiltered, resource)
 		origin                                             = determineAwsOrigin(resource)
@@ -390,14 +377,14 @@ func MakeSegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []str
 	// peer.service should always be prioritized for segment names when it set by users and
 	// the new x-ray specific service name attributes are not found
 	if name == "" {
-		if peerService, ok := attributes.Get(conventions.AttributePeerService); ok {
+		if peerService, ok := attributes.Get(string(conventions.PeerServiceKey)); ok {
 			name = peerService.Str()
 		}
 	}
 
 	if namespace == "" {
 		if isAwsSdkSpan(span) {
-			namespace = conventions.AttributeCloudProviderAWS
+			namespace = conventions.CloudProviderAWS.Value.AsString()
 		}
 	}
 
@@ -408,22 +395,34 @@ func MakeSegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []str
 			name = awsService.Str()
 
 			if namespace == "" {
-				namespace = conventions.AttributeCloudProviderAWS
+				namespace = conventions.CloudProviderAWS.Value.AsString()
 			}
 		}
 	}
 
 	if name == "" {
-		if dbInstance, ok := attributes.Get(conventions.AttributeDBName); ok {
-			// For database queries, the segment name convention is <db name>@<db host>
-			name = dbInstance.Str()
-			if dbURL, ok := attributes.Get(conventions.AttributeDBConnectionString); ok {
-				// Trim JDBC connection string if starts with "jdbc:", otherwise no change
-				// jdbc:mysql://db.dev.example.com:3306
-				dbURLStr := strings.TrimPrefix(dbURL.Str(), "jdbc:")
-				if parsed, _ := url.Parse(dbURLStr); parsed != nil {
-					if parsed.Hostname() != "" {
-						name += "@" + parsed.Hostname()
+		// For database queries, the segment name convention is <db name>@<db host>.
+		if xraymetadata.ExporterAwsxrayEmitV1DBConventionsFeatureGate.IsEnabled() {
+			if dbInstance, ok := attributes.Get(string(conventions.DBNamespaceKey)); ok {
+				name = dbInstance.Str()
+				if host, ok := attributes.Get(string(conventions.ServerAddressKey)); ok && host.Str() != "" {
+					name += "@" + host.Str()
+				}
+			}
+		}
+		// TODO: Remove old DB key lookups when exporter.awsxray.DontEmitV0DBConventions is removed.
+		if name == "" && !xraymetadata.ExporterAwsxrayDontEmitV0DBConventionsFeatureGate.IsEnabled() {
+			if dbInstance, ok := attributes.Get("db.name"); ok {
+				// For database queries, the segment name convention is <db name>@<db host>
+				name = dbInstance.Str()
+				if dbURL, ok := attributes.Get("db.connection_string"); ok {
+					// Trim JDBC connection string if starts with "jdbc:", otherwise no change
+					// jdbc:mysql://db.dev.example.com:3306
+					dbURLStr := strings.TrimPrefix(dbURL.Str(), "jdbc:")
+					if parsed, _ := url.Parse(dbURLStr); parsed != nil {
+						if parsed.Hostname() != "" {
+							name += "@" + parsed.Hostname()
+						}
 					}
 				}
 			}
@@ -432,34 +431,44 @@ func MakeSegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []str
 
 	if name == "" && span.Kind() == ptrace.SpanKindServer {
 		// Only for a server span, we can use the resource.
-		if service, ok := resource.Attributes().Get(conventions.AttributeServiceName); ok {
+		if service, ok := resource.Attributes().Get(string(conventions.ServiceNameKey)); ok {
 			name = service.Str()
 		}
 	}
 
 	if name == "" {
-		if rpcservice, ok := attributes.Get(conventions.AttributeRPCService); ok {
+		if rpcservice, ok := attributes.Get(string(conventions.RPCServiceKey)); ok {
 			name = rpcservice.Str()
 		}
 	}
 
 	if name == "" {
-		if host, ok := attributes.Get(conventions.AttributeHTTPHost); ok {
-			name = host.Str()
+		// TODO: Remove "http.host" lookup when exporter.awsxray.DontEmitV0HTTPNetworkConventions is removed.
+		if !xraymetadata.ExporterAwsxrayDontEmitV0HTTPNetworkConventionsFeatureGate.IsEnabled() {
+			if host, ok := attributes.Get("http.host"); ok {
+				name = host.Str()
+			}
+		}
+		if name == "" && xraymetadata.ExporterAwsxrayEmitV1HTTPNetworkConventionsFeatureGate.IsEnabled() {
+			if addr, ok := attributes.Get(string(conventions.ServerAddressKey)); ok {
+				name = addr.Str()
+			}
 		}
 	}
 
 	if name == "" {
-		if peer, ok := attributes.Get(conventions.AttributeNetPeerName); ok {
-			name = peer.Str()
+		// TODO: Remove "net.peer.name" lookup when exporter.awsxray.DontEmitV0HTTPNetworkConventions is removed.
+		if !xraymetadata.ExporterAwsxrayDontEmitV0HTTPNetworkConventionsFeatureGate.IsEnabled() {
+			if peer, ok := attributes.Get("net.peer.name"); ok {
+				name = peer.Str()
+			}
 		}
 	}
 
 	if name == "" {
 		name = fixSegmentName(span.Name())
 	}
-
-	if namespace == "" && span.Kind() == ptrace.SpanKindClient {
+	if namespace == "" && (span.Kind() == ptrace.SpanKindClient || span.Kind() == ptrace.SpanKindProducer) {
 		namespace = "remote"
 	}
 
@@ -467,8 +476,9 @@ func MakeSegment(span ptrace.Span, resource pcommon.Resource, indexedAttrs []str
 		ID:          awsxray.String(traceutil.SpanIDToHexOrEmptyString(span.SpanID())),
 		TraceID:     awsxray.String(traceID),
 		Name:        awsxray.String(name),
-		StartTime:   awsP.Float64(startTime),
-		EndTime:     awsP.Float64(endTime),
+		StartTime:   startTimePtr,
+		EndTime:     endTimePtr,
+		InProgress:  inProgress,
 		ParentID:    awsxray.String(traceutil.SpanIDToHexOrEmptyString(span.ParentSpanID())),
 		Fault:       awsP.Bool(isFault),
 		Error:       awsP.Bool(isError),
@@ -503,34 +513,34 @@ func determineAwsOrigin(resource pcommon.Resource) string {
 		return ""
 	}
 
-	if provider, ok := resource.Attributes().Get(conventions.AttributeCloudProvider); ok {
-		if provider.Str() != conventions.AttributeCloudProviderAWS {
+	if provider, ok := resource.Attributes().Get(string(conventions.CloudProviderKey)); ok {
+		if provider.Str() != conventions.CloudProviderAWS.Value.AsString() {
 			return ""
 		}
 	}
 
-	if is, present := resource.Attributes().Get(conventions.AttributeCloudPlatform); present {
+	if is, present := resource.Attributes().Get(string(conventions.CloudPlatformKey)); present {
 		switch is.Str() {
-		case conventions.AttributeCloudPlatformAWSAppRunner:
+		case conventions.CloudPlatformAWSAppRunner.Value.AsString():
 			return OriginAppRunner
-		case conventions.AttributeCloudPlatformAWSEKS:
+		case conventions.CloudPlatformAWSEKS.Value.AsString():
 			return OriginEKS
-		case conventions.AttributeCloudPlatformAWSElasticBeanstalk:
+		case conventions.CloudPlatformAWSElasticBeanstalk.Value.AsString():
 			return OriginEB
-		case conventions.AttributeCloudPlatformAWSECS:
-			lt, present := resource.Attributes().Get(conventions.AttributeAWSECSLaunchtype)
+		case conventions.CloudPlatformAWSECS.Value.AsString():
+			lt, present := resource.Attributes().Get(string(conventions.AWSECSLaunchtypeKey))
 			if !present {
 				return OriginECS
 			}
 			switch lt.Str() {
-			case conventions.AttributeAWSECSLaunchtypeEC2:
+			case conventions.AWSECSLaunchtypeEC2.Value.AsString():
 				return OriginECSEC2
-			case conventions.AttributeAWSECSLaunchtypeFargate:
+			case conventions.AWSECSLaunchtypeFargate.Value.AsString():
 				return OriginECSFargate
 			default:
 				return OriginECS
 			}
-		case conventions.AttributeCloudPlatformAWSEC2:
+		case conventions.CloudPlatformAWSEC2.Value.AsString():
 			return OriginEC2
 
 		// If cloud_platform is defined with a non-AWS value, we should not assign it an AWS origin
@@ -585,6 +595,11 @@ func convertToAmazonTraceID(traceID pcommon.TraceID, skipTimestampValidation boo
 
 	binary.BigEndian.PutUint32(b[0:4], uint32(epoch))
 
+	// Build the X-Ray trace ID format: 1-{hex(epoch)}-{identifier}
+	// Ensure we have enough space in the content array
+	if len(content) < traceIDLength {
+		return "", errors.New("content array too small")
+	}
 	content[0] = '1'
 	content[1] = '-'
 	hex.Encode(content[2:10], b[0:4])
@@ -612,16 +627,17 @@ func addSpecialAttributes(attributes map[string]pcommon.Value, indexedAttrs []st
 }
 
 func makeXRayAttributes(attributes map[string]pcommon.Value, resource pcommon.Resource, storeResource bool, indexedAttrs []string, indexAllAttrs bool) (
-	string, map[string]any, map[string]map[string]any) {
+	string, map[string]any, map[string]map[string]any,
+) {
 	var (
 		annotations = map[string]any{}
 		metadata    = map[string]map[string]any{}
 		user        string
 	)
-	userid, ok := attributes[conventions.AttributeEnduserID]
+	userid, ok := attributes[string(conventions.EnduserIDKey)]
 	if ok {
 		user = userid.Str()
-		delete(attributes, conventions.AttributeEnduserID)
+		delete(attributes, string(conventions.EnduserIDKey))
 	}
 
 	if len(attributes) == 0 && (!storeResource || resource.Attributes().Len() == 0) {
@@ -652,7 +668,7 @@ func makeXRayAttributes(attributes map[string]pcommon.Value, resource pcommon.Re
 	}
 
 	if storeResource {
-		resource.Attributes().Range(func(key string, value pcommon.Value) bool {
+		for key, value := range resource.Attributes().All() {
 			key = "otel.resource." + key
 			annoVal := annotationValue(value)
 			indexed := indexAllAttrs || indexedKeys[key]
@@ -665,8 +681,7 @@ func makeXRayAttributes(attributes map[string]pcommon.Value, resource pcommon.Re
 					defaultMetadata[key] = metaVal
 				}
 			}
-			return true
-		})
+		}
 	}
 
 	if indexAllAttrs {
@@ -695,9 +710,7 @@ func makeXRayAttributes(attributes map[string]pcommon.Value, resource pcommon.Re
 					// if unable to unmarshal, keep the original key/value
 					defaultMetadata[key] = value.Str()
 				case strings.EqualFold(namespace, defaultMetadataNamespace):
-					for k, v := range metaVal {
-						defaultMetadata[k] = v
-					}
+					maps.Copy(defaultMetadata, metaVal)
 				default:
 					metadata[namespace] = metaVal
 				}
@@ -749,19 +762,17 @@ func fixSegmentName(name string) string {
 	return name
 }
 
-// fixAnnotationKey removes any invalid characters from the annotaiton key.  AWS X-Ray defines
+// fixAnnotationKey removes any invalid characters from the annotation key.  AWS X-Ray defines
 // the list of valid characters here:
 // https://docs.aws.amazon.com/xray/latest/devguide/xray-api-segmentdocuments.html
 func fixAnnotationKey(key string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
-		case '0' <= r && r <= '9':
-			fallthrough
-		case 'A' <= r && r <= 'Z':
-			fallthrough
-		case 'a' <= r && r <= 'z':
+		case '0' <= r && r <= '9',
+			'A' <= r && r <= 'Z',
+			'a' <= r && r <= 'z':
 			return r
-		case remoteXrayExporterDotConverter.IsEnabled() && r == '.':
+		case xraymetadata.ExporterXrayAllowDotFeatureGate.IsEnabled() && r == '.':
 			return r
 		default:
 			return '_'
@@ -769,12 +780,23 @@ func fixAnnotationKey(key string) string {
 	}, key)
 }
 
+func makeEndTimeAndInProgress(span ptrace.Span, attributes pcommon.Map) (*float64, *bool) {
+	if inProgressAttr, ok := attributes.Get(awsxray.AWSXRayInProgressAttribute); ok && inProgressAttr.Type() == pcommon.ValueTypeBool {
+		inProgressVal := inProgressAttr.Bool()
+		attributes.Remove(awsxray.AWSXRayInProgressAttribute)
+		if inProgressVal {
+			return nil, &inProgressVal
+		}
+	}
+	return awsP.Float64(timestampToFloatSeconds(span.EndTimestamp())), nil
+}
+
 func trimAwsSdkPrefix(name string, span ptrace.Span) string {
 	if isAwsSdkSpan(span) {
-		if strings.HasPrefix(name, "AWS.SDK.") {
-			return strings.TrimPrefix(name, "AWS.SDK.")
-		} else if strings.HasPrefix(name, "AWS::") {
-			return strings.TrimPrefix(name, "AWS::")
+		if after, ok := strings.CutPrefix(name, "AWS.SDK."); ok {
+			return after
+		} else if after, ok := strings.CutPrefix(name, "AWS::"); ok {
+			return after
 		}
 	}
 	return name

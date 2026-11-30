@@ -4,7 +4,6 @@
 package splunkenterprisereceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/splunkenterprisereceiver"
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -13,20 +12,20 @@ import (
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	"go.opentelemetry.io/collector/receiver/scraperhelper"
+	"go.opentelemetry.io/collector/scraper/scraperhelper"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/splunkenterprisereceiver/internal/metadata"
 )
 
 func TestFactoryCreate(t *testing.T) {
 	factory := NewFactory()
-	require.EqualValues(t, metadata.Type, factory.Type())
+	require.Equal(t, metadata.Type, factory.Type())
 }
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := confighttp.NewDefaultClientConfig()
-	cfg.Headers = map[string]configopaque.String{
-		"Content-Type": "application/x-www-form-urlencoded",
+	cfg.Headers = configopaque.MapList{
+		{Name: "Content-Type", Value: "application/x-www-form-urlencoded"},
 	}
 	cfg.Timeout = 60 * time.Second
 
@@ -39,7 +38,8 @@ func TestDefaultConfig(t *testing.T) {
 			InitialDelay:       1 * time.Second,
 			Timeout:            60 * time.Second,
 		},
-		MetricsBuilderConfig: metadata.DefaultMetricsBuilderConfig(),
+		MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
+		VersionInfo:          false,
 	}
 
 	testConf := createDefaultConfig().(*Config)
@@ -47,7 +47,7 @@ func TestDefaultConfig(t *testing.T) {
 	require.Equal(t, expectedConf, testConf)
 }
 
-func TestCreateMetricsReceiver(t *testing.T) {
+func TestCreateMetrics(t *testing.T) {
 	tests := []struct {
 		desc string
 		run  func(t *testing.T)
@@ -63,8 +63,8 @@ func TestCreateMetricsReceiver(t *testing.T) {
 				cfg.SHEndpoint.Endpoint = "https://123.12.12.12:80"
 
 				_, err := createMetricsReceiver(
-					context.Background(),
-					receivertest.NewNopSettings(),
+					t.Context(),
+					receivertest.NewNopSettings(metadata.Type),
 					cfg,
 					consumertest.NewNop(),
 				)

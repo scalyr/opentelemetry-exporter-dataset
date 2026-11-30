@@ -182,14 +182,14 @@ func TestCopyNil(t *testing.T) {
 	require.Equal(t, now, cp.ObservedTimestamp)
 	require.Equal(t, time.Time{}, cp.Timestamp)
 	require.Equal(t, Severity(0), cp.Severity)
-	require.Equal(t, "", cp.SeverityText)
+	require.Empty(t, cp.SeverityText)
 	require.Equal(t, map[string]any{}, cp.Attributes)
 	require.Equal(t, map[string]any{}, cp.Resource)
-	require.Equal(t, nil, cp.Body)
+	require.Nil(t, cp.Body)
 	require.Equal(t, []byte{}, cp.TraceID)
 	require.Equal(t, []byte{}, cp.SpanID)
 	require.Equal(t, []byte{}, cp.TraceFlags)
-	require.Equal(t, "", cp.ScopeName)
+	require.Empty(t, cp.ScopeName)
 }
 
 func TestFieldFromString(t *testing.T) {
@@ -200,46 +200,41 @@ func TestFieldFromString(t *testing.T) {
 		expectedError bool
 	}{
 		{
-			"Body",
-			"body",
-			Field{BodyField{[]string{}}},
-			false,
+			name:   "Body",
+			input:  "body",
+			output: Field{FieldInterface: BodyField{Keys: []string{}}},
 		},
 		{
-			"PrefixedBody",
-			"body.test",
-			Field{BodyField{[]string{"test"}}},
-			false,
+			name:   "PrefixedBody",
+			input:  "body.test",
+			output: Field{FieldInterface: BodyField{Keys: []string{"test"}}},
 		},
 		{
-			"NestedBody",
-			"body.test.foo.bar",
-			Field{BodyField{[]string{"test", "foo", "bar"}}},
-			false,
+			name:   "NestedBody",
+			input:  "body.test.foo.bar",
+			output: Field{FieldInterface: BodyField{Keys: []string{"test", "foo", "bar"}}},
 		},
 		{
-			"SimpleAttribute",
-			"attributes.test",
-			Field{AttributeField{[]string{"test"}}},
-			false,
+			name:   "SimpleAttribute",
+			input:  "attributes.test",
+			output: Field{FieldInterface: AttributeField{Keys: []string{"test"}}},
 		},
 		{
-			"NestedAttribute",
-			"attributes.test.foo.bar",
-			Field{AttributeField{[]string{"test", "foo", "bar"}}},
-			false,
+			name:   "NestedAttribute",
+			input:  "attributes.test.foo.bar",
+			output: Field{FieldInterface: AttributeField{Keys: []string{"test", "foo", "bar"}}},
 		},
 		{
-			"SimpleResource",
-			"resource.test",
-			Field{ResourceField{[]string{"test"}}},
-			false,
+			name:  "SimpleResource",
+			input: "resource.test",
+			output: Field{
+				FieldInterface: ResourceField{Keys: []string{"test"}},
+			},
 		},
 		{
-			"NestedResource",
-			"resource.test.foo.bar",
-			Field{ResourceField{[]string{"test", "foo", "bar"}}},
-			false,
+			name:   "NestedResource",
+			input:  "resource.test.foo.bar",
+			output: Field{FieldInterface: ResourceField{Keys: []string{"test", "foo", "bar"}}},
 		},
 	}
 
@@ -275,8 +270,7 @@ func TestReadToInterfaceMapWithMissingField(t *testing.T) {
 	field := NewAttributeField("label")
 	dest := map[string]any{}
 	err := entry.readToInterfaceMap(field, &dest)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "can not be read as a map[string]any")
+	require.ErrorContains(t, err, "can not be read as a map[string]any")
 }
 
 func TestReadToStringMapWithMissingField(t *testing.T) {
@@ -284,8 +278,7 @@ func TestReadToStringMapWithMissingField(t *testing.T) {
 	field := NewAttributeField("label")
 	dest := map[string]string{}
 	err := entry.readToStringMap(field, &dest)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "can not be read as a map[string]string")
+	require.ErrorContains(t, err, "can not be read as a map[string]string")
 }
 
 func TestReadToInterfaceMissingField(t *testing.T) {
@@ -293,8 +286,7 @@ func TestReadToInterfaceMissingField(t *testing.T) {
 	field := NewAttributeField("label")
 	var dest any
 	err := entry.readToInterface(field, &dest)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "can not be read as a any")
+	require.ErrorContains(t, err, "can not be read as a any")
 }
 
 func TestDefaultTimestamps(t *testing.T) {

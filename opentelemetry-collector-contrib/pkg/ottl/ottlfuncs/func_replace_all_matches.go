@@ -5,6 +5,7 @@ package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/gobwas/glob"
@@ -13,9 +14,9 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 )
 
-type ReplaceAllMatchesArguments[K any] struct {
-	Target            ottl.PMapGetter[K]
-	Pattern           string
+type replaceAllMatchesArguments[K any] struct {
+	Target            ottl.PMapGetSetter[K]
+	Pattern           ottl.StringGetter[K]
 	Replacement       ottl.StringGetter[K]
 	Function          ottl.Optional[ottl.FunctionGetter[K]]
 	ReplacementFormat ottl.Optional[ottl.StringGetter[K]]
@@ -25,31 +26,51 @@ type replaceAllMatchesFuncArgs[K any] struct {
 	Input ottl.StringGetter[K]
 }
 
+// NewReplaceAllMatchesFactory returns a factory for the replace_all_matches OTTL function.
+// See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/pkg/ottl/ottlfuncs/README.md#replace_all_matches
 func NewReplaceAllMatchesFactory[K any]() ottl.Factory[K] {
-	return ottl.NewFactory("replace_all_matches", &ReplaceAllMatchesArguments[K]{}, createReplaceAllMatchesFunction[K])
+	return ottl.NewFactory("replace_all_matches", &replaceAllMatchesArguments[K]{}, createReplaceAllMatchesFunction[K])
 }
 
 func createReplaceAllMatchesFunction[K any](_ ottl.FunctionContext, oArgs ottl.Arguments) (ottl.ExprFunc[K], error) {
-	args, ok := oArgs.(*ReplaceAllMatchesArguments[K])
+	args, ok := oArgs.(*replaceAllMatchesArguments[K])
 
 	if !ok {
-		return nil, fmt.Errorf("ReplaceAllMatchesFactory args must be of type *ReplaceAllMatchesArguments[K]")
+		return nil, errors.New("ReplaceAllMatchesFactory args must be of type *replaceAllMatchesArguments[K]")
 	}
 
 	return replaceAllMatches(args.Target, args.Pattern, args.Replacement, args.Function, args.ReplacementFormat)
 }
 
-func replaceAllMatches[K any](target ottl.PMapGetter[K], pattern string, replacement ottl.StringGetter[K], fn ottl.Optional[ottl.FunctionGetter[K]], replacementFormat ottl.Optional[ottl.StringGetter[K]]) (ottl.ExprFunc[K], error) {
-	glob, err := glob.Compile(pattern)
-	if err != nil {
-		return nil, fmt.Errorf("the pattern supplied to replace_match is not a valid pattern: %w", err)
+func replaceAllMatches[K any](target ottl.PMapGetSetter[K], pattern, replacement ottl.StringGetter[K], fn ottl.Optional[ottl.FunctionGetter[K]], replacementFormat ottl.Optional[ottl.StringGetter[K]]) (ottl.ExprFunc[K], error) {
+	literalPattern, ok := ottl.GetLiteralValue(pattern)
+	var compiledPattern glob.Glob
+	var err error
+	if ok {
+		compiledPattern, err = glob.Compile(literalPattern)
+		if err != nil {
+			return nil, fmt.Errorf(invalidRegexErrMsg, "replace_all_matches", literalPattern, err)
+		}
 	}
+
 	return func(ctx context.Context, tCtx K) (any, error) {
+		cp := compiledPattern
+		if cp == nil {
+			patternVal, err := pattern.Get(ctx, tCtx)
+			if err != nil {
+				return nil, err
+			}
+			cp, err = glob.Compile(patternVal)
+			if err != nil {
+				return nil, fmt.Errorf(invalidRegexErrMsg, "replace_all_matches", patternVal, err)
+			}
+		}
 		val, err := target.Get(ctx, tCtx)
-		var replacementVal string
 		if err != nil {
 			return nil, err
 		}
+
+		var replacementVal string
 		if fn.IsEmpty() {
 			replacementVal, err = replacement.Get(ctx, tCtx)
 			if err != nil {
@@ -67,19 +88,19 @@ func replaceAllMatches[K any](target ottl.PMapGetter[K], pattern string, replace
 			}
 			replacementValStr, ok := replacementValRaw.(string)
 			if !ok {
-				return nil, fmt.Errorf("replacement value is not a string")
+				return nil, errors.New("replacement value is not a string")
 			}
 			replacementVal, err = applyReplaceFormat(ctx, tCtx, replacementFormat, replacementValStr)
 			if err != nil {
 				return nil, err
 			}
 		}
-		val.Range(func(_ string, value pcommon.Value) bool {
-			if glob.Match(value.Str()) {
+
+		for _, value := range val.All() {
+			if value.Type() == pcommon.ValueTypeStr && cp.Match(value.Str()) {
 				value.SetStr(replacementVal)
 			}
-			return true
-		})
-		return nil, nil
+		}
+		return nil, target.Set(ctx, tCtx, val)
 	}, nil
 }

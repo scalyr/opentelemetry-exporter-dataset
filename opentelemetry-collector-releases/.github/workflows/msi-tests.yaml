@@ -1,0 +1,50 @@
+name: MSI Tests
+
+on:
+  workflow_call:
+    inputs:
+      type:
+        required: true
+        type: string
+      distribution:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  msi-tests:
+    name: MSI Tests
+    runs-on: otel-windows-latest-8-cores
+    strategy:
+      matrix:
+        type: ${{ fromJSON(inputs.type) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: msi-packages
+
+      - name: Set required environment variables for MSI tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $alt_config_path = Resolve-Path .\distributions\$env:INPUTS_DISTRIBUTION\config.yaml
+          Test-Path $alt_config_path
+          $msi_path = Resolve-Path .\msi\*\*.msi
+          Test-Path $msi_path
+          "MSI_TEST_ALTERNATE_CONFIG_FILE=$alt_config_path" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MSI_TEST_COLLECTOR_PATH=$msi_path" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MSI_TEST_COLLECTOR_SERVICE_NAME=$env:INPUTS_DISTRIBUTION" | Out-File -FilePath $env:GITHUB_ENV -Append
+        env:
+          INPUTS_DISTRIBUTION: ${{ inputs.distribution }}
+
+      - name: Run the MSI tests
+        working-directory: tests/msi
+        run: |
+          go test -timeout 15m -v ./...

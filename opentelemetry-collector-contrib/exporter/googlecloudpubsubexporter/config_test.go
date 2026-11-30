@@ -34,18 +34,43 @@ func TestLoadConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sub.Unmarshal(cfg))
 
-	customConfig := factory.CreateDefaultConfig().(*Config)
+	expectedConfig := factory.CreateDefaultConfig().(*Config)
 
-	customConfig.ProjectID = "my-project"
-	customConfig.UserAgent = "opentelemetry-collector-contrib {{version}}"
-	customConfig.TimeoutSettings = exporterhelper.TimeoutSettings{
+	expectedConfig.ProjectID = "my-project"
+	expectedConfig.UserAgent = "opentelemetry-collector-contrib {{version}}"
+	expectedConfig.TimeoutSettings = exporterhelper.TimeoutConfig{
 		Timeout: 20 * time.Second,
 	}
-	customConfig.Topic = "projects/my-project/topics/otlp-topic"
-	customConfig.Compression = "gzip"
-	customConfig.Watermark.Behavior = "earliest"
-	customConfig.Watermark.AllowedDrift = time.Hour
-	assert.Equal(t, cfg, customConfig)
+	expectedConfig.Topic = "projects/my-project/topics/otlp-topic"
+	expectedConfig.Compression = "gzip"
+	expectedConfig.Watermark.Behavior = "earliest"
+	expectedConfig.Watermark.AllowedDrift = time.Hour
+	expectedConfig.Ordering.Enabled = true
+	expectedConfig.Ordering.FromResourceAttribute = "ordering_key"
+	expectedConfig.Ordering.RemoveResourceAttribute = true
+	assert.Equal(t, expectedConfig, cfg)
+
+	cfg = factory.CreateDefaultConfig()
+	sub, err = cm.Sub(component.NewIDWithName(metadata.Type, "sovereign").String())
+	require.NoError(t, err)
+	require.NoError(t, sub.Unmarshal(cfg))
+
+	sovereignConfig := factory.CreateDefaultConfig().(*Config)
+	sovereignConfig.ProjectID = "universe-prefix:my-sovereign-project"
+	sovereignConfig.Topic = "projects/universe-prefix:my-sovereign-project/topics/otlp-topic"
+	sovereignConfig.UniverseDomain = "apis.example.com"
+	assert.Equal(t, sovereignConfig, cfg)
+
+	cfg = factory.CreateDefaultConfig()
+	sub, err = cm.Sub(component.NewIDWithName(metadata.Type, "vanilla").String())
+	require.NoError(t, err)
+	require.NoError(t, sub.Unmarshal(cfg))
+
+	vanillaConfig := factory.CreateDefaultConfig().(*Config)
+	vanillaConfig.ProjectID = "my-vanilla-project"
+	vanillaConfig.Topic = "projects/my-vanilla-project/topics/otlp-topic"
+	vanillaConfig.UniverseDomain = "googleapis.com"
+	assert.Equal(t, vanillaConfig, cfg)
 }
 
 func TestTopicConfigValidation(t *testing.T) {
@@ -56,8 +81,27 @@ func TestTopicConfigValidation(t *testing.T) {
 	assert.Error(t, c.Validate())
 	c.Topic = "projects/my-project/subscriptions/my-subscription"
 	assert.Error(t, c.Validate())
+	c.Topic = "projects/my-project-/topics/my-topic"
+	assert.Error(t, c.Validate())
 	c.Topic = "projects/my-project/topics/my-topic"
 	assert.NoError(t, c.Validate())
+
+	// Scoped project
+	c.Topic = "projects/my-project:sub-project/topics/my-topic"
+	assert.NoError(t, c.Validate())
+	// Legacy Domain-scoped project
+	c.Topic = "projects/example.com:my-project/topics/my-topic"
+	assert.NoError(t, c.Validate())
+
+	// Invalid domain-scoped projects
+	c.Topic = "projects/:my-project/topics/my-topic"
+	assert.Error(t, c.Validate())
+	c.Topic = "projects/my-project:/topics/my-topic"
+	assert.Error(t, c.Validate())
+	c.Topic = "projects/.my-project/topics/my-topic"
+	assert.Error(t, c.Validate())
+	c.Topic = "projects/my-project./topics/my-topic"
+	assert.Error(t, c.Validate())
 }
 
 func TestCompressionConfigValidation(t *testing.T) {
@@ -99,4 +143,15 @@ func TestWatermarkDefaultMaxDriftValidation(t *testing.T) {
 	assert.Equal(t, time.Duration(0), c.Watermark.AllowedDrift)
 	assert.NoError(t, c.Validate())
 	assert.Equal(t, time.Duration(9223372036854775807), c.Watermark.AllowedDrift)
+}
+
+func TestOrderConfigValidation(t *testing.T) {
+	factory := NewFactory()
+	c := factory.CreateDefaultConfig().(*Config)
+	c.Topic = "projects/project/topics/my-topic"
+	assert.NoError(t, c.Validate())
+	c.Ordering.Enabled = true
+	assert.Error(t, c.Validate())
+	c.Ordering.FromResourceAttribute = "key"
+	assert.NoError(t, c.Validate())
 }

@@ -3,7 +3,6 @@
 package jsonarray
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -12,12 +11,13 @@ import (
 
 	commontestutil "github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/entry"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/testutil"
 )
 
 func newTestParser(t *testing.T) *Parser {
-	defer commontestutil.SetFeatureGateForTest(t, jsonArrayParserFeatureGate, true)()
+	defer commontestutil.SetFeatureGateForTest(t, metadata.LogsJSONParserArrayFeatureGate, true)()
 
 	cfg := NewConfigWithID("test")
 	set := componenttest.NewNopTelemetrySettings()
@@ -27,25 +27,23 @@ func newTestParser(t *testing.T) *Parser {
 }
 
 func TestParserBuildFailure(t *testing.T) {
-	defer commontestutil.SetFeatureGateForTest(t, jsonArrayParserFeatureGate, true)()
+	defer commontestutil.SetFeatureGateForTest(t, metadata.LogsJSONParserArrayFeatureGate, true)()
 
 	cfg := NewConfigWithID("test")
 	cfg.OnError = "invalid_on_error"
 	set := componenttest.NewNopTelemetrySettings()
 	_, err := cfg.Build(set)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "invalid `on_error` field")
+	require.ErrorContains(t, err, "invalid `on_error` field")
 }
 
 func TestParserInvalidType(t *testing.T) {
 	parser := newTestParser(t)
 	_, err := parser.parse([]int{})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "type '[]int' cannot be parsed as json array")
+	require.ErrorContains(t, err, "type '[]int' cannot be parsed as json array")
 }
 
 func TestParserByteFailureHeadersMismatch(t *testing.T) {
-	defer commontestutil.SetFeatureGateForTest(t, jsonArrayParserFeatureGate, true)()
+	defer commontestutil.SetFeatureGateForTest(t, metadata.LogsJSONParserArrayFeatureGate, true)()
 
 	cfg := NewConfigWithID("test")
 	cfg.Header = "name,sev,msg"
@@ -54,12 +52,11 @@ func TestParserByteFailureHeadersMismatch(t *testing.T) {
 	require.NoError(t, err)
 	parser := op.(*Parser)
 	_, err = parser.parse("[\"stanza\",\"INFO\",\"started agent\", 42, true]")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "wrong number of fields: expected 3, found 5")
+	require.ErrorContains(t, err, "wrong number of fields: expected 3, found 5")
 }
 
 func TestParserJarray(t *testing.T) {
-	defer commontestutil.SetFeatureGateForTest(t, jsonArrayParserFeatureGate, true)()
+	defer commontestutil.SetFeatureGateForTest(t, metadata.LogsJSONParserArrayFeatureGate, true)()
 
 	cases := []struct {
 		name             string
@@ -266,7 +263,7 @@ func TestParserJarray(t *testing.T) {
 			for i := range tc.inputEntries {
 				inputEntry := tc.inputEntries[i]
 				inputEntry.ObservedTimestamp = ots
-				err = op.Process(context.Background(), &inputEntry)
+				err = op.Process(t.Context(), &inputEntry)
 				if tc.expectProcessErr {
 					require.Error(t, err)
 					return
@@ -282,7 +279,7 @@ func TestParserJarray(t *testing.T) {
 }
 
 func TestParserJarrayMultiline(t *testing.T) {
-	defer commontestutil.SetFeatureGateForTest(t, jsonArrayParserFeatureGate, true)()
+	defer commontestutil.SetFeatureGateForTest(t, metadata.LogsJSONParserArrayFeatureGate, true)()
 
 	cases := []struct {
 		name     string
@@ -382,7 +379,7 @@ dd","eeee"]`,
 
 			entry := entry.New()
 			entry.Body = tc.input
-			err = op.Process(context.Background(), entry)
+			err = op.Process(t.Context(), entry)
 			require.NoError(t, err)
 			fake.ExpectBody(t, tc.expected)
 			fake.ExpectNoEntry(t, 100*time.Millisecond)
@@ -391,7 +388,7 @@ dd","eeee"]`,
 }
 
 func TestBuildParserJarray(t *testing.T) {
-	defer commontestutil.SetFeatureGateForTest(t, jsonArrayParserFeatureGate, true)()
+	defer commontestutil.SetFeatureGateForTest(t, metadata.LogsJSONParserArrayFeatureGate, true)()
 
 	newBasicParser := func() *Config {
 		cfg := NewConfigWithID("test")

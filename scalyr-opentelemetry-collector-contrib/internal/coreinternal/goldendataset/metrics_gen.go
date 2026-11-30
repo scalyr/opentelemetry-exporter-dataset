@@ -176,7 +176,7 @@ func populateDoubleHistogram(cfg MetricsCfg, dh pmetric.Histogram) {
 }
 
 func setDoubleHistogramBounds(hdp pmetric.HistogramDataPoint, bounds ...float64) {
-	counts := make([]uint64, len(bounds))
+	counts := make([]uint64, len(bounds)+1)
 	hdp.BucketCounts().FromRaw(counts)
 	hdp.ExplicitBounds().FromRaw(bounds)
 }
@@ -184,7 +184,12 @@ func setDoubleHistogramBounds(hdp pmetric.HistogramDataPoint, bounds ...float64)
 func addDoubleHistogramVal(hdp pmetric.HistogramDataPoint, val float64) {
 	hdp.SetCount(hdp.Count() + 1)
 	hdp.SetSum(hdp.Sum() + val)
-	// TODO: HasSum, Min, HasMin, Max, HasMax are not covered in tests.
+	if !hdp.HasMin() || val < hdp.Min() {
+		hdp.SetMin(val)
+	}
+	if !hdp.HasMax() || val > hdp.Max() {
+		hdp.SetMax(val)
+	}
 	buckets := hdp.BucketCounts()
 	bounds := hdp.ExplicitBounds()
 	for i := 0; i < bounds.Len(); i++ {
@@ -204,7 +209,7 @@ func populatePtAttributes(cfg MetricsCfg, lm pcommon.Map) {
 	}
 }
 
-func getTimestamp(startTime uint64, stepSize uint64, i int) pcommon.Timestamp {
+func getTimestamp(startTime, stepSize uint64, i int) pcommon.Timestamp {
 	return pcommon.Timestamp(startTime + (stepSize * uint64(i+1)))
 }
 

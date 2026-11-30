@@ -4,32 +4,27 @@
 package container // import "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator/parser/container"
 
 import (
+	"errors"
 	"fmt"
-	"sync"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/featuregate"
-	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/entry"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/errors"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/fileconsumer/attrs"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator/helper"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator/transformer/recombine"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/stanzaerrors"
 )
 
 const (
-	operatorType                       = "container"
-	recombineSourceIdentifier          = "log.file.path"
-	recombineIsLastEntry               = "attributes.logtag == 'F'"
-	removeOriginalTimeFieldFeatureFlag = "filelog.container.removeOriginalTimeField"
-)
-
-var removeOriginalTimeField = featuregate.GlobalRegistry().MustRegister(
-	removeOriginalTimeFieldFeatureFlag,
-	featuregate.StageAlpha,
-	featuregate.WithRegisterDescription("When enabled, deletes the original `time` field from the Log Attributes. Time is parsed to Timestamp field, which should be used instead."),
-	featuregate.WithRegisterReferenceURL("https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/33389"),
+	operatorType              = "container"
+	recombineSourceIdentifier = attrs.LogFilePath
+	recombineIsLastEntry      = "attributes.logtag == 'F'"
+	defaultMaxLogSize         = 1024 * 1024
+	defaultPathCacheSize      = 1024
 )
 
 func init() {
@@ -47,7 +42,7 @@ func NewConfigWithID(operatorID string) *Config {
 		ParserConfig:            helper.NewParserConfig(operatorID, operatorType),
 		Format:                  "",
 		AddMetadataFromFilePath: true,
-		MaxLogSize:              0,
+		MaxLogSize:              defaultMaxLogSize,
 	}
 }
 
@@ -67,19 +62,11 @@ func (c Config) Build(set component.TelemetrySettings) (operator.Operator, error
 		return nil, err
 	}
 
-	cLogEmitter := helper.NewLogEmitter(set)
-	recombineParser, err := createRecombine(set, c, cLogEmitter)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create internal recombine config: %w", err)
-	}
-
-	wg := sync.WaitGroup{}
-
 	if c.Format != "" {
 		switch c.Format {
 		case dockerFormat, crioFormat, containerdFormat:
 		default:
-			return &Parser{}, errors.NewError(
+			return &Parser{}, stanzaerrors.NewError(
 				"operator config has an invalid `format` field.",
 				"ensure that the `format` field is set to one of `docker`, `crio`, `containerd`.",
 				"format", c.OnError,
@@ -87,22 +74,27 @@ func (c Config) Build(set component.TelemetrySettings) (operator.Operator, error
 		}
 	}
 
-	if !removeOriginalTimeField.IsEnabled() {
-		// https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/33389
-		set.Logger.Info("`time` log record attribute will be removed in a future release. Switch now using the feature gate.",
-			zap.String("attribute", "time"),
-			zap.String("feature gate", removeOriginalTimeFieldFeatureFlag),
-		)
-	}
-
 	p := &Parser{
 		ParserOperator:          parserOperator,
-		recombineParser:         recombineParser,
 		format:                  c.Format,
 		addMetadataFromFilepath: c.AddMetadataFromFilePath,
-		criLogEmitter:           cLogEmitter,
-		criConsumers:            &wg,
+		cache:                   newCacheOrNil(defaultPathCacheSize, c.AddMetadataFromFilePath),
 	}
+	var cLogEmitter helper.LogEmitter
+	if metadata.StanzaSynchronousLogEmitterFeatureGate.IsEnabled() {
+		cLogEmitter = helper.NewSynchronousLogEmitter(set, p.consumeEntries)
+	} else {
+		cLogEmitter = helper.NewBatchingLogEmitter(set, p.consumeEntries)
+	}
+
+	p.criLogEmitter = cLogEmitter
+	recombineParser, err := createRecombine(set, c, cLogEmitter)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create internal recombine config: %w", err)
+	}
+
+	p.recombineParser = recombineParser
+
 	return p, nil
 }
 
@@ -112,10 +104,10 @@ func (c Config) Build(set component.TelemetrySettings) (operator.Operator, error
 //	combine_field: body
 //	combine_with: ""
 //	is_last_entry: attributes.logtag == 'F'
-//	max_log_size: 102400
+//	max_log_size: 1048576 (1MiB)
 //	source_identifier: attributes["log.file.path"]
 //	type: recombine
-func createRecombine(set component.TelemetrySettings, c Config, cLogEmitter *helper.LogEmitter) (operator.Operator, error) {
+func createRecombine(set component.TelemetrySettings, c Config, cLogEmitter helper.LogEmitter) (operator.Operator, error) {
 	recombineParserCfg := createRecombineConfig(c)
 	recombineParser, err := recombineParserCfg.Build(set)
 	if err != nil {
@@ -123,9 +115,9 @@ func createRecombine(set component.TelemetrySettings, c Config, cLogEmitter *hel
 	}
 
 	// set the LogEmmiter as the output of the recombine parser
-	recombineParser.SetOutputIDs([]string{cLogEmitter.OperatorID})
+	recombineParser.SetOutputIDs([]string{cLogEmitter.ID()})
 	if err := recombineParser.SetOutputs([]operator.Operator{cLogEmitter}); err != nil {
-		return nil, fmt.Errorf("failed to set outputs of internal recombine")
+		return nil, errors.New("failed to set outputs of internal recombine")
 	}
 
 	return recombineParser, nil
@@ -138,5 +130,23 @@ func createRecombineConfig(c Config) *recombine.Config {
 	recombineParserCfg.CombineWith = ""
 	recombineParserCfg.SourceIdentifier = entry.NewAttributeField(recombineSourceIdentifier)
 	recombineParserCfg.MaxLogSize = c.MaxLogSize
+	// Set batch sizes to 0 (unlimited) - rely on max_log_size for protection
+	recombineParserCfg.MaxBatchSize = 0
+	recombineParserCfg.MaxUnmatchedBatchSize = 0
+
 	return recombineParserCfg
+}
+
+// creates cache with given size or returns nil depending on the boolean argument
+func newCacheOrNil(size int, shouldCreate bool) *lru.Cache[string, map[string]any] {
+	if !shouldCreate {
+		return nil
+	}
+
+	if size <= 0 {
+		size = defaultPathCacheSize
+	}
+	// lru will only return error when the size is less than 0
+	cache, _ := lru.New[string, map[string]any](size)
+	return cache
 }

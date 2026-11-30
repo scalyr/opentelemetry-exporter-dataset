@@ -23,9 +23,7 @@ type batcher struct {
 	log    *zap.Logger
 }
 
-var (
-	_ Batcher = (*batcher)(nil)
-)
+var _ Batcher = (*batcher)(nil)
 
 var (
 	permanentErrResourceNotFound = new(*types.ResourceNotFoundException)
@@ -47,12 +45,11 @@ func NewBatcher(kinesisAPI Kinesis, stream string, opts ...BatcherOptions) (Batc
 }
 
 func (b *batcher) Put(ctx context.Context, bt *batch.Batch) error {
-	for _, records := range bt.Chunk() {
+	for records := range bt.Chunk() {
 		out, err := b.client.PutRecords(ctx, &kinesis.PutRecordsInput{
 			StreamName: b.stream,
 			Records:    records,
 		})
-
 		if err != nil {
 			if errors.As(err, permanentErrResourceNotFound) || errors.As(err, permanentErrInvalidArgument) {
 				err = consumererror.NewPermanent(err)

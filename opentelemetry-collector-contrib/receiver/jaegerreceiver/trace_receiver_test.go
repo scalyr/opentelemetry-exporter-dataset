@@ -13,13 +13,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/apache/thrift/lib/go/thrift"
-	"github.com/jaegertracing/jaeger/model"
-	"github.com/jaegertracing/jaeger/proto-gen/api_v2"
-	jaegerthrift "github.com/jaegertracing/jaeger/thrift-gen/jaeger"
+	"github.com/jaegertracing/jaeger-idl/model/v1"
+	"github.com/jaegertracing/jaeger-idl/proto-gen/api_v2"
+	jaegerthrift "github.com/jaegertracing/jaeger-idl/thrift-gen/jaeger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
@@ -27,25 +28,26 @@ import (
 	"go.opentelemetry.io/collector/config/configgrpc"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/confignet"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/receiver/receivertest"
-	conventions "go.opentelemetry.io/collector/semconv/v1.6.1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/jaeger"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/jaegerreceiver/internal/metadata"
 )
 
 var jaegerReceiver = component.MustNewIDWithName("jaeger", "receiver_test")
 
 func TestTraceSource(t *testing.T) {
-	set := receivertest.NewNopSettings()
-	jr, err := newJaegerReceiver(jaegerReceiver, &configuration{}, nil, set)
+	set := receivertest.NewNopSettings(metadata.Type)
+	jr, err := newJaegerReceiver(jaegerReceiver, Protocols{}, nil, set)
 	require.NoError(t, err)
 	require.NotNil(t, jr)
 }
@@ -55,7 +57,7 @@ func jaegerBatchToHTTPBody(b *jaegerthrift.Batch) (*http.Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := httptest.NewRequest("POST", "/api/traces", bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, "/api/traces", bytes.NewReader(body))
 	r.Header.Add("content-type", "application/x-thrift")
 	return r, nil
 }
@@ -74,29 +76,76 @@ func TestThriftHTTPBodyDecode(t *testing.T) {
 	assert.Equal(t, batch, gotBatch)
 }
 
+// TestThriftHTTPBodyDecodeMemoryAmplification reproduces the payload from
+// https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/49218:
+// a tiny Thrift payload that declares a Spans list with a huge element count so
+// the decoder would pre-allocate a large slice (CWE-789). The decoder must
+// reject it instead of allocating based on the wire-declared size.
+func TestThriftHTTPBodyDecodeMemoryAmplification(t *testing.T) {
+	// Minimal Batch: Process.serviceName="x", then a Spans list declaring
+	// 33,554,432 struct elements while carrying no element data at all.
+	var payload bytes.Buffer
+	payload.Write([]byte{0x0c, 0x00, 0x01}) // field: STRUCT (12), id 1 (Process)
+	payload.Write([]byte{0x0b, 0x00, 0x01}) // field: STRING (11), id 1 (serviceName)
+	payload.Write(binary.BigEndian.AppendUint32(nil, 1))
+	payload.WriteByte('x')                                        // serviceName value "x"
+	payload.WriteByte(0x00)                                       // Process struct stop
+	payload.Write([]byte{0x0f, 0x00, 0x02})                       // field: LIST (15), id 2 (Spans)
+	payload.WriteByte(0x0c)                                       // list element type: STRUCT (12)
+	payload.Write(binary.BigEndian.AppendUint32(nil, 0x02000000)) // list size: 33,554,432
+
+	r := httptest.NewRequest(http.MethodPost, "/api/traces", bytes.NewReader(payload.Bytes()))
+	r.Header.Add("content-type", "application/x-thrift")
+
+	jr := jReceiver{}
+
+	// The declared list would pre-allocate 33,554,432 *Span pointers (~256MB) if
+	// the wire-declared size were trusted. Measure the bytes allocated across the
+	// decode and assert the decoder never allocated anywhere near that.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	gotBatch, hErr := jr.decodeThriftHTTPBody(r)
+	runtime.ReadMemStats(&after)
+
+	require.NotNil(t, hErr, "malicious payload must be rejected")
+	assert.Nil(t, gotBatch)
+	assert.Equal(t, http.StatusBadRequest, hErr.statusCode)
+
+	const allocLimit = 10 * 1024 * 1024 // 10MB, far below the ~256MB pre-allocation
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(allocLimit),
+		"decoder allocated based on the wire-declared container size")
+}
+
 func TestReception(t *testing.T) {
 	addr := testutil.GetAvailableLocalAddress(t)
 	// 1. Create the Jaeger receiver aka "server"
-	config := &configuration{
-		HTTPServerConfig: confighttp.ServerConfig{
-			Endpoint: addr,
-		},
+	thriftHTTPServerConfig := confighttp.NewDefaultServerConfig()
+	thriftHTTPServerConfig.NetAddr = confignet.AddrConfig{
+		Endpoint:  addr,
+		Transport: confignet.TransportTypeTCP,
+	}
+	config := Protocols{
+		ThriftHTTP: configoptional.Some(thriftHTTPServerConfig),
 	}
 	sink := new(consumertest.TracesSink)
 
-	set := receivertest.NewNopSettings()
+	set := receivertest.NewNopSettings(metadata.Type)
 	jr, err := newJaegerReceiver(jaegerReceiver, config, sink, set)
 	require.NoError(t, err)
 
-	require.NoError(t, jr.Start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, jr.Shutdown(context.Background())) })
+	require.NoError(t, jr.Start(t.Context(), componenttest.NewNopHost()))
+	defer func() {
+		// Not using t.Cleanup because this is a graceful shutdown of an HTTP server
+		// and the context shouldn't be already cancelled during a graceful shutdown
+		// if the server still can have any live connections. See issue #42072.
+		require.NoError(t, jr.Shutdown(t.Context()))
+	}()
 
 	// 2. Then send spans to the Jaeger receiver.
 	_, port, _ := net.SplitHostPort(addr)
 	collectorAddr := fmt.Sprintf("http://localhost:%s/api/traces", port)
 	td := generateTraceData()
-	batches, err := jaeger.ProtoFromTraces(td)
-	require.NoError(t, err)
+	batches := jaeger.ProtoFromTraces(td)
 	for _, batch := range batches {
 		require.NoError(t, sendToCollector(collectorAddr, modelToThrift(batch)))
 	}
@@ -104,23 +153,23 @@ func TestReception(t *testing.T) {
 	assert.NoError(t, err, "should not have failed to create the Jaeger OpenCensus exporter")
 
 	gotTraces := sink.AllTraces()
-	assert.Equal(t, 1, len(gotTraces))
+	assert.Len(t, gotTraces, 1)
 
-	assert.EqualValues(t, td, gotTraces[0])
+	assert.Equal(t, td, gotTraces[0])
 }
 
 func TestPortsNotOpen(t *testing.T) {
 	// an empty config should result in no open ports
-	config := &configuration{}
+	config := Protocols{}
 
 	sink := new(consumertest.TracesSink)
 
-	set := receivertest.NewNopSettings()
+	set := receivertest.NewNopSettings(metadata.Type)
 	jr, err := newJaegerReceiver(jaegerReceiver, config, sink, set)
 	require.NoError(t, err)
 
-	require.NoError(t, jr.Start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, jr.Shutdown(context.Background())) })
+	require.NoError(t, jr.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, jr.Shutdown(t.Context())) })
 
 	// there is a race condition here that we're ignoring.
 	//  this test may occasionally pass incorrectly, but it will not fail incorrectly
@@ -140,24 +189,24 @@ func TestPortsNotOpen(t *testing.T) {
 
 func TestGRPCReception(t *testing.T) {
 	// prepare
-	config := &configuration{
-		GRPCServerConfig: configgrpc.ServerConfig{
+	config := Protocols{
+		GRPC: configoptional.Some(configgrpc.ServerConfig{
 			NetAddr: confignet.AddrConfig{
 				Endpoint:  testutil.GetAvailableLocalAddress(t),
 				Transport: confignet.TransportTypeTCP,
 			},
-		},
+		}),
 	}
 	sink := new(consumertest.TracesSink)
 
-	set := receivertest.NewNopSettings()
+	set := receivertest.NewNopSettings(metadata.Type)
 	jr, err := newJaegerReceiver(jaegerReceiver, config, sink, set)
 	require.NoError(t, err)
 
-	require.NoError(t, jr.Start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, jr.Shutdown(context.Background())) })
+	require.NoError(t, jr.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, jr.Shutdown(t.Context())) })
 
-	conn, err := grpc.NewClient(config.GRPCServerConfig.NetAddr.Endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(config.GRPC.Get().NetAddr.Endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -171,24 +220,24 @@ func TestGRPCReception(t *testing.T) {
 
 	// test
 	req := grpcFixture(t, now, d10min, d2sec)
-	resp, err := cl.PostSpans(context.Background(), req, grpc.WaitForReady(true))
+	resp, err := cl.PostSpans(t.Context(), req, grpc.WaitForReady(true))
 
 	// verify
 	assert.NoError(t, err, "should not have failed to post spans")
 	assert.NotNil(t, resp, "response should not have been nil")
 
 	gotTraces := sink.AllTraces()
-	assert.Equal(t, 1, len(gotTraces))
+	assert.Len(t, gotTraces, 1)
 	want := expectedTraceData(now, nowPlus10min, nowPlus10min2sec)
 
 	assert.Len(t, req.Batch.Spans, want.SpanCount(), "got a conflicting amount of spans")
 
-	assert.EqualValues(t, want, gotTraces[0])
+	assert.Equal(t, want, gotTraces[0])
 }
 
 func TestGRPCReceptionWithTLS(t *testing.T) {
 	// prepare
-	tlsCreds := &configtls.ServerConfig{
+	tlsCreds := configtls.ServerConfig{
 		Config: configtls.Config{
 			CertFile: filepath.Join("testdata", "server.crt"),
 			KeyFile:  filepath.Join("testdata", "server.key"),
@@ -200,20 +249,20 @@ func TestGRPCReceptionWithTLS(t *testing.T) {
 			Endpoint:  testutil.GetAvailableLocalAddress(t),
 			Transport: confignet.TransportTypeTCP,
 		},
-		TLSSetting: tlsCreds,
+		TLS: configoptional.Some(tlsCreds),
 	}
 
-	config := &configuration{
-		GRPCServerConfig: grpcServerSettings,
+	config := Protocols{
+		GRPC: configoptional.Some(grpcServerSettings),
 	}
 	sink := new(consumertest.TracesSink)
 
-	set := receivertest.NewNopSettings()
+	set := receivertest.NewNopSettings(metadata.Type)
 	jr, err := newJaegerReceiver(jaegerReceiver, config, sink, set)
 	require.NoError(t, err)
 
-	require.NoError(t, jr.Start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, jr.Shutdown(context.Background())) })
+	require.NoError(t, jr.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, jr.Shutdown(t.Context())) })
 
 	creds, err := credentials.NewClientTLSFromFile(filepath.Join("testdata", "server.crt"), "localhost")
 	require.NoError(t, err)
@@ -231,29 +280,30 @@ func TestGRPCReceptionWithTLS(t *testing.T) {
 
 	// test
 	req := grpcFixture(t, now, d10min, d2sec)
-	resp, err := cl.PostSpans(context.Background(), req, grpc.WaitForReady(true))
+	resp, err := cl.PostSpans(t.Context(), req, grpc.WaitForReady(true))
 
 	// verify
 	assert.NoError(t, err, "should not have failed to post spans")
 	assert.NotNil(t, resp, "response should not have been nil")
 
 	gotTraces := sink.AllTraces()
-	assert.Equal(t, 1, len(gotTraces))
+	assert.Len(t, gotTraces, 1)
 	want := expectedTraceData(now, nowPlus10min, nowPlus10min2sec)
 
 	assert.Len(t, req.Batch.Spans, want.SpanCount(), "got a conflicting amount of spans")
-	assert.EqualValues(t, want, gotTraces[0])
+	assert.Equal(t, want, gotTraces[0])
 }
 
 func expectedTraceData(t1, t2, t3 time.Time) ptrace.Traces {
 	traceID := pcommon.TraceID(
-		[16]byte{0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF, 0x80})
+		[16]byte{0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF, 0x80},
+	)
 	parentSpanID := pcommon.SpanID([8]byte{0x1F, 0x1E, 0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18})
 	childSpanID := pcommon.SpanID([8]byte{0xAF, 0xAE, 0xAD, 0xAC, 0xAB, 0xAA, 0xA9, 0xA8})
 
 	traces := ptrace.NewTraces()
 	rs := traces.ResourceSpans().AppendEmpty()
-	rs.Resource().Attributes().PutStr(conventions.AttributeServiceName, "issaTest")
+	rs.Resource().Attributes().PutStr("service.name", "issaTest")
 	rs.Resource().Attributes().PutBool("bool", true)
 	rs.Resource().Attributes().PutStr("string", "yes")
 	rs.Resource().Attributes().PutInt("int64", 10000000)
@@ -306,8 +356,8 @@ func grpcFixture(t *testing.T, t1 time.Time, d1, d2 time.Duration) *api_v2.PostS
 					StartTime:     t1,
 					Duration:      d1,
 					Tags: []model.KeyValue{
-						model.String(conventions.OtelStatusDescription, "Stale indices"),
-						model.Int64(conventions.OtelStatusCode, int64(ptrace.StatusCodeError)),
+						model.String("otel.status_description", "Stale indices"),
+						model.Int64("otel.status_code", int64(ptrace.StatusCodeError)),
 						model.Bool("error", true),
 					},
 					References: []model.SpanRef{
@@ -325,8 +375,8 @@ func grpcFixture(t *testing.T, t1 time.Time, d1, d2 time.Duration) *api_v2.PostS
 					StartTime:     t1.Add(d1),
 					Duration:      d2,
 					Tags: []model.KeyValue{
-						model.String(conventions.OtelStatusDescription, "Frontend crash"),
-						model.Int64(conventions.OtelStatusCode, int64(ptrace.StatusCodeError)),
+						model.String("otel.status_description", "Frontend crash"),
+						model.Int64("otel.status_code", int64(ptrace.StatusCodeError)),
 						model.Bool("error", true),
 					},
 				},
@@ -336,28 +386,28 @@ func grpcFixture(t *testing.T, t1 time.Time, d1, d2 time.Duration) *api_v2.PostS
 }
 
 func TestSampling(t *testing.T) {
-	config := &configuration{
-		GRPCServerConfig: configgrpc.ServerConfig{NetAddr: confignet.AddrConfig{
+	config := Protocols{
+		GRPC: configoptional.Some(configgrpc.ServerConfig{NetAddr: confignet.AddrConfig{
 			Endpoint:  testutil.GetAvailableLocalAddress(t),
 			Transport: confignet.TransportTypeTCP,
-		}},
+		}}),
 	}
 	sink := new(consumertest.TracesSink)
 
-	set := receivertest.NewNopSettings()
+	set := receivertest.NewNopSettings(metadata.Type)
 	jr, err := newJaegerReceiver(jaegerReceiver, config, sink, set)
 	require.NoError(t, err)
 
-	require.NoError(t, jr.Start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, jr.Shutdown(context.Background())) })
+	require.NoError(t, jr.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, jr.Shutdown(t.Context())) })
 
-	conn, err := grpc.NewClient(config.GRPCServerConfig.NetAddr.Endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(config.GRPC.Get().NetAddr.Endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	assert.NoError(t, err)
 	defer conn.Close()
 
 	cl := api_v2.NewSamplingManagerClient(conn)
 
-	resp, err := cl.GetSamplingStrategy(context.Background(), &api_v2.SamplingStrategyParameters{
+	resp, err := cl.GetSamplingStrategy(t.Context(), &api_v2.SamplingStrategyParameters{
 		ServiceName: "foo",
 	})
 	assert.Error(t, err, "expect: unknown service jaeger.api_v2.SamplingManager")
@@ -378,7 +428,7 @@ func TestConsumeThriftTrace(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		numSpans, err := consumeTraces(context.Background(), test.batch, consumertest.NewNop())
+		numSpans, err := consumeTraces(t.Context(), test.batch, consumertest.NewNop())
 		require.NoError(t, err)
 		assert.Equal(t, test.numSpans, numSpans)
 	}
@@ -389,7 +439,7 @@ func sendToCollector(endpoint string, batch *jaegerthrift.Batch) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest("POST", endpoint, bytes.NewBuffer(buf))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(buf))
 	if err != nil {
 		return err
 	}

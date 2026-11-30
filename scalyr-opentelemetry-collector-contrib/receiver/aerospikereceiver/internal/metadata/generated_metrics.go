@@ -4,17 +4,35 @@ package metadata
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/filter"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/strmatch"
 )
 
-// AttributeConnectionOp specifies the a value connection_op attribute.
+const (
+	AggregationStrategySum = "sum"
+	AggregationStrategyAvg = "avg"
+	AggregationStrategyMin = "min"
+	AggregationStrategyMax = "max"
+)
+
+// dataPointKey hashes dp's attributes and timestamps for O(1) dedup lookup.
+func dataPointKey(dp pmetric.NumberDataPoint) uint64 {
+	return xhash.Hash64(
+		xhash.WithMap(dp.Attributes()),
+		xhash.WithUint64(uint64(dp.StartTimestamp())),
+		xhash.WithUint64(uint64(dp.Timestamp())),
+	)
+}
+
+// AttributeConnectionOp specifies the value connection_op attribute.
 type AttributeConnectionOp int
 
 const (
@@ -40,7 +58,7 @@ var MapAttributeConnectionOp = map[string]AttributeConnectionOp{
 	"open":  AttributeConnectionOpOpen,
 }
 
-// AttributeConnectionType specifies the a value connection_type attribute.
+// AttributeConnectionType specifies the value connection_type attribute.
 type AttributeConnectionType int
 
 const (
@@ -70,7 +88,7 @@ var MapAttributeConnectionType = map[string]AttributeConnectionType{
 	"heartbeat": AttributeConnectionTypeHeartbeat,
 }
 
-// AttributeIndexType specifies the a value index_type attribute.
+// AttributeIndexType specifies the value index_type attribute.
 type AttributeIndexType int
 
 const (
@@ -96,7 +114,7 @@ var MapAttributeIndexType = map[string]AttributeIndexType{
 	"secondary": AttributeIndexTypeSecondary,
 }
 
-// AttributeNamespaceComponent specifies the a value namespace_component attribute.
+// AttributeNamespaceComponent specifies the value namespace_component attribute.
 type AttributeNamespaceComponent int
 
 const (
@@ -130,7 +148,7 @@ var MapAttributeNamespaceComponent = map[string]AttributeNamespaceComponent{
 	"secondary_index": AttributeNamespaceComponentSecondaryIndex,
 }
 
-// AttributeQueryResult specifies the a value query_result attribute.
+// AttributeQueryResult specifies the value query_result attribute.
 type AttributeQueryResult int
 
 const (
@@ -164,7 +182,7 @@ var MapAttributeQueryResult = map[string]AttributeQueryResult{
 	"timeout":  AttributeQueryResultTimeout,
 }
 
-// AttributeQueryType specifies the a value query_type attribute.
+// AttributeQueryType specifies the value query_type attribute.
 type AttributeQueryType int
 
 const (
@@ -210,7 +228,7 @@ var MapAttributeQueryType = map[string]AttributeQueryType{
 	"udf_background": AttributeQueryTypeUdfBackground,
 }
 
-// AttributeScanResult specifies the a value scan_result attribute.
+// AttributeScanResult specifies the value scan_result attribute.
 type AttributeScanResult int
 
 const (
@@ -240,7 +258,7 @@ var MapAttributeScanResult = map[string]AttributeScanResult{
 	"error":    AttributeScanResultError,
 }
 
-// AttributeScanType specifies the a value scan_type attribute.
+// AttributeScanType specifies the value scan_type attribute.
 type AttributeScanType int
 
 const (
@@ -274,7 +292,7 @@ var MapAttributeScanType = map[string]AttributeScanType{
 	"udf_background": AttributeScanTypeUdfBackground,
 }
 
-// AttributeTransactionResult specifies the a value transaction_result attribute.
+// AttributeTransactionResult specifies the value transaction_result attribute.
 type AttributeTransactionResult int
 
 const (
@@ -312,7 +330,7 @@ var MapAttributeTransactionResult = map[string]AttributeTransactionResult{
 	"timeout":      AttributeTransactionResultTimeout,
 }
 
-// AttributeTransactionType specifies the a value transaction_type attribute.
+// AttributeTransactionType specifies the value transaction_type attribute.
 type AttributeTransactionType int
 
 const (
@@ -346,10 +364,83 @@ var MapAttributeTransactionType = map[string]AttributeTransactionType{
 	"write":  AttributeTransactionTypeWrite,
 }
 
+var MetricsInfo = metricsInfo{
+	AerospikeNamespaceDiskAvailable: metricInfo{
+		Name: "aerospike.namespace.disk.available",
+	},
+	AerospikeNamespaceGeojsonRegionQueryCells: metricInfo{
+		Name: "aerospike.namespace.geojson.region_query_cells",
+	},
+	AerospikeNamespaceGeojsonRegionQueryFalsePositive: metricInfo{
+		Name: "aerospike.namespace.geojson.region_query_false_positive",
+	},
+	AerospikeNamespaceGeojsonRegionQueryPoints: metricInfo{
+		Name: "aerospike.namespace.geojson.region_query_points",
+	},
+	AerospikeNamespaceGeojsonRegionQueryRequests: metricInfo{
+		Name: "aerospike.namespace.geojson.region_query_requests",
+	},
+	AerospikeNamespaceMemoryFree: metricInfo{
+		Name: "aerospike.namespace.memory.free",
+	},
+	AerospikeNamespaceMemoryUsage: metricInfo{
+		Name:       "aerospike.namespace.memory.usage",
+		Attributes: []string{"namespace_component"},
+	},
+	AerospikeNamespaceQueryCount: metricInfo{
+		Name:       "aerospike.namespace.query.count",
+		Attributes: []string{"query_type", "index_type", "query_result"},
+	},
+	AerospikeNamespaceScanCount: metricInfo{
+		Name:       "aerospike.namespace.scan.count",
+		Attributes: []string{"scan_type", "scan_result"},
+	},
+	AerospikeNamespaceTransactionCount: metricInfo{
+		Name:       "aerospike.namespace.transaction.count",
+		Attributes: []string{"transaction_type", "transaction_result"},
+	},
+	AerospikeNodeConnectionCount: metricInfo{
+		Name:       "aerospike.node.connection.count",
+		Attributes: []string{"connection_type", "connection_op"},
+	},
+	AerospikeNodeConnectionOpen: metricInfo{
+		Name:       "aerospike.node.connection.open",
+		Attributes: []string{"connection_type"},
+	},
+	AerospikeNodeMemoryFree: metricInfo{
+		Name: "aerospike.node.memory.free",
+	},
+	AerospikeNodeQueryTracked: metricInfo{
+		Name: "aerospike.node.query.tracked",
+	},
+}
+
+type metricsInfo struct {
+	AerospikeNamespaceDiskAvailable                   metricInfo
+	AerospikeNamespaceGeojsonRegionQueryCells         metricInfo
+	AerospikeNamespaceGeojsonRegionQueryFalsePositive metricInfo
+	AerospikeNamespaceGeojsonRegionQueryPoints        metricInfo
+	AerospikeNamespaceGeojsonRegionQueryRequests      metricInfo
+	AerospikeNamespaceMemoryFree                      metricInfo
+	AerospikeNamespaceMemoryUsage                     metricInfo
+	AerospikeNamespaceQueryCount                      metricInfo
+	AerospikeNamespaceScanCount                       metricInfo
+	AerospikeNamespaceTransactionCount                metricInfo
+	AerospikeNodeConnectionCount                      metricInfo
+	AerospikeNodeConnectionOpen                       metricInfo
+	AerospikeNodeMemoryFree                           metricInfo
+	AerospikeNodeQueryTracked                         metricInfo
+}
+
+type metricInfo struct {
+	Name       string
+	Attributes []string
+}
+
 type metricAerospikeNamespaceDiskAvailable struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                              // data buffer for generated metric.
+	config   AerospikeNamespaceDiskAvailableMetricConfig // metric config provided by user.
+	capacity int                                         // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.namespace.disk.available metric with initial data.
@@ -386,8 +477,9 @@ func (m *metricAerospikeNamespaceDiskAvailable) emit(metrics pmetric.MetricSlice
 	}
 }
 
-func newMetricAerospikeNamespaceDiskAvailable(cfg MetricConfig) metricAerospikeNamespaceDiskAvailable {
+func newMetricAerospikeNamespaceDiskAvailable(cfg AerospikeNamespaceDiskAvailableMetricConfig) metricAerospikeNamespaceDiskAvailable {
 	m := metricAerospikeNamespaceDiskAvailable{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -396,9 +488,9 @@ func newMetricAerospikeNamespaceDiskAvailable(cfg MetricConfig) metricAerospikeN
 }
 
 type metricAerospikeNamespaceGeojsonRegionQueryCells struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                        // data buffer for generated metric.
+	config   AerospikeNamespaceGeojsonRegionQueryCellsMetricConfig // metric config provided by user.
+	capacity int                                                   // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.namespace.geojson.region_query_cells metric with initial data.
@@ -437,8 +529,9 @@ func (m *metricAerospikeNamespaceGeojsonRegionQueryCells) emit(metrics pmetric.M
 	}
 }
 
-func newMetricAerospikeNamespaceGeojsonRegionQueryCells(cfg MetricConfig) metricAerospikeNamespaceGeojsonRegionQueryCells {
+func newMetricAerospikeNamespaceGeojsonRegionQueryCells(cfg AerospikeNamespaceGeojsonRegionQueryCellsMetricConfig) metricAerospikeNamespaceGeojsonRegionQueryCells {
 	m := metricAerospikeNamespaceGeojsonRegionQueryCells{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -447,9 +540,9 @@ func newMetricAerospikeNamespaceGeojsonRegionQueryCells(cfg MetricConfig) metric
 }
 
 type metricAerospikeNamespaceGeojsonRegionQueryFalsePositive struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                                // data buffer for generated metric.
+	config   AerospikeNamespaceGeojsonRegionQueryFalsePositiveMetricConfig // metric config provided by user.
+	capacity int                                                           // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.namespace.geojson.region_query_false_positive metric with initial data.
@@ -488,8 +581,9 @@ func (m *metricAerospikeNamespaceGeojsonRegionQueryFalsePositive) emit(metrics p
 	}
 }
 
-func newMetricAerospikeNamespaceGeojsonRegionQueryFalsePositive(cfg MetricConfig) metricAerospikeNamespaceGeojsonRegionQueryFalsePositive {
+func newMetricAerospikeNamespaceGeojsonRegionQueryFalsePositive(cfg AerospikeNamespaceGeojsonRegionQueryFalsePositiveMetricConfig) metricAerospikeNamespaceGeojsonRegionQueryFalsePositive {
 	m := metricAerospikeNamespaceGeojsonRegionQueryFalsePositive{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -498,9 +592,9 @@ func newMetricAerospikeNamespaceGeojsonRegionQueryFalsePositive(cfg MetricConfig
 }
 
 type metricAerospikeNamespaceGeojsonRegionQueryPoints struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                         // data buffer for generated metric.
+	config   AerospikeNamespaceGeojsonRegionQueryPointsMetricConfig // metric config provided by user.
+	capacity int                                                    // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.namespace.geojson.region_query_points metric with initial data.
@@ -539,8 +633,9 @@ func (m *metricAerospikeNamespaceGeojsonRegionQueryPoints) emit(metrics pmetric.
 	}
 }
 
-func newMetricAerospikeNamespaceGeojsonRegionQueryPoints(cfg MetricConfig) metricAerospikeNamespaceGeojsonRegionQueryPoints {
+func newMetricAerospikeNamespaceGeojsonRegionQueryPoints(cfg AerospikeNamespaceGeojsonRegionQueryPointsMetricConfig) metricAerospikeNamespaceGeojsonRegionQueryPoints {
 	m := metricAerospikeNamespaceGeojsonRegionQueryPoints{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -549,9 +644,9 @@ func newMetricAerospikeNamespaceGeojsonRegionQueryPoints(cfg MetricConfig) metri
 }
 
 type metricAerospikeNamespaceGeojsonRegionQueryRequests struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                                           // data buffer for generated metric.
+	config   AerospikeNamespaceGeojsonRegionQueryRequestsMetricConfig // metric config provided by user.
+	capacity int                                                      // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.namespace.geojson.region_query_requests metric with initial data.
@@ -590,8 +685,9 @@ func (m *metricAerospikeNamespaceGeojsonRegionQueryRequests) emit(metrics pmetri
 	}
 }
 
-func newMetricAerospikeNamespaceGeojsonRegionQueryRequests(cfg MetricConfig) metricAerospikeNamespaceGeojsonRegionQueryRequests {
+func newMetricAerospikeNamespaceGeojsonRegionQueryRequests(cfg AerospikeNamespaceGeojsonRegionQueryRequestsMetricConfig) metricAerospikeNamespaceGeojsonRegionQueryRequests {
 	m := metricAerospikeNamespaceGeojsonRegionQueryRequests{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -600,9 +696,9 @@ func newMetricAerospikeNamespaceGeojsonRegionQueryRequests(cfg MetricConfig) met
 }
 
 type metricAerospikeNamespaceMemoryFree struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                           // data buffer for generated metric.
+	config   AerospikeNamespaceMemoryFreeMetricConfig // metric config provided by user.
+	capacity int                                      // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.namespace.memory.free metric with initial data.
@@ -639,8 +735,9 @@ func (m *metricAerospikeNamespaceMemoryFree) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricAerospikeNamespaceMemoryFree(cfg MetricConfig) metricAerospikeNamespaceMemoryFree {
+func newMetricAerospikeNamespaceMemoryFree(cfg AerospikeNamespaceMemoryFreeMetricConfig) metricAerospikeNamespaceMemoryFree {
 	m := metricAerospikeNamespaceMemoryFree{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -649,9 +746,11 @@ func newMetricAerospikeNamespaceMemoryFree(cfg MetricConfig) metricAerospikeName
 }
 
 type metricAerospikeNamespaceMemoryUsage struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                            // data buffer for generated metric.
+	config        AerospikeNamespaceMemoryUsageMetricConfig // metric config provided by user.
+	capacity      int                                       // max observed number of data points added to the metric.
+	aggDataPoints []int64                                   // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                            // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills aerospike.namespace.memory.usage metric with initial data.
@@ -663,17 +762,49 @@ func (m *metricAerospikeNamespaceMemoryUsage) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricAerospikeNamespaceMemoryUsage) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, namespaceComponentAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceMemoryUsageMetricAttributeKeyNamespaceComponent) {
+		dp.Attributes().PutStr("component", namespaceComponentAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("component", namespaceComponentAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -686,14 +817,20 @@ func (m *metricAerospikeNamespaceMemoryUsage) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricAerospikeNamespaceMemoryUsage) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricAerospikeNamespaceMemoryUsage(cfg MetricConfig) metricAerospikeNamespaceMemoryUsage {
+func newMetricAerospikeNamespaceMemoryUsage(cfg AerospikeNamespaceMemoryUsageMetricConfig) metricAerospikeNamespaceMemoryUsage {
 	m := metricAerospikeNamespaceMemoryUsage{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -702,9 +839,11 @@ func newMetricAerospikeNamespaceMemoryUsage(cfg MetricConfig) metricAerospikeNam
 }
 
 type metricAerospikeNamespaceQueryCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        AerospikeNamespaceQueryCountMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []int64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills aerospike.namespace.query.count metric with initial data.
@@ -716,19 +855,55 @@ func (m *metricAerospikeNamespaceQueryCount) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricAerospikeNamespaceQueryCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, queryTypeAttributeValue string, indexTypeAttributeValue string, queryResultAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceQueryCountMetricAttributeKeyQueryType) {
+		dp.Attributes().PutStr("type", queryTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceQueryCountMetricAttributeKeyIndexType) {
+		dp.Attributes().PutStr("index", indexTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceQueryCountMetricAttributeKeyQueryResult) {
+		dp.Attributes().PutStr("result", queryResultAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", queryTypeAttributeValue)
-	dp.Attributes().PutStr("index", indexTypeAttributeValue)
-	dp.Attributes().PutStr("result", queryResultAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -741,14 +916,20 @@ func (m *metricAerospikeNamespaceQueryCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricAerospikeNamespaceQueryCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricAerospikeNamespaceQueryCount(cfg MetricConfig) metricAerospikeNamespaceQueryCount {
+func newMetricAerospikeNamespaceQueryCount(cfg AerospikeNamespaceQueryCountMetricConfig) metricAerospikeNamespaceQueryCount {
 	m := metricAerospikeNamespaceQueryCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -757,9 +938,11 @@ func newMetricAerospikeNamespaceQueryCount(cfg MetricConfig) metricAerospikeName
 }
 
 type metricAerospikeNamespaceScanCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                          // data buffer for generated metric.
+	config        AerospikeNamespaceScanCountMetricConfig // metric config provided by user.
+	capacity      int                                     // max observed number of data points added to the metric.
+	aggDataPoints []int64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                          // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills aerospike.namespace.scan.count metric with initial data.
@@ -771,18 +954,52 @@ func (m *metricAerospikeNamespaceScanCount) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricAerospikeNamespaceScanCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, scanTypeAttributeValue string, scanResultAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceScanCountMetricAttributeKeyScanType) {
+		dp.Attributes().PutStr("type", scanTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceScanCountMetricAttributeKeyScanResult) {
+		dp.Attributes().PutStr("result", scanResultAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", scanTypeAttributeValue)
-	dp.Attributes().PutStr("result", scanResultAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -795,14 +1012,20 @@ func (m *metricAerospikeNamespaceScanCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricAerospikeNamespaceScanCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricAerospikeNamespaceScanCount(cfg MetricConfig) metricAerospikeNamespaceScanCount {
+func newMetricAerospikeNamespaceScanCount(cfg AerospikeNamespaceScanCountMetricConfig) metricAerospikeNamespaceScanCount {
 	m := metricAerospikeNamespaceScanCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -811,9 +1034,11 @@ func newMetricAerospikeNamespaceScanCount(cfg MetricConfig) metricAerospikeNames
 }
 
 type metricAerospikeNamespaceTransactionCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                                 // data buffer for generated metric.
+	config        AerospikeNamespaceTransactionCountMetricConfig // metric config provided by user.
+	capacity      int                                            // max observed number of data points added to the metric.
+	aggDataPoints []int64                                        // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                                 // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills aerospike.namespace.transaction.count metric with initial data.
@@ -825,18 +1050,52 @@ func (m *metricAerospikeNamespaceTransactionCount) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricAerospikeNamespaceTransactionCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, transactionTypeAttributeValue string, transactionResultAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceTransactionCountMetricAttributeKeyTransactionType) {
+		dp.Attributes().PutStr("type", transactionTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNamespaceTransactionCountMetricAttributeKeyTransactionResult) {
+		dp.Attributes().PutStr("result", transactionResultAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", transactionTypeAttributeValue)
-	dp.Attributes().PutStr("result", transactionResultAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -849,14 +1108,20 @@ func (m *metricAerospikeNamespaceTransactionCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricAerospikeNamespaceTransactionCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricAerospikeNamespaceTransactionCount(cfg MetricConfig) metricAerospikeNamespaceTransactionCount {
+func newMetricAerospikeNamespaceTransactionCount(cfg AerospikeNamespaceTransactionCountMetricConfig) metricAerospikeNamespaceTransactionCount {
 	m := metricAerospikeNamespaceTransactionCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -865,9 +1130,11 @@ func newMetricAerospikeNamespaceTransactionCount(cfg MetricConfig) metricAerospi
 }
 
 type metricAerospikeNodeConnectionCount struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                           // data buffer for generated metric.
+	config        AerospikeNodeConnectionCountMetricConfig // metric config provided by user.
+	capacity      int                                      // max observed number of data points added to the metric.
+	aggDataPoints []int64                                  // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                           // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills aerospike.node.connection.count metric with initial data.
@@ -879,18 +1146,52 @@ func (m *metricAerospikeNodeConnectionCount) init() {
 	m.data.Sum().SetIsMonotonic(true)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricAerospikeNodeConnectionCount) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, connectionTypeAttributeValue string, connectionOpAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNodeConnectionCountMetricAttributeKeyConnectionType) {
+		dp.Attributes().PutStr("type", connectionTypeAttributeValue)
+	}
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNodeConnectionCountMetricAttributeKeyConnectionOp) {
+		dp.Attributes().PutStr("operation", connectionOpAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", connectionTypeAttributeValue)
-	dp.Attributes().PutStr("operation", connectionOpAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -903,14 +1204,20 @@ func (m *metricAerospikeNodeConnectionCount) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricAerospikeNodeConnectionCount) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricAerospikeNodeConnectionCount(cfg MetricConfig) metricAerospikeNodeConnectionCount {
+func newMetricAerospikeNodeConnectionCount(cfg AerospikeNodeConnectionCountMetricConfig) metricAerospikeNodeConnectionCount {
 	m := metricAerospikeNodeConnectionCount{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -919,9 +1226,11 @@ func newMetricAerospikeNodeConnectionCount(cfg MetricConfig) metricAerospikeNode
 }
 
 type metricAerospikeNodeConnectionOpen struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data          pmetric.Metric                          // data buffer for generated metric.
+	config        AerospikeNodeConnectionOpenMetricConfig // metric config provided by user.
+	capacity      int                                     // max observed number of data points added to the metric.
+	aggDataPoints []int64                                 // slice containing number of aggregated datapoints at each index
+	dpIndex       map[uint64]int                          // maps a data point's hash to its index, for O(1) dedup lookup.
 }
 
 // init fills aerospike.node.connection.open metric with initial data.
@@ -933,17 +1242,49 @@ func (m *metricAerospikeNodeConnectionOpen) init() {
 	m.data.Sum().SetIsMonotonic(false)
 	m.data.Sum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	m.data.Sum().DataPoints().EnsureCapacity(m.capacity)
+	m.aggDataPoints = m.aggDataPoints[:0]
+	m.dpIndex = make(map[uint64]int, m.capacity)
 }
 
 func (m *metricAerospikeNodeConnectionOpen) recordDataPoint(start pcommon.Timestamp, ts pcommon.Timestamp, val int64, connectionTypeAttributeValue string) {
 	if !m.config.Enabled {
 		return
 	}
-	dp := m.data.Sum().DataPoints().AppendEmpty()
+
+	dp := pmetric.NewNumberDataPoint()
 	dp.SetStartTimestamp(start)
 	dp.SetTimestamp(ts)
+	if slices.Contains(m.config.EnabledAttributes, AerospikeNodeConnectionOpenMetricAttributeKeyConnectionType) {
+		dp.Attributes().PutStr("type", connectionTypeAttributeValue)
+	}
+
+	var s string
+	key := dataPointKey(dp)
+	dps := m.data.Sum().DataPoints()
+	if i, ok := m.dpIndex[key]; ok {
+		dpi := dps.At(i)
+		switch s = m.config.AggregationStrategy; s {
+		case AggregationStrategySum, AggregationStrategyAvg:
+			dpi.SetIntValue(dpi.IntValue() + val)
+			m.aggDataPoints[i] += 1
+			return
+		case AggregationStrategyMin:
+			if dpi.IntValue() > val {
+				dpi.SetIntValue(val)
+			}
+			return
+		case AggregationStrategyMax:
+			if dpi.IntValue() < val {
+				dpi.SetIntValue(val)
+			}
+			return
+		}
+	}
+
 	dp.SetIntValue(val)
-	dp.Attributes().PutStr("type", connectionTypeAttributeValue)
+	m.aggDataPoints = append(m.aggDataPoints, 1)
+	m.dpIndex[key] = dps.Len()
+	dp.MoveTo(dps.AppendEmpty())
 }
 
 // updateCapacity saves max length of data point slices that will be used for the slice capacity.
@@ -956,14 +1297,20 @@ func (m *metricAerospikeNodeConnectionOpen) updateCapacity() {
 // emit appends recorded metric data to a metrics slice and prepares it for recording another set of data points.
 func (m *metricAerospikeNodeConnectionOpen) emit(metrics pmetric.MetricSlice) {
 	if m.config.Enabled && m.data.Sum().DataPoints().Len() > 0 {
+		if m.config.AggregationStrategy == AggregationStrategyAvg {
+			for i, aggCount := range m.aggDataPoints {
+				m.data.Sum().DataPoints().At(i).SetIntValue(m.data.Sum().DataPoints().At(i).IntValue() / aggCount)
+			}
+		}
 		m.updateCapacity()
 		m.data.MoveTo(metrics.AppendEmpty())
 		m.init()
 	}
 }
 
-func newMetricAerospikeNodeConnectionOpen(cfg MetricConfig) metricAerospikeNodeConnectionOpen {
+func newMetricAerospikeNodeConnectionOpen(cfg AerospikeNodeConnectionOpenMetricConfig) metricAerospikeNodeConnectionOpen {
 	m := metricAerospikeNodeConnectionOpen{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -972,9 +1319,9 @@ func newMetricAerospikeNodeConnectionOpen(cfg MetricConfig) metricAerospikeNodeC
 }
 
 type metricAerospikeNodeMemoryFree struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                      // data buffer for generated metric.
+	config   AerospikeNodeMemoryFreeMetricConfig // metric config provided by user.
+	capacity int                                 // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.node.memory.free metric with initial data.
@@ -1011,8 +1358,9 @@ func (m *metricAerospikeNodeMemoryFree) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricAerospikeNodeMemoryFree(cfg MetricConfig) metricAerospikeNodeMemoryFree {
+func newMetricAerospikeNodeMemoryFree(cfg AerospikeNodeMemoryFreeMetricConfig) metricAerospikeNodeMemoryFree {
 	m := metricAerospikeNodeMemoryFree{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1021,9 +1369,9 @@ func newMetricAerospikeNodeMemoryFree(cfg MetricConfig) metricAerospikeNodeMemor
 }
 
 type metricAerospikeNodeQueryTracked struct {
-	data     pmetric.Metric // data buffer for generated metric.
-	config   MetricConfig   // metric config provided by user.
-	capacity int            // max observed number of data points added to the metric.
+	data     pmetric.Metric                        // data buffer for generated metric.
+	config   AerospikeNodeQueryTrackedMetricConfig // metric config provided by user.
+	capacity int                                   // max observed number of data points added to the metric.
 }
 
 // init fills aerospike.node.query.tracked metric with initial data.
@@ -1062,8 +1410,9 @@ func (m *metricAerospikeNodeQueryTracked) emit(metrics pmetric.MetricSlice) {
 	}
 }
 
-func newMetricAerospikeNodeQueryTracked(cfg MetricConfig) metricAerospikeNodeQueryTracked {
+func newMetricAerospikeNodeQueryTracked(cfg AerospikeNodeQueryTrackedMetricConfig) metricAerospikeNodeQueryTracked {
 	m := metricAerospikeNodeQueryTracked{config: cfg}
+
 	if cfg.Enabled {
 		m.data = pmetric.NewMetric()
 		m.init()
@@ -1079,8 +1428,8 @@ type MetricsBuilder struct {
 	metricsCapacity                                         int                  // maximum observed number of metrics per resource.
 	metricsBuffer                                           pmetric.Metrics      // accumulates metrics data before emitting.
 	buildInfo                                               component.BuildInfo  // contains version information.
-	resourceAttributeIncludeFilter                          map[string]filter.Filter
-	resourceAttributeExcludeFilter                          map[string]filter.Filter
+	resourceAttributeIncludeFilter                          map[string]strmatch.Matcher
+	resourceAttributeExcludeFilter                          map[string]strmatch.Matcher
 	metricAerospikeNamespaceDiskAvailable                   metricAerospikeNamespaceDiskAvailable
 	metricAerospikeNamespaceGeojsonRegionQueryCells         metricAerospikeNamespaceGeojsonRegionQueryCells
 	metricAerospikeNamespaceGeojsonRegionQueryFalsePositive metricAerospikeNamespaceGeojsonRegionQueryFalsePositive
@@ -1097,17 +1446,24 @@ type MetricsBuilder struct {
 	metricAerospikeNodeQueryTracked                         metricAerospikeNodeQueryTracked
 }
 
-// metricBuilderOption applies changes to default metrics builder.
-type metricBuilderOption func(*MetricsBuilder)
-
-// WithStartTime sets startTime on the metrics builder.
-func WithStartTime(startTime pcommon.Timestamp) metricBuilderOption {
-	return func(mb *MetricsBuilder) {
-		mb.startTime = startTime
-	}
+// MetricBuilderOption applies changes to default metrics builder.
+type MetricBuilderOption interface {
+	apply(*MetricsBuilder)
 }
 
-func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...metricBuilderOption) *MetricsBuilder {
+type metricBuilderOptionFunc func(mb *MetricsBuilder)
+
+func (mbof metricBuilderOptionFunc) apply(mb *MetricsBuilder) {
+	mbof(mb)
+}
+
+// WithStartTime sets startTime on the metrics builder.
+func WithStartTime(startTime pcommon.Timestamp) MetricBuilderOption {
+	return metricBuilderOptionFunc(func(mb *MetricsBuilder) {
+		mb.startTime = startTime
+	})
+}
+func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, options ...MetricBuilderOption) *MetricsBuilder {
 	mb := &MetricsBuilder{
 		config:                                mbc,
 		startTime:                             pcommon.NewTimestampFromTime(time.Now()),
@@ -1127,24 +1483,24 @@ func NewMetricsBuilder(mbc MetricsBuilderConfig, settings receiver.Settings, opt
 		metricAerospikeNodeConnectionOpen:                       newMetricAerospikeNodeConnectionOpen(mbc.Metrics.AerospikeNodeConnectionOpen),
 		metricAerospikeNodeMemoryFree:                           newMetricAerospikeNodeMemoryFree(mbc.Metrics.AerospikeNodeMemoryFree),
 		metricAerospikeNodeQueryTracked:                         newMetricAerospikeNodeQueryTracked(mbc.Metrics.AerospikeNodeQueryTracked),
-		resourceAttributeIncludeFilter:                          make(map[string]filter.Filter),
-		resourceAttributeExcludeFilter:                          make(map[string]filter.Filter),
+		resourceAttributeIncludeFilter:                          make(map[string]strmatch.Matcher),
+		resourceAttributeExcludeFilter:                          make(map[string]strmatch.Matcher),
 	}
 	if mbc.ResourceAttributes.AerospikeNamespace.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["aerospike.namespace"] = filter.CreateFilter(mbc.ResourceAttributes.AerospikeNamespace.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["aerospike.namespace"] = strmatch.New(mbc.ResourceAttributes.AerospikeNamespace.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.AerospikeNamespace.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["aerospike.namespace"] = filter.CreateFilter(mbc.ResourceAttributes.AerospikeNamespace.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["aerospike.namespace"] = strmatch.New(mbc.ResourceAttributes.AerospikeNamespace.MetricsExclude)
 	}
 	if mbc.ResourceAttributes.AerospikeNodeName.MetricsInclude != nil {
-		mb.resourceAttributeIncludeFilter["aerospike.node.name"] = filter.CreateFilter(mbc.ResourceAttributes.AerospikeNodeName.MetricsInclude)
+		mb.resourceAttributeIncludeFilter["aerospike.node.name"] = strmatch.New(mbc.ResourceAttributes.AerospikeNodeName.MetricsInclude)
 	}
 	if mbc.ResourceAttributes.AerospikeNodeName.MetricsExclude != nil {
-		mb.resourceAttributeExcludeFilter["aerospike.node.name"] = filter.CreateFilter(mbc.ResourceAttributes.AerospikeNodeName.MetricsExclude)
+		mb.resourceAttributeExcludeFilter["aerospike.node.name"] = strmatch.New(mbc.ResourceAttributes.AerospikeNodeName.MetricsExclude)
 	}
 
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 	return mb
 }
@@ -1162,20 +1518,28 @@ func (mb *MetricsBuilder) updateCapacity(rm pmetric.ResourceMetrics) {
 }
 
 // ResourceMetricsOption applies changes to provided resource metrics.
-type ResourceMetricsOption func(pmetric.ResourceMetrics)
+type ResourceMetricsOption interface {
+	apply(pmetric.ResourceMetrics)
+}
+
+type resourceMetricsOptionFunc func(pmetric.ResourceMetrics)
+
+func (rmof resourceMetricsOptionFunc) apply(rm pmetric.ResourceMetrics) {
+	rmof(rm)
+}
 
 // WithResource sets the provided resource on the emitted ResourceMetrics.
 // It's recommended to use ResourceBuilder to create the resource.
 func WithResource(res pcommon.Resource) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		res.CopyTo(rm.Resource())
-	}
+	})
 }
 
 // WithStartTimeOverride overrides start time for all the resource metrics data points.
 // This option should be only used if different start time has to be set on metrics coming from different resources.
 func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
-	return func(rm pmetric.ResourceMetrics) {
+	return resourceMetricsOptionFunc(func(rm pmetric.ResourceMetrics) {
 		var dps pmetric.NumberDataPointSlice
 		metrics := rm.ScopeMetrics().At(0).Metrics()
 		for i := 0; i < metrics.Len(); i++ {
@@ -1189,7 +1553,7 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 				dps.At(j).SetStartTimestamp(start)
 			}
 		}
-	}
+	})
 }
 
 // EmitForResource saves all the generated metrics under a new resource and updates the internal state to be ready for
@@ -1197,10 +1561,10 @@ func WithStartTimeOverride(start pcommon.Timestamp) ResourceMetricsOption {
 // needs to emit metrics from several resources. Otherwise calling this function is not required,
 // just `Emit` function can be called instead.
 // Resource attributes should be provided as ResourceMetricsOption arguments.
-func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
+func (mb *MetricsBuilder) EmitForResource(options ...ResourceMetricsOption) {
 	rm := pmetric.NewResourceMetrics()
 	ils := rm.ScopeMetrics().AppendEmpty()
-	ils.Scope().SetName("otelcol/aerospikereceiver")
+	ils.Scope().SetName(ScopeName)
 	ils.Scope().SetVersion(mb.buildInfo.Version)
 	ils.Metrics().EnsureCapacity(mb.metricsCapacity)
 	mb.metricAerospikeNamespaceDiskAvailable.emit(ils.Metrics())
@@ -1218,8 +1582,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 	mb.metricAerospikeNodeMemoryFree.emit(ils.Metrics())
 	mb.metricAerospikeNodeQueryTracked.emit(ils.Metrics())
 
-	for _, op := range rmo {
-		op(rm)
+	for _, op := range options {
+		op.apply(rm)
 	}
 	for attr, filter := range mb.resourceAttributeIncludeFilter {
 		if val, ok := rm.Resource().Attributes().Get(attr); ok && !filter.Matches(val.AsString()) {
@@ -1241,8 +1605,8 @@ func (mb *MetricsBuilder) EmitForResource(rmo ...ResourceMetricsOption) {
 // Emit returns all the metrics accumulated by the metrics builder and updates the internal state to be ready for
 // recording another set of metrics. This function will be responsible for applying all the transformations required to
 // produce metric representation defined in metadata and user config, e.g. delta or cumulative.
-func (mb *MetricsBuilder) Emit(rmo ...ResourceMetricsOption) pmetric.Metrics {
-	mb.EmitForResource(rmo...)
+func (mb *MetricsBuilder) Emit(options ...ResourceMetricsOption) pmetric.Metrics {
+	mb.EmitForResource(options...)
 	metrics := mb.metricsBuffer
 	mb.metricsBuffer = pmetric.NewMetrics()
 	return metrics
@@ -1390,9 +1754,9 @@ func (mb *MetricsBuilder) RecordAerospikeNodeQueryTrackedDataPoint(ts pcommon.Ti
 
 // Reset resets metrics builder to its initial state. It should be used when external metrics source is restarted,
 // and metrics builder should update its startTime and reset it's internal state accordingly.
-func (mb *MetricsBuilder) Reset(options ...metricBuilderOption) {
+func (mb *MetricsBuilder) Reset(options ...MetricBuilderOption) {
 	mb.startTime = pcommon.NewTimestampFromTime(time.Now())
 	for _, op := range options {
-		op(mb)
+		op.apply(mb)
 	}
 }

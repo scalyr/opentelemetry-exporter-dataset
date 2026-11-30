@@ -7,12 +7,12 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/jaegertracing/jaeger/thrift-gen/jaeger"
+	"github.com/jaegertracing/jaeger-idl/thrift-gen/jaeger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	conventions "go.opentelemetry.io/collector/semconv/v1.9.0"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/testdata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal/tracetranslator"
@@ -61,11 +61,10 @@ func TestJThriftTagsToInternalAttributes(t *testing.T) {
 	got := pcommon.NewMap()
 	jThriftTagsToInternalAttributes(tags, got)
 
-	require.EqualValues(t, expected, got)
+	require.Equal(t, expected, got)
 }
 
 func TestThriftBatchToInternalTraces(t *testing.T) {
-
 	tests := []struct {
 		name string
 		jb   *jaeger.Batch
@@ -132,7 +131,7 @@ func TestThriftBatchToInternalTraces(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			td, err := ThriftToTraces(test.jb)
 			assert.NoError(t, err)
-			assert.EqualValues(t, test.td, td)
+			assert.Equal(t, test.td, td)
 		})
 	}
 }
@@ -197,12 +196,12 @@ func generateThriftSpan() *jaeger.Span {
 		},
 		Tags: []*jaeger.Tag{
 			{
-				Key:   conventions.OtelStatusCode,
+				Key:   "otel.status_code",
 				VType: jaeger.TagType_STRING,
 				VStr:  &statusCode,
 			},
 			{
-				Key:   conventions.OtelStatusDescription,
+				Key:   "otel.status_description",
 				VType: jaeger.TagType_STRING,
 				VStr:  &statusMsg,
 			},
@@ -231,7 +230,7 @@ func generateThriftChildSpan() *jaeger.Span {
 		Duration:      spanEndTs - spanStartTs,
 		Tags: []*jaeger.Tag{
 			{
-				Key:   conventions.AttributeHTTPStatusCode,
+				Key:   "http.status_code",
 				VType: jaeger.TagType_LONG,
 				VLong: &notFoundAttrVal,
 			},
@@ -258,12 +257,12 @@ func generateThriftFollowerSpan() *jaeger.Span {
 		Duration:      1000,
 		Tags: []*jaeger.Tag{
 			{
-				Key:   conventions.OtelStatusCode,
+				Key:   "otel.status_code",
 				VType: jaeger.TagType_STRING,
 				VStr:  &statusCode,
 			},
 			{
-				Key:   conventions.OtelStatusDescription,
+				Key:   "otel.status_description",
 				VType: jaeger.TagType_STRING,
 				VStr:  &statusMsg,
 			},
@@ -301,12 +300,12 @@ func generateThriftTwoParentsSpan() *jaeger.Span {
 		ParentSpanId:  int64(binary.BigEndian.Uint64([]byte{0xAF, 0xAE, 0xAD, 0xAC, 0xAB, 0xAA, 0xA9, 0xA8})),
 		Tags: []*jaeger.Tag{
 			{
-				Key:   conventions.OtelStatusCode,
+				Key:   "otel.status_code",
 				VType: jaeger.TagType_STRING,
 				VStr:  &statusCode,
 			},
 			{
-				Key:   conventions.OtelStatusDescription,
+				Key:   "otel.status_description",
 				VType: jaeger.TagType_STRING,
 				VStr:  &statusMsg,
 			},
@@ -326,6 +325,7 @@ func generateThriftTwoParentsSpan() *jaeger.Span {
 		},
 	}
 }
+
 func unixNanoToMicroseconds(ns pcommon.Timestamp) int64 {
 	return int64(ns / 1000)
 }
@@ -339,9 +339,46 @@ func BenchmarkThriftBatchToInternalTraces(b *testing.B) {
 		},
 	}
 
-	b.ResetTimer()
-	for n := 0; n < b.N; n++ {
+	for b.Loop() {
 		_, err := ThriftToTraces(jb)
 		assert.NoError(b, err)
+	}
+}
+
+func TestJThriftTagsToInternalAttributesHTTPConventionsMigration(t *testing.T) {
+	cases := []struct {
+		name       string
+		emitV1     bool
+		dontEmitV0 bool
+		expectsV0  bool
+		expectsV1  bool
+	}{
+		{name: "v0 only", emitV1: false, dontEmitV0: false, expectsV0: true, expectsV1: false},
+		{name: "double publish", emitV1: true, dontEmitV0: false, expectsV0: true, expectsV1: true},
+		{name: "v1 only", emitV1: true, dontEmitV0: true, expectsV0: false, expectsV1: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := featuregate.GlobalRegistry().Set("pkg.translator.jaeger.EmitV1HttpConventions", tc.emitV1)
+			assert.NoError(t, err)
+			err = featuregate.GlobalRegistry().Set("pkg.translator.jaeger.DontEmitV0HttpConventions", tc.dontEmitV0)
+			assert.NoError(t, err)
+			t.Cleanup(func() {
+				assert.NoError(t, featuregate.GlobalRegistry().Set("pkg.translator.jaeger.DontEmitV0HttpConventions", true))
+				assert.NoError(t, featuregate.GlobalRegistry().Set("pkg.translator.jaeger.EmitV1HttpConventions", true))
+			})
+
+			key := "http.status_code"
+			val := "500"
+			tags := []*jaeger.Tag{{Key: key, VType: jaeger.TagType_STRING, VStr: &val}}
+			dest := pcommon.NewMap()
+			jThriftTagsToInternalAttributes(tags, dest)
+
+			_, hasV0 := dest.Get("http.status_code")
+			_, hasV1 := dest.Get("http.response.status_code")
+			assert.Equal(t, tc.expectsV0, hasV0)
+			assert.Equal(t, tc.expectsV1, hasV1)
+		})
 	}
 }

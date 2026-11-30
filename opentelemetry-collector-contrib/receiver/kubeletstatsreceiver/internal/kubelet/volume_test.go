@@ -53,9 +53,6 @@ func TestDetailedPVCLabels(t *testing.T) {
 			want: map[string]any{
 				"k8s.volume.name":                "volume0",
 				"k8s.volume.type":                "awsElasticBlockStore",
-				"aws.volume.id":                  "volume_id",
-				"fs.type":                        "fs_type",
-				"partition":                      "10",
 				"k8s.persistentvolumeclaim.name": "claim-name",
 				"k8s.pod.uid":                    "uid-1234",
 				"k8s.pod.name":                   "pod-name",
@@ -84,9 +81,6 @@ func TestDetailedPVCLabels(t *testing.T) {
 			want: map[string]any{
 				"k8s.volume.name":                "volume0",
 				"k8s.volume.type":                "gcePersistentDisk",
-				"gce.pd.name":                    "pd_name",
-				"fs.type":                        "fs_type",
-				"partition":                      "10",
 				"k8s.persistentvolumeclaim.name": "claim-name",
 				"k8s.pod.uid":                    "uid-1234",
 				"k8s.pod.name":                   "pod-name",
@@ -114,8 +108,6 @@ func TestDetailedPVCLabels(t *testing.T) {
 			want: map[string]any{
 				"k8s.volume.name":                "volume0",
 				"k8s.volume.type":                "glusterfs",
-				"glusterfs.endpoints.name":       "endpoints_name",
-				"glusterfs.path":                 "path",
 				"k8s.persistentvolumeclaim.name": "claim-name",
 				"k8s.pod.uid":                    "uid-1234",
 				"k8s.pod.name":                   "pod-name",
@@ -151,14 +143,15 @@ func TestDetailedPVCLabels(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			podStats := stats.PodStats{
+			podStats := &stats.PodStats{
 				PodRef: stats.PodReference{
 					UID:       tt.pod.uid,
 					Name:      tt.pod.name,
 					Namespace: tt.pod.namespace,
 				},
 			}
-			rb := metadata.NewResourceBuilder(metadata.DefaultResourceAttributesConfig())
+			rac := metadata.DefaultResourceAttributesConfig()
+			rb := metadata.NewResourceBuilder(rac)
 			metadata := NewMetadata([]MetadataLabel{MetadataLabelVolumeType}, &v1.PodList{
 				Items: []v1.Pod{
 					{
@@ -177,10 +170,10 @@ func TestDetailedPVCLabels(t *testing.T) {
 						},
 					},
 				},
-			}, NodeCapacity{}, nil)
+			}, NodeInfo{}, nil)
 			metadata.DetailedPVCResourceSetter = tt.detailedPVCLabelsSetterOverride
 
-			res, err := getVolumeResourceOptions(rb, podStats, stats.VolumeStats{Name: tt.volumeName}, metadata)
+			res, err := getVolumeResourceOptions(rb, podStats, &stats.VolumeStats{Name: tt.volumeName}, metadata)
 			require.NoError(t, err)
 
 			require.Equal(t, tt.want, res.Attributes().AsRaw())

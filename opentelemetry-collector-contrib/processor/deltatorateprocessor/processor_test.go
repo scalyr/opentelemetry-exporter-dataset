@@ -4,16 +4,18 @@
 package deltatorateprocessor
 
 import (
-	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/processor/processortest"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/deltatorateprocessor/internal/metadata"
 )
 
 type testMetric struct {
@@ -22,6 +24,7 @@ type testMetric struct {
 	metricIntValues [][]int64
 	isDelta         []bool
 	deltaSecond     int
+	metricUnit      string
 }
 
 type deltaToRateTest struct {
@@ -31,84 +34,98 @@ type deltaToRateTest struct {
 	outMetrics pmetric.Metrics
 }
 
-var (
-	testCases = []deltaToRateTest{
-		{
-			name:    "delta_to_rate_expect_same",
-			metrics: nil,
-			inMetrics: generateSumMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{100}, {4}},
-				isDelta:      []bool{true, true},
-				deltaSecond:  120,
-			}),
-			outMetrics: generateSumMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{100}, {4}},
-				isDelta:      []bool{true, true},
-				deltaSecond:  120,
-			}),
-		},
-		{
-			name:    "delta_to_rate_one_positive",
-			metrics: []string{"metric_1", "metric_2"},
-			inMetrics: generateSumMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{120, 240, 360}, {360}},
-				isDelta:      []bool{true, true},
-				deltaSecond:  120,
-			}),
-			outMetrics: generateGaugeMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{1, 2, 3}, {3}},
-			}),
-		},
-		{
-			name:    "delta_to_rate_with_cumulative",
-			metrics: []string{"metric_1", "metric_2"},
-			inMetrics: generateSumMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{100}, {4}},
-				isDelta:      []bool{false, false},
-				deltaSecond:  120,
-			}),
-			outMetrics: generateSumMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{100}, {4}},
-				isDelta:      []bool{false, false},
-				deltaSecond:  120,
-			}),
-		},
-		{
-			name:    "delta_to_rate_expect_zero",
-			metrics: []string{"metric_1", "metric_2"},
-			inMetrics: generateSumMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{120, 240, 360}, {360}},
-				isDelta:      []bool{true, true},
-				deltaSecond:  0,
-			}),
-			outMetrics: generateGaugeMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{0, 0, 0}, {0}},
-			}),
-		},
-		{
-			name:    "int64-delta_to_rate_one_positive",
-			metrics: []string{"metric_1", "metric_2"},
-			inMetrics: generateSumMetrics(testMetric{
-				metricNames:     []string{"metric_1", "metric_2"},
-				metricIntValues: [][]int64{{120, 240, 360}, {360}},
-				isDelta:         []bool{true, true},
-				deltaSecond:     120,
-			}),
-			outMetrics: generateGaugeMetrics(testMetric{
-				metricNames:  []string{"metric_1", "metric_2"},
-				metricValues: [][]float64{{1, 2, 3}, {3}},
-			}),
-		},
-	}
-)
+var testCases = []deltaToRateTest{
+	{
+		name:    "delta_to_rate_expect_same",
+		metrics: nil,
+		inMetrics: generateSumMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{100}, {4}},
+			isDelta:      []bool{true, true},
+			deltaSecond:  120,
+		}),
+		outMetrics: generateSumMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{100}, {4}},
+			isDelta:      []bool{true, true},
+			deltaSecond:  120,
+		}),
+	},
+	{
+		name:    "delta_to_rate_one_positive",
+		metrics: []string{"metric_1", "metric_2"},
+		inMetrics: generateSumMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{120, 240, 360}, {360}},
+			isDelta:      []bool{true, true},
+			deltaSecond:  120,
+		}),
+		outMetrics: generateGaugeMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{1, 2, 3}, {3}},
+		}),
+	},
+	{
+		name:    "delta_to_rate_with_cumulative",
+		metrics: []string{"metric_1", "metric_2"},
+		inMetrics: generateSumMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{100}, {4}},
+			isDelta:      []bool{false, false},
+			deltaSecond:  120,
+		}),
+		outMetrics: generateSumMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{100}, {4}},
+			isDelta:      []bool{false, false},
+			deltaSecond:  120,
+		}),
+	},
+	{
+		name:    "delta_to_rate_expect_zero",
+		metrics: []string{"metric_1", "metric_2"},
+		inMetrics: generateSumMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{120, 240, 360}, {360}},
+			isDelta:      []bool{true, true},
+			deltaSecond:  0,
+		}),
+		outMetrics: generateGaugeMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{0, 0, 0}, {0}},
+		}),
+	},
+	{
+		name:    "int64-delta_to_rate_one_positive",
+		metrics: []string{"metric_1", "metric_2"},
+		inMetrics: generateSumMetrics(testMetric{
+			metricNames:     []string{"metric_1", "metric_2"},
+			metricIntValues: [][]int64{{120, 240, 360}, {360}},
+			isDelta:         []bool{true, true},
+			deltaSecond:     120,
+		}),
+		outMetrics: generateGaugeMetrics(testMetric{
+			metricNames:  []string{"metric_1", "metric_2"},
+			metricValues: [][]float64{{1, 2, 3}, {3}},
+		}),
+	},
+	{
+		name:    "delta_to_rate_with_unit",
+		metrics: []string{"metric_1"},
+		inMetrics: generateSumMetrics(testMetric{
+			metricNames:  []string{"metric_1"},
+			metricValues: [][]float64{{120}},
+			isDelta:      []bool{true},
+			deltaSecond:  120,
+			metricUnit:   "By",
+		}),
+		outMetrics: generateGaugeMetrics(testMetric{
+			metricNames:  []string{"metric_1"},
+			metricValues: [][]float64{{1}},
+			metricUnit:   "By/s",
+		}),
+	},
+}
 
 func TestCumulativeToDeltaProcessor(t *testing.T) {
 	for _, test := range testCases {
@@ -119,9 +136,9 @@ func TestCumulativeToDeltaProcessor(t *testing.T) {
 				Metrics: test.metrics,
 			}
 			factory := NewFactory()
-			mgp, err := factory.CreateMetricsProcessor(
-				context.Background(),
-				processortest.NewNopSettings(),
+			mgp, err := factory.CreateMetrics(
+				t.Context(),
+				processortest.NewNopSettings(metadata.Type),
 				cfg,
 				next,
 			)
@@ -130,14 +147,14 @@ func TestCumulativeToDeltaProcessor(t *testing.T) {
 
 			caps := mgp.Capabilities()
 			assert.True(t, caps.MutatesData)
-			ctx := context.Background()
-			require.NoError(t, mgp.Start(ctx, nil))
+			ctx := t.Context()
+			require.NoError(t, mgp.Start(ctx, componenttest.NewNopHost()))
 
-			cErr := mgp.ConsumeMetrics(context.Background(), test.inMetrics)
-			assert.Nil(t, cErr)
+			cErr := mgp.ConsumeMetrics(t.Context(), test.inMetrics)
+			assert.NoError(t, cErr)
 			got := next.AllMetrics()
 
-			require.Equal(t, 1, len(got))
+			require.Len(t, got, 1)
 			require.Equal(t, test.outMetrics.ResourceMetrics().Len(), got[0].ResourceMetrics().Len())
 
 			expectedMetrics := test.outMetrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
@@ -150,6 +167,7 @@ func TestCumulativeToDeltaProcessor(t *testing.T) {
 				aM := actualMetrics.At(i)
 
 				require.Equal(t, eM.Name(), aM.Name())
+				require.Equal(t, eM.Unit(), aM.Unit())
 
 				if eM.Type() == pmetric.MetricTypeGauge {
 					eDataPoints := eM.Gauge().DataPoints()
@@ -172,7 +190,6 @@ func TestCumulativeToDeltaProcessor(t *testing.T) {
 						require.Equal(t, eDataPoints.At(j).DoubleValue(), aDataPoints.At(j).DoubleValue())
 					}
 				}
-
 			}
 
 			require.NoError(t, mgp.Shutdown(ctx))
@@ -190,6 +207,7 @@ func generateSumMetrics(tm testMetric) pmetric.Metrics {
 	for i, name := range tm.metricNames {
 		m := ms.AppendEmpty()
 		m.SetName(name)
+		m.SetUnit(tm.metricUnit)
 		sum := m.SetEmptySum()
 		sum.SetIsMonotonic(true)
 
@@ -229,6 +247,7 @@ func generateGaugeMetrics(tm testMetric) pmetric.Metrics {
 	for i, name := range tm.metricNames {
 		m := ms.AppendEmpty()
 		m.SetName(name)
+		m.SetUnit(tm.metricUnit)
 		dps := m.SetEmptyGauge().DataPoints()
 		if i < len(tm.metricValues) {
 			for _, value := range tm.metricValues[i] {

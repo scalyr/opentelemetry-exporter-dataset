@@ -5,44 +5,49 @@ package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
-	"fmt"
-	"regexp"
+	"errors"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 )
 
-type IsMatchArguments[K any] struct {
+type isMatchArguments[K any] struct {
 	Target  ottl.StringLikeGetter[K]
-	Pattern string
+	Pattern ottl.StringGetter[K]
 }
 
+// NewIsMatchFactory returns a factory for the IsMatch OTTL function.
+// See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/pkg/ottl/ottlfuncs/README.md#ismatch
 func NewIsMatchFactory[K any]() ottl.Factory[K] {
-	return ottl.NewFactory("IsMatch", &IsMatchArguments[K]{}, createIsMatchFunction[K])
+	return ottl.NewFactory("IsMatch", &isMatchArguments[K]{}, createIsMatchFunction[K])
 }
 
 func createIsMatchFunction[K any](_ ottl.FunctionContext, oArgs ottl.Arguments) (ottl.ExprFunc[K], error) {
-	args, ok := oArgs.(*IsMatchArguments[K])
+	args, ok := oArgs.(*isMatchArguments[K])
 
 	if !ok {
-		return nil, fmt.Errorf("IsMatchFactory args must be of type *IsMatchArguments[K]")
+		return nil, errors.New("IsMatchFactory args must be of type *isMatchArguments[K]")
 	}
 
 	return isMatch(args.Target, args.Pattern)
 }
 
-func isMatch[K any](target ottl.StringLikeGetter[K], pattern string) (ottl.ExprFunc[K], error) {
-	compiledPattern, err := regexp.Compile(pattern)
+func isMatch[K any](target ottl.StringLikeGetter[K], pattern ottl.StringGetter[K]) (ottl.ExprFunc[K], error) {
+	compiledPattern, err := newDynamicRegex("IsMatch", pattern)
 	if err != nil {
-		return nil, fmt.Errorf("the pattern supplied to IsMatch is not a valid regexp pattern: %w", err)
+		return nil, err
 	}
 	return func(ctx context.Context, tCtx K) (any, error) {
-		val, err := target.Get(ctx, tCtx)
+		cp, err := compiledPattern.compile(ctx, tCtx)
 		if err != nil {
 			return nil, err
 		}
-		if val == nil {
+		val, ok, err := target.Get(ctx, tCtx)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			return false, nil
 		}
-		return compiledPattern.MatchString(*val), nil
+		return compiledPattern.matchString(cp, val), nil
 	}, nil
 }

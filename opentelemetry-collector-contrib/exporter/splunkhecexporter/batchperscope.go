@@ -20,8 +20,9 @@ type perScopeBatcher struct {
 	next             consumer.Logs
 }
 
+// Capabilities returns capabilities of the next consumer because perScopeBatcher doesn't mutate data itself.
 func (rb *perScopeBatcher) Capabilities() consumer.Capabilities {
-	return consumer.Capabilities{MutatesData: false}
+	return rb.next.Capabilities()
 }
 
 func (rb *perScopeBatcher) ConsumeLogs(ctx context.Context, logs plog.Logs) error {
@@ -105,7 +106,7 @@ func (rb *perScopeBatcher) ConsumeLogs(ctx context.Context, logs plog.Logs) erro
 	return err
 }
 
-func copyResourceLogs(src plog.ResourceLogs, dest plog.ResourceLogs, isProfiling bool) {
+func copyResourceLogs(src, dest plog.ResourceLogs, isProfiling bool) {
 	src.Resource().CopyTo(dest.Resource())
 	for j := 0; j < src.ScopeLogs().Len(); j++ {
 		sl := src.ScopeLogs().At(j)

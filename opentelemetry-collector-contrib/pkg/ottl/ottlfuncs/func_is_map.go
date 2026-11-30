@@ -5,30 +5,32 @@ package ottlfuncs // import "github.com/open-telemetry/opentelemetry-collector-c
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
 )
 
-type IsMapArguments[K any] struct {
+type isMapArguments[K any] struct {
 	Target ottl.PMapGetter[K]
 }
 
+// NewIsMapFactory returns a factory for the IsMap OTTL function.
+// See https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/pkg/ottl/ottlfuncs/README.md#ismap
 func NewIsMapFactory[K any]() ottl.Factory[K] {
-	return ottl.NewFactory("IsMap", &IsMapArguments[K]{}, createIsMapFunction[K])
+	return ottl.NewFactory("IsMap", &isMapArguments[K]{}, createIsMapFunction[K])
 }
 
 func createIsMapFunction[K any](_ ottl.FunctionContext, oArgs ottl.Arguments) (ottl.ExprFunc[K], error) {
-	args, ok := oArgs.(*IsMapArguments[K])
+	args, ok := oArgs.(*isMapArguments[K])
 
 	if !ok {
-		return nil, fmt.Errorf("IsMapFactory args must be of type *IsMapArguments[K]")
+		return nil, errors.New("IsMapFactory args must be of type *isMapArguments[K]")
 	}
 
 	return isMap(args.Target), nil
 }
 
-// nolint:errorlint
+//nolint:errorlint
 func isMap[K any](target ottl.PMapGetter[K]) ottl.ExprFunc[K] {
 	return func(ctx context.Context, tCtx K) (any, error) {
 		_, err := target.Get(ctx, tCtx)

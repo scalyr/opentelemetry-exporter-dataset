@@ -11,6 +11,9 @@ on:
       - "**/README.md"
   merge_group:
 
+permissions:
+  contents: read
+
 # Do not cancel this workflow on main. See https://github.com/open-telemetry/opentelemetry-collector-contrib/pull/16616
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -20,40 +23,38 @@ env:
   # Make sure to exit early if cache segment download times out after 2 minutes.
   # We limit cache download as a whole to 5 minutes.
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+  # Distinct spellings of the same proxy joined by `|` make Go retry any fetch error. Keep in sync with Makefile.Common.
+  GOPROXY: "https://proxy.golang.org|https://proxy.golang.org/|https://proxy.golang.org:443,direct"
 
 jobs:
   prometheus-compliance-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: ${{ github.actor != 'dependabot[bot]' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: opentelemetry-collector-contrib
-      - uses: actions/setup-go@v5
+          persist-credentials: false
+      - run: opentelemetry-collector-contrib/.github/workflows/scripts/free-disk-space.sh
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.21.12"
+          go-version: oldstable
           cache: false
-      - name: Cache Go
-        id: go-cache
-        timeout-minutes: 5
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/go/bin
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: prometheus-${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
+      - name: Install dependencies
+        working-directory: opentelemetry-collector-contrib
+        run: make -j8 gomoddownload
+      - run: make genotelcontribcol
+        working-directory: opentelemetry-collector-contrib
       - run: make otelcontribcol
         working-directory: opentelemetry-collector-contrib
-      - name: Checkout compliance repo
-        uses: actions/checkout@v4
-        with:
-          repository: prometheus/compliance
-          path: compliance
-      - name: Copy binary to compliance directory
-        # The required name of the downloaded artifact is `otelcol_0.42.0_linux_amd64`, so we place the collector contrib artifact under the same name in the bin folder to run.
-        # Source: https://github.com/prometheus/compliance/blob/12cbdf92abf7737531871ab7620a2de965fc5382/remote_write_sender/targets/otel.go#L8
-        run: mkdir compliance/remote_write_sender/bin && cp opentelemetry-collector-contrib/bin/otelcontribcol_linux_amd64 compliance/remote_write_sender/bin/otelcol_0.42.0_linux_amd64
-      - name: Run compliance tests
-        run: go test -v --tags=compliance -run "TestRemoteWrite/otel/.+" ./ |& tee ./test-report.txt
-        working-directory: compliance/remote_write_sender
+      - name: Run remote write sender compliance tests
+        working-directory: opentelemetry-collector-contrib/exporter/prometheusremotewriteexporter/compliance
+        run: |
+          set -o pipefail
+          go test -v -count=1 ./ |& tee ./test-report.txt
+      - name: Run remote write receiver compliance tests
+        working-directory: opentelemetry-collector-contrib/receiver/prometheusremotewritereceiver/compliance
+        run: |
+          set -o pipefail
+          go test -v -count=1 ./ |& tee ./test-report.txt
+      - run: opentelemetry-collector-contrib/.github/workflows/scripts/check-disk-space.sh

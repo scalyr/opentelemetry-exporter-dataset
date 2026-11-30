@@ -11,18 +11,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/confighttp"
+	"go.opentelemetry.io/collector/config/confignet"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
@@ -30,35 +34,45 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/splunkhecexporter"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/sharedcomponent"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/splunk"
+	translator "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/translator/splunk"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/splunkhecreceiver/internal/metadata"
 )
 
 func assertHecSuccessResponse(t *testing.T, resp *http.Response, body any) {
 	status := resp.StatusCode
 	assert.Equal(t, http.StatusOK, status)
-	assert.Equal(t, httpJSONTypeHeader, resp.Header.Get(httpContentTypeHeader))
+	assert.Equal(t, "application/json", resp.Header.Get(httpContentTypeHeader))
 	assert.Equal(t, map[string]any{"code": float64(0), "text": "Success"}, body)
 }
 
 func assertHecSuccessResponseWithAckID(t *testing.T, resp *http.Response, body any, ackID uint64) {
 	status := resp.StatusCode
 	assert.Equal(t, http.StatusOK, status)
-	assert.Equal(t, httpJSONTypeHeader, resp.Header.Get(httpContentTypeHeader))
+	assert.Equal(t, "application/json", resp.Header.Get(httpContentTypeHeader))
 	assert.Equal(t, map[string]any{"code": float64(0), "text": "Success", "ackId": float64(ackID)}, body)
 }
 
-func Test_splunkhecreceiver_NewLogsReceiver(t *testing.T) {
+func Test_splunkhecreceiver_NewReceiver(t *testing.T) {
 	defaultConfig := createDefaultConfig().(*Config)
 	emptyEndpointConfig := createDefaultConfig().(*Config)
-	emptyEndpointConfig.Endpoint = ""
+	emptyEndpointConfig.ServerConfig.NetAddr.Endpoint = ""
 	type args struct {
 		config       Config
 		logsConsumer consumer.Logs
 	}
+	happyPathServerConfig := confighttp.NewDefaultServerConfig()
+	happyPathServerConfig.NetAddr = confignet.AddrConfig{
+		Transport: "tcp",
+		Endpoint:  "localhost:1234",
+	}
+
 	tests := []struct {
 		name    string
 		args    args
@@ -83,9 +97,7 @@ func Test_splunkhecreceiver_NewLogsReceiver(t *testing.T) {
 			name: "happy_path",
 			args: args{
 				config: Config{
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: "localhost:1234",
-					},
+					ServerConfig: happyPathServerConfig,
 				},
 				logsConsumer: consumertest.NewNop(),
 			},
@@ -93,60 +105,7 @@ func Test_splunkhecreceiver_NewLogsReceiver(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := newLogsReceiver(receivertest.NewNopSettings(), tt.args.config, tt.args.logsConsumer)
-			assert.Equal(t, tt.wantErr, err)
-			if err == nil {
-				assert.NotNil(t, got)
-			} else {
-				assert.Nil(t, got)
-			}
-		})
-	}
-}
-
-func Test_splunkhecreceiver_NewMetricsReceiver(t *testing.T) {
-	defaultConfig := createDefaultConfig().(*Config)
-	emptyEndpointConfig := createDefaultConfig().(*Config)
-	emptyEndpointConfig.Endpoint = ""
-	type args struct {
-		config          Config
-		metricsConsumer consumer.Metrics
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr error
-	}{
-		{
-			name: "empty_endpoint",
-			args: args{
-				config:          *emptyEndpointConfig,
-				metricsConsumer: new(consumertest.MetricsSink),
-			},
-			wantErr: errEmptyEndpoint,
-		},
-		{
-			name: "default_endpoint",
-			args: args{
-				config:          *defaultConfig,
-				metricsConsumer: consumertest.NewNop(),
-			},
-		},
-		{
-			name: "happy_path",
-			args: args{
-				config: Config{
-					ServerConfig: confighttp.ServerConfig{
-						Endpoint: "localhost:1234",
-					},
-				},
-				metricsConsumer: consumertest.NewNop(),
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := newMetricsReceiver(receivertest.NewNopSettings(), tt.args.config, tt.args.metricsConsumer)
+			got, err := newReceiver(receivertest.NewNopSettings(metadata.Type), tt.args.config)
 			assert.Equal(t, tt.wantErr, err)
 			if err == nil {
 				assert.NotNil(t, got)
@@ -159,7 +118,7 @@ func Test_splunkhecreceiver_NewMetricsReceiver(t *testing.T) {
 
 func Test_splunkhecReceiver_handleReq(t *testing.T) {
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
 
 	currentTime := float64(time.Now().UnixNano()) / 1e6
 	splunkMsg := buildSplunkHecMsg(currentTime, 3)
@@ -173,7 +132,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 	}{
 		{
 			name: "incorrect_method",
-			req:  httptest.NewRequest("PUT", "http://localhost/foo", nil),
+			req:  httptest.NewRequest(http.MethodPut, "http://localhost/foo", http.NoBody),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
 				status := resp.StatusCode
 				assert.Equal(t, http.StatusBadRequest, status)
@@ -185,7 +144,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("Content-Type", "application/not-json")
 				return req
 			}(),
@@ -199,9 +158,218 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 			},
 		},
 		{
+			name: "multiple events",
+			req: func() *http.Request {
+				splunkMsg2 := buildSplunkHecMsg(currentTime, 1)
+				splunkMsg3 := buildSplunkHecMsg(currentTime, 2)
+				splunkMetricMsg := buildSplunkHecMetricsMsg("metric", currentTime, 10, 2)
+				splunkMetricMsg2 := buildSplunkHecMetricsMsg("metric", currentTime, 13, 2)
+
+				msgBytes, err := json.Marshal(splunkMsg)
+				require.NoError(t, err)
+
+				msgBytes2, err := json.Marshal(splunkMsg2)
+				require.NoError(t, err)
+
+				msgBytes3, err := json.Marshal(splunkMsg3)
+				require.NoError(t, err)
+
+				metricMsgBytes, err := json.Marshal(splunkMetricMsg)
+				require.NoError(t, err)
+
+				metricMsgBytes2, err := json.Marshal(splunkMetricMsg2)
+				require.NoError(t, err)
+
+				combined := strings.Join(
+					[]string{
+						string(msgBytes),
+						string(msgBytes2),
+						string(msgBytes3),
+						string(metricMsgBytes),
+						string(metricMsgBytes2),
+					},
+					"",
+				)
+
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader([]byte(combined)))
+				req.Header.Set("Content-Type", "application/not-json")
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				status := resp.StatusCode
+				assert.Equal(t, http.StatusOK, status)
+				assert.Equal(t, map[string]any{
+					"text": "Success",
+					"code": float64(0),
+				}, body)
+			},
+			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
+				assert.Len(t, sink.AllLogs(), 1)
+				assert.Equal(t, 3, sink.LogRecordCount())
+			},
+			assertMetricsSink: func(t *testing.T, sink *consumertest.MetricsSink) {
+				assert.Len(t, sink.AllMetrics(), 1)
+				assert.Equal(t, 2, sink.DataPointCount())
+			},
+		},
+		{
+			name: "empty JSON array",
+			req: func() *http.Request {
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader([]byte("[]")))
+				req.Header.Set("Content-Type", "application/not-json")
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				status := resp.StatusCode
+				assert.Equal(t, http.StatusBadRequest, status)
+				assert.Equal(t, map[string]any{
+					"text": "No data",
+					"code": float64(5),
+				}, body)
+			},
+		},
+		{
+			name: "one object in JSON array",
+			req: func() *http.Request {
+				messages := []*translator.Event{splunkMsg}
+
+				msgBytes, err := json.Marshal(messages)
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
+				req.Header.Set("Content-Type", "application/not-json")
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				status := resp.StatusCode
+				assert.Equal(t, http.StatusOK, status)
+				assert.Equal(t, map[string]any{
+					"text": "Success",
+					"code": float64(0),
+				}, body)
+			},
+			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
+				assert.Len(t, sink.AllLogs(), 1)
+				assert.Equal(t, 1, sink.LogRecordCount())
+			},
+		},
+		{
+			name: "multiple objects in JSON array",
+			req: func() *http.Request {
+				splunkMsg2 := buildSplunkHecMsg(currentTime, 1)
+				splunkMsg3 := buildSplunkHecMsg(currentTime, 2)
+				splunkMetricMsg := buildSplunkHecMetricsMsg("metric", currentTime, 10, 2)
+				splunkMetricMsg2 := buildSplunkHecMetricsMsg("metric", currentTime, 13, 2)
+
+				messages := []*translator.Event{splunkMsg, splunkMsg2, splunkMsg3, splunkMetricMsg, splunkMetricMsg2}
+
+				msgBytes, err := json.Marshal(messages)
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
+				req.Header.Set("Content-Type", "application/not-json")
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				status := resp.StatusCode
+				assert.Equal(t, http.StatusOK, status)
+				assert.Equal(t, map[string]any{
+					"text": "Success",
+					"code": float64(0),
+				}, body)
+			},
+			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
+				assert.Len(t, sink.AllLogs(), 1)
+				assert.Equal(t, 3, sink.LogRecordCount())
+			},
+			assertMetricsSink: func(t *testing.T, sink *consumertest.MetricsSink) {
+				assert.Len(t, sink.AllMetrics(), 1)
+				assert.Equal(t, 2, sink.DataPointCount())
+			},
+		},
+		{
+			name: "multiple JSON array",
+			req: func() *http.Request {
+				splunkMsg2 := buildSplunkHecMsg(currentTime, 1)
+				splunkMsg3 := buildSplunkHecMsg(currentTime, 2)
+
+				messages1 := []*translator.Event{splunkMsg, splunkMsg2}
+				messages2 := []*translator.Event{splunkMsg3}
+
+				msgBytes, err := json.Marshal(messages1)
+				require.NoError(t, err)
+
+				msgBytes2, err := json.Marshal(messages2)
+				require.NoError(t, err)
+
+				combined := string(msgBytes) + string(msgBytes2)
+
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader([]byte(combined)))
+				req.Header.Set("Content-Type", "application/not-json")
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				status := resp.StatusCode
+				assert.Equal(t, http.StatusBadRequest, status)
+				assert.Equal(t, map[string]any{"code": float64(6), "text": "Invalid data format"}, body)
+			},
+		},
+		{
+			name: "JSON array first with objects",
+			req: func() *http.Request {
+				splunkMsg2 := buildSplunkHecMsg(currentTime, 1)
+				splunkMsg3 := buildSplunkHecMsg(currentTime, 2)
+
+				messages := []*translator.Event{splunkMsg, splunkMsg2}
+
+				msgBytes, err := json.Marshal(messages)
+				require.NoError(t, err)
+
+				msgBytes2, err := json.Marshal(splunkMsg3)
+				require.NoError(t, err)
+
+				combined := string(msgBytes) + string(msgBytes2)
+
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader([]byte(combined)))
+				req.Header.Set("Content-Type", "application/not-json")
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				status := resp.StatusCode
+				assert.Equal(t, http.StatusBadRequest, status)
+				assert.Equal(t, map[string]any{"code": float64(6), "text": "Invalid data format"}, body)
+			},
+		},
+		{
+			name: "objects first with JSON array",
+			req: func() *http.Request {
+				splunkMsg2 := buildSplunkHecMsg(currentTime, 1)
+				splunkMsg3 := buildSplunkHecMsg(currentTime, 2)
+
+				messages := []*translator.Event{splunkMsg, splunkMsg2}
+
+				msgBytes, err := json.Marshal(messages)
+				require.NoError(t, err)
+
+				msgBytes2, err := json.Marshal(splunkMsg3)
+				require.NoError(t, err)
+
+				combined := string(msgBytes2) + string(msgBytes)
+
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader([]byte(combined)))
+				req.Header.Set("Content-Type", "application/not-json")
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				status := resp.StatusCode
+				assert.Equal(t, http.StatusBadRequest, status)
+				assert.Equal(t, map[string]any{"code": float64(6), "text": "Invalid data format"}, body)
+			},
+		},
+		{
 			name: "incorrect_content_encoding",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/foo", nil)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", http.NoBody)
 				req.Header.Set("Content-Encoding", "superzipper")
 				return req
 			}(),
@@ -214,7 +382,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 		{
 			name: "bad_data_in_body",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader([]byte{1, 2, 3, 4}))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader([]byte{1, 2, 3, 4}))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -226,7 +394,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 		{
 			name: "empty_body",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(nil))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(nil))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -240,7 +408,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(`{"foo":"bar"}`)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -256,7 +424,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 				nilEventMsg.Event = nil
 				msgBytes, err := json.Marshal(nilEventMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -272,7 +440,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 				blankEventMsg.Event = ""
 				msgBytes, err := json.Marshal(blankEventMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -286,35 +454,59 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
 				assertHecSuccessResponse(t, resp, body)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 1, len(sink.AllLogs()))
+				assert.Len(t, sink.AllLogs(), 1)
 			},
 			assertMetricsSink: func(t *testing.T, sink *consumertest.MetricsSink) {
-				assert.Equal(t, 0, len(sink.AllMetrics()))
+				assert.Empty(t, sink.AllMetrics())
 			},
 		},
 		{
 			name: "metric_msg_accepted",
 			req: func() *http.Request {
-				msgBytes, err := json.Marshal(buildSplunkHecMetricsMsg(3, 4, 3))
+				msgBytes, err := json.Marshal(buildSplunkHecMetricsMsg("metric", 3, 4, 3))
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
 				assertHecSuccessResponse(t, resp, body)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 0, len(sink.AllLogs()))
+				assert.Empty(t, sink.AllLogs())
 			},
 			assertMetricsSink: func(t *testing.T, sink *consumertest.MetricsSink) {
-				assert.Equal(t, 1, len(sink.AllMetrics()))
+				assert.Len(t, sink.AllMetrics(), 1)
+			},
+		},
+		{
+			name: "metric_msg_with_dashes",
+			req: func() *http.Request {
+				e := buildSplunkHecMetricsMsg("metric", 3, 4, 3)
+				delete(e.Fields, "metric_name:foo")
+				e.Fields["metric_name:name-with-dashes"] = 42
+				msgBytes, err := json.Marshal(e)
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
+				return req
+			}(),
+			assertResponse: func(t *testing.T, resp *http.Response, body any) {
+				assertHecSuccessResponse(t, resp, body)
+			},
+			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
+				assert.Empty(t, sink.AllLogs())
+			},
+			assertMetricsSink: func(t *testing.T, sink *consumertest.MetricsSink) {
+				assert.Len(t, sink.AllMetrics(), 1)
+				assert.Equal(t, 1, sink.AllMetrics()[0].MetricCount())
+				m := sink.AllMetrics()[0].ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
+				assert.Equal(t, "name-with-dashes", m.Name())
 			},
 		},
 		{
@@ -329,7 +521,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, gzipWriter.Close())
 
-				req := httptest.NewRequest("POST", "http://localhost/foo", &buf)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", &buf)
 				req.Header.Set("Content-Encoding", "gzip")
 				return req
 			}(),
@@ -343,7 +535,7 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
 
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("Content-Encoding", "gzip")
 				return req
 			}(),
@@ -361,9 +553,9 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 			metricsSink := new(consumertest.MetricsSink)
 			f := NewFactory()
 
-			_, err := f.CreateLogsReceiver(context.Background(), receivertest.NewNopSettings(), config, sink)
+			_, err := f.CreateLogs(t.Context(), receivertest.NewNopSettings(metadata.Type), config, sink)
 			assert.NoError(t, err)
-			rcv, err := f.CreateMetricsReceiver(context.Background(), receivertest.NewNopSettings(), config, metricsSink)
+			rcv, err := f.CreateMetrics(t.Context(), receivertest.NewNopSettings(metadata.Type), config, metricsSink)
 			assert.NoError(t, err)
 
 			r := rcv.(*sharedcomponent.SharedComponent).Component.(*splunkReceiver)
@@ -390,20 +582,186 @@ func Test_splunkhecReceiver_handleReq(t *testing.T) {
 	}
 }
 
+// deadlineRecorder records SetWriteDeadline calls so tests can assert the deadline is extended.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.deadlines = append(d.deadlines, t)
+	return nil
+}
+
+func Test_handleReq_extendsWriteDeadlineOnProgress(t *testing.T) {
+	config := createDefaultConfig().(*Config)
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0"
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
+	require.NoError(t, err)
+	rcv.logsConsumer = new(consumertest.LogsSink)
+
+	splunkMsg := buildSplunkHecMsg(float64(time.Now().UnixNano())/1e6, 5)
+	msgBytes, err := json.Marshal(splunkMsg)
+	require.NoError(t, err)
+
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
+	rcv.handleReq(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Result().StatusCode)
+	require.NotEmpty(t, rec.deadlines, "expected the write deadline to be extended while the request body is read")
+	for _, d := range rec.deadlines {
+		assert.True(t, d.After(time.Now()), "extended write deadline should be in the future")
+	}
+}
+
+func Test_handleRawReq_extendsWriteDeadlineOnProgress(t *testing.T) {
+	config := createDefaultConfig().(*Config)
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0"
+	config.RawPath = "/foo"
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
+	require.NoError(t, err)
+	rcv.logsConsumer = new(consumertest.LogsSink)
+
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", strings.NewReader("foo\nbar\nbaz"))
+	rcv.handleRawReq(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Result().StatusCode)
+	require.NotEmpty(t, rec.deadlines, "expected the write deadline to be extended while the raw request body is read")
+	for _, d := range rec.deadlines {
+		assert.True(t, d.After(time.Now()), "extended write deadline should be in the future")
+	}
+}
+
+func Test_handleReq_writeDeadlineDisabledWhenWriteTimeoutZero(t *testing.T) {
+	config := createDefaultConfig().(*Config)
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0"
+	config.ServerConfig.WriteTimeout = 0
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
+	require.NoError(t, err)
+	rcv.logsConsumer = new(consumertest.LogsSink)
+
+	splunkMsg := buildSplunkHecMsg(float64(time.Now().UnixNano())/1e6, 5)
+	msgBytes, err := json.Marshal(splunkMsg)
+	require.NoError(t, err)
+
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
+	rcv.handleReq(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Result().StatusCode)
+	require.Empty(t, rec.deadlines, "write deadline must not be manipulated when WriteTimeout is disabled")
+}
+
+func Test_handleReq_logsWriteDeadlineError(t *testing.T) {
+	config := createDefaultConfig().(*Config)
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0"
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
+	require.NoError(t, err)
+	rcv.logsConsumer = new(consumertest.LogsSink)
+
+	core, observed := observer.New(zap.DebugLevel)
+	rcv.settings.Logger = zap.New(core)
+
+	splunkMsg := buildSplunkHecMsg(float64(time.Now().UnixNano())/1e6, 5)
+	msgBytes, err := json.Marshal(splunkMsg)
+	require.NoError(t, err)
+
+	// A plain ResponseRecorder has no SetWriteDeadline, so the Unwrap chain fails and every call errors.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
+	rcv.handleReq(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Result().StatusCode)
+	require.NotEmpty(t, observed.FilterMessageSnippet("write deadline").All(),
+		"expected a debug log when SetWriteDeadline fails so a broken Unwrap chain is diagnosable")
+}
+
+// recordingConn records SetWriteDeadline calls to prove the deadline reaches the real
+// connection through the confighttp/otelhttp Unwrap chain.
+type recordingConn struct {
+	net.Conn
+	writeDeadlines *atomic.Int64
+}
+
+func (c *recordingConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadlines.Add(1)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+type recordingListener struct {
+	net.Listener
+	writeDeadlines *atomic.Int64
+}
+
+func (l *recordingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return conn, err
+	}
+	return &recordingConn{Conn: conn, writeDeadlines: l.writeDeadlines}, nil
+}
+
+func Test_writeDeadlineExtendedThroughRealServerChain(t *testing.T) {
+	config := createDefaultConfig().(*Config)
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0"
+	config.RawPath = "/foo"
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
+	require.NoError(t, err)
+	rcv.logsConsumer = new(consumertest.LogsSink)
+
+	// Same handler chain Start builds, wrapped with the real confighttp/otelhttp middleware via ToServer.
+	mx := http.NewServeMux()
+	mx.HandleFunc(config.RawPath, rcv.handleRawReq)
+	mx.HandleFunc("/", rcv.handleReq)
+	server, err := config.ServerConfig.ToServer(
+		t.Context(),
+		componenttest.NewNopHost().GetExtensions(),
+		rcv.settings.TelemetrySettings,
+		mx,
+	)
+	require.NoError(t, err)
+
+	rawListener, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+	writeDeadlines := &atomic.Int64{}
+	ln := &recordingListener{Listener: rawListener, writeDeadlines: writeDeadlines}
+	go func() { _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	// A large body forces many progress reads, so a working Unwrap chain drives
+	// SetWriteDeadline on the real conn far more than the server's single arming would.
+	var body strings.Builder
+	for range 20000 {
+		body.WriteString("some raw log line to fill the body with progress\n")
+	}
+	url := "http://" + rawListener.Addr().String() + "/foo"
+	resp, err := http.Post(url, "text/plain", strings.NewReader(body.String())) //nolint:gosec // G107: url targets a localhost test server
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	require.Eventually(t, func() bool {
+		return writeDeadlines.Load() > 5
+	}, 5*time.Second, 10*time.Millisecond,
+		"expected the write deadline to be extended on the real connection through ResponseController.Unwrap")
+}
+
 func Test_consumer_err(t *testing.T) {
 	currentTime := float64(time.Now().UnixNano()) / 1e6
 	splunkMsg := buildSplunkHecMsg(currentTime, 5)
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
-	rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, consumertest.NewErr(errors.New("bad consumer")))
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 	assert.NoError(t, err)
+	rcv.logsConsumer = consumertest.NewErr(errors.New("bad consumer"))
 
-	r := rcv.(*splunkReceiver)
 	w := httptest.NewRecorder()
 	msgBytes, err := json.Marshal(splunkMsg)
 	require.NoError(t, err)
-	req := httptest.NewRequest("POST", "http://localhost", bytes.NewReader(msgBytes))
-	r.handleReq(w, req)
+	req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
+	rcv.handleReq(w, req)
 
 	resp := w.Result()
 	defer resp.Body.Close()
@@ -419,19 +777,19 @@ func Test_consumer_err(t *testing.T) {
 
 func Test_consumer_err_metrics(t *testing.T) {
 	currentTime := float64(time.Now().UnixNano()) / 1e6
-	splunkMsg := buildSplunkHecMetricsMsg(currentTime, 13, 2)
+	splunkMsg := buildSplunkHecMetricsMsg("metric", currentTime, 13, 2)
 	assert.True(t, splunkMsg.IsMetric())
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint\
-	rcv, err := newMetricsReceiver(receivertest.NewNopSettings(), *config, consumertest.NewErr(errors.New("bad consumer")))
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint\
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 	assert.NoError(t, err)
+	rcv.metricsConsumer = consumertest.NewErr(errors.New("bad consumer"))
 
-	r := rcv.(*splunkReceiver)
 	w := httptest.NewRecorder()
 	msgBytes, err := json.Marshal(splunkMsg)
 	require.NoError(t, err)
-	req := httptest.NewRequest("POST", "http://localhost", bytes.NewReader(msgBytes))
-	r.handleReq(w, req)
+	req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
+	rcv.handleReq(w, req)
 
 	resp := w.Result()
 	defer resp.Body.Close()
@@ -448,28 +806,34 @@ func Test_consumer_err_metrics(t *testing.T) {
 func Test_splunkhecReceiver_TLS(t *testing.T) {
 	addr := testutil.GetAvailableLocalAddress(t)
 	cfg := createDefaultConfig().(*Config)
-	cfg.Endpoint = addr
-	cfg.TLSSetting = &configtls.ServerConfig{
+	cfg.ServerConfig.NetAddr.Endpoint = addr
+	cfg.ServerConfig.TLS = configoptional.Some(configtls.ServerConfig{
 		Config: configtls.Config{
 			CertFile: "./testdata/server.crt",
 			KeyFile:  "./testdata/server.key",
 		},
-	}
+	})
 	sink := new(consumertest.LogsSink)
-	set := receivertest.NewNopSettings()
-	set.ReportStatus = func(event *component.StatusEvent) {
-		assert.NoError(t, event.Err())
-	}
-	r, err := newLogsReceiver(set, *cfg, sink)
+	set := receivertest.NewNopSettings(metadata.Type)
+	r, err := newReceiver(set, *cfg)
 	require.NoError(t, err)
+	r.logsConsumer = sink
 	defer func() {
-		require.NoError(t, r.Shutdown(context.Background()))
+		require.NoError(t, r.Shutdown(t.Context()))
 	}()
 
-	require.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()), "should not have failed to start log reception")
-	require.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()), "should not fail to start log on second Start call")
+	require.NoError(t, r.Start(t.Context(), &nopHost{
+		reportFunc: func(event *componentstatus.Event) {
+			assert.NoError(t, event.Err())
+		},
+	}), "should not have failed to start log reception")
+	require.NoError(t, r.Start(t.Context(), &nopHost{
+		reportFunc: func(event *componentstatus.Event) {
+			assert.NoError(t, event.Err())
+		},
+	}), "should not fail to start log on second Start call")
 	defer func() {
-		require.NoError(t, r.Shutdown(context.Background()))
+		require.NoError(t, r.Shutdown(t.Context()))
 	}()
 
 	// If there are errors reported through ReportStatus this will retrieve it.
@@ -494,11 +858,11 @@ func Test_splunkhecReceiver_TLS(t *testing.T) {
 	t.Log("Sending Splunk HEC data Request")
 
 	body, err := json.Marshal(buildSplunkHecMsg(sec, 0))
-	require.NoError(t, err, fmt.Sprintf("failed to marshal Splunk message: %v", err))
+	require.NoErrorf(t, err, "failed to marshal Splunk message: %v", err)
 
-	url := fmt.Sprintf("https://%s", addr)
+	url := "https://" + addr
 
-	req, err := http.NewRequestWithContext(context.Background(), "POST", url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(body))
 	require.NoErrorf(t, err, "should have no errors with new request: %v", err)
 
 	tlscs := configtls.ClientConfig{
@@ -509,7 +873,7 @@ func Test_splunkhecReceiver_TLS(t *testing.T) {
 		},
 		ServerName: "localhost",
 	}
-	tls, errTLS := tlscs.LoadTLSConfig(context.Background())
+	tls, errTLS := tlscs.LoadTLSConfig(t.Context())
 	assert.NoError(t, errTLS)
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -524,7 +888,8 @@ func Test_splunkhecReceiver_TLS(t *testing.T) {
 	t.Log("Splunk HEC Request Received")
 
 	got := sink.AllLogs()
-	require.Equal(t, 1, len(got))
+	require.Len(t, got, 1)
+	clearObservedTimestamps(got[0])
 	assert.Equal(t, want, got[0])
 }
 
@@ -593,8 +958,8 @@ func Test_splunkhecReceiver_AccessTokenPassthrough(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			config := createDefaultConfig().(*Config)
-			config.Endpoint = "localhost:0"
-			config.AccessTokenPassthrough = tt.passthrough
+			config.ServerConfig.NetAddr.Endpoint = "localhost:0"
+			config.AccessTokenPassthroughConfig.AccessTokenPassthrough = tt.passthrough
 			accessTokensChan := make(chan string)
 
 			endServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
@@ -610,17 +975,17 @@ func Test_splunkhecReceiver_AccessTokenPassthrough(t *testing.T) {
 			exporterConfig.SourceType = "defaultsourcetype"
 			exporterConfig.Index = "defaultindex"
 			exporterConfig.DisableCompression = true
-			exporterConfig.Endpoint = endServer.URL
+			exporterConfig.ClientConfig.Endpoint = endServer.URL
 
 			currentTime := float64(time.Now().UnixNano()) / 1e6
-			var splunkhecMsg *splunk.Event
+			var splunkhecMsg *translator.Event
 			if tt.metric {
-				splunkhecMsg = buildSplunkHecMetricsMsg(currentTime, 1.0, 3)
+				splunkhecMsg = buildSplunkHecMetricsMsg("metric", currentTime, 1.0, 3)
 			} else {
 				splunkhecMsg = buildSplunkHecMsg(currentTime, 3)
 			}
 			msgBytes, _ := json.Marshal(splunkhecMsg)
-			req := httptest.NewRequest("POST", "http://localhost", bytes.NewReader(msgBytes))
+			req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
 			if tt.passthrough {
 				if tt.tokenProvided != "" {
 					req.Header.Set("Authorization", "Splunk "+tt.tokenProvided)
@@ -635,33 +1000,33 @@ func Test_splunkhecReceiver_AccessTokenPassthrough(t *testing.T) {
 			}()
 
 			if tt.metric {
-				exporter, err := factory.CreateMetricsExporter(context.Background(), exportertest.NewNopSettings(), exporterConfig)
-				assert.NoError(t, exporter.Start(context.Background(), nil))
+				exporter, err := factory.CreateMetrics(t.Context(), exportertest.NewNopSettings(metadata.Type), exporterConfig)
+				assert.NoError(t, exporter.Start(t.Context(), componenttest.NewNopHost()))
 				defer func() {
-					require.NoError(t, exporter.Shutdown(context.Background()))
+					require.NoError(t, exporter.Shutdown(t.Context()))
 				}()
 				assert.NoError(t, err)
-				rcv, err := newMetricsReceiver(receivertest.NewNopSettings(), *config, exporter)
+				rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 				assert.NoError(t, err)
-				r := rcv.(*splunkReceiver)
+				rcv.metricsConsumer = exporter
 				w := httptest.NewRecorder()
-				r.handleReq(w, req)
+				rcv.handleReq(w, req)
 				resp := w.Result()
 				defer resp.Body.Close()
 				_, err = io.ReadAll(resp.Body)
 				assert.NoError(t, err)
 			} else {
-				exporter, err := factory.CreateLogsExporter(context.Background(), exportertest.NewNopSettings(), exporterConfig)
-				assert.NoError(t, exporter.Start(context.Background(), nil))
+				exporter, err := factory.CreateLogs(t.Context(), exportertest.NewNopSettings(metadata.Type), exporterConfig)
+				assert.NoError(t, exporter.Start(t.Context(), componenttest.NewNopHost()))
 				defer func() {
-					require.NoError(t, exporter.Shutdown(context.Background()))
+					require.NoError(t, exporter.Shutdown(t.Context()))
 				}()
 				assert.NoError(t, err)
-				rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, exporter)
+				rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 				assert.NoError(t, err)
-				r := rcv.(*splunkReceiver)
+				rcv.logsConsumer = exporter
 				w := httptest.NewRecorder()
-				r.handleReq(w, req)
+				rcv.handleReq(w, req)
 				resp := w.Result()
 				defer resp.Body.Close()
 				_, err = io.ReadAll(resp.Body)
@@ -674,7 +1039,6 @@ func Test_splunkhecReceiver_AccessTokenPassthrough(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				assert.Fail(t, "Timeout")
 			}
-
 		})
 	}
 }
@@ -702,7 +1066,7 @@ func Test_Logs_splunkhecReceiver_IndexSourceTypePassthrough(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := createDefaultConfig().(*Config)
-			cfg.Endpoint = "localhost:0"
+			cfg.ServerConfig.NetAddr.Endpoint = "localhost:0"
 
 			receivedSplunkLogs := make(chan []byte)
 			endServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
@@ -719,27 +1083,28 @@ func Test_Logs_splunkhecReceiver_IndexSourceTypePassthrough(t *testing.T) {
 			exporterConfig.SourceType = "defaultsourcetype"
 			exporterConfig.Index = "defaultindex"
 			exporterConfig.DisableCompression = true
-			exporterConfig.Endpoint = endServer.URL
-			exporter, err := factory.CreateLogsExporter(context.Background(), exportertest.NewNopSettings(), exporterConfig)
-			assert.NoError(t, exporter.Start(context.Background(), nil))
+			exporterConfig.ClientConfig.Endpoint = endServer.URL
+			exporter, err := factory.CreateLogs(t.Context(), exportertest.NewNopSettings(metadata.Type), exporterConfig)
+			assert.NoError(t, exporter.Start(t.Context(), componenttest.NewNopHost()))
 			assert.NoError(t, err)
 			defer func() {
-				require.NoError(t, exporter.Shutdown(context.Background()))
+				require.NoError(t, exporter.Shutdown(t.Context()))
 			}()
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *cfg, exporter)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *cfg)
 			assert.NoError(t, err)
+			rcv.logsConsumer = exporter
 
 			currentTime := float64(time.Now().UnixNano()) / 1e6
 			splunkhecMsg := buildSplunkHecMsg(currentTime, 3)
 			splunkhecMsg.Index = tt.index
 			splunkhecMsg.SourceType = tt.sourcetype
 			msgBytes, _ := json.Marshal(splunkhecMsg)
-			req := httptest.NewRequest("POST", "http://localhost", bytes.NewReader(msgBytes))
+			req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
 
 			done := make(chan bool)
 			go func() {
 				got := <-receivedSplunkLogs
-				var event splunk.Event
+				var event translator.Event
 				e := json.Unmarshal(got, &event)
 				assert.NoError(t, e)
 				if tt.index == "" {
@@ -755,9 +1120,8 @@ func Test_Logs_splunkhecReceiver_IndexSourceTypePassthrough(t *testing.T) {
 				done <- true
 			}()
 
-			r := rcv.(*splunkReceiver)
 			w := httptest.NewRecorder()
-			r.handleReq(w, req)
+			rcv.handleReq(w, req)
 			resp := w.Result()
 			respBytes, err := io.ReadAll(resp.Body)
 			assert.NoError(t, err)
@@ -784,25 +1148,40 @@ func Test_Metrics_splunkhecReceiver_IndexSourceTypePassthrough(t *testing.T) {
 		name       string
 		index      string
 		sourcetype string
+		event      string
 	}{
 		{
-			name: "No index, no source type",
+			name:  "No index, no source type",
+			event: "metric",
 		},
 		{
 			name:  "Index, no source type",
 			index: "myindex",
+			event: "metric",
 		},
 		{
 			name:       "Index and source type",
 			index:      "myindex",
 			sourcetype: "source:type",
+			event:      "metric",
+		},
+		{
+			name:  "empty event",
+			event: "",
+		},
+		{
+			name:  "any value event",
+			event: "some event",
+		},
+		{
+			name: "nil event",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := createDefaultConfig().(*Config)
-			cfg.Endpoint = "localhost:0"
+			cfg.ServerConfig.NetAddr.Endpoint = "localhost:0"
 
 			receivedSplunkMetrics := make(chan []byte)
 			endServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
@@ -819,28 +1198,29 @@ func Test_Metrics_splunkhecReceiver_IndexSourceTypePassthrough(t *testing.T) {
 			exporterConfig.SourceType = "defaultsourcetype"
 			exporterConfig.Index = "defaultindex"
 			exporterConfig.DisableCompression = true
-			exporterConfig.Endpoint = endServer.URL
+			exporterConfig.ClientConfig.Endpoint = endServer.URL
 
-			exporter, err := factory.CreateMetricsExporter(context.Background(), exportertest.NewNopSettings(), exporterConfig)
-			assert.NoError(t, exporter.Start(context.Background(), nil))
+			exporter, err := factory.CreateMetrics(t.Context(), exportertest.NewNopSettings(metadata.Type), exporterConfig)
+			assert.NoError(t, exporter.Start(t.Context(), componenttest.NewNopHost()))
 			defer func() {
-				require.NoError(t, exporter.Shutdown(context.Background()))
+				require.NoError(t, exporter.Shutdown(t.Context()))
 			}()
 			assert.NoError(t, err)
-			rcv, err := newMetricsReceiver(receivertest.NewNopSettings(), *cfg, exporter)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *cfg)
 			assert.NoError(t, err)
+			rcv.metricsConsumer = exporter
 
 			currentTime := float64(time.Now().UnixNano()) / 1e6
-			splunkhecMsg := buildSplunkHecMetricsMsg(currentTime, 42, 3)
+			splunkhecMsg := buildSplunkHecMetricsMsg(tt.event, currentTime, 42, 3)
 			splunkhecMsg.Index = tt.index
 			splunkhecMsg.SourceType = tt.sourcetype
 			msgBytes, _ := json.Marshal(splunkhecMsg)
-			req := httptest.NewRequest("POST", "http://localhost", bytes.NewReader(msgBytes))
+			req := httptest.NewRequest(http.MethodPost, "http://localhost", bytes.NewReader(msgBytes))
 
 			done := make(chan bool)
 			go func() {
 				got := <-receivedSplunkMetrics
-				var event splunk.Event
+				var event translator.Event
 				e := json.Unmarshal(got, &event)
 				assert.NoError(t, e)
 				if tt.index == "" {
@@ -856,9 +1236,8 @@ func Test_Metrics_splunkhecReceiver_IndexSourceTypePassthrough(t *testing.T) {
 				done <- true
 			}()
 
-			r := rcv.(*splunkReceiver)
 			w := httptest.NewRecorder()
-			r.handleReq(w, req)
+			rcv.handleReq(w, req)
 			resp := w.Result()
 			respBytes, err := io.ReadAll(resp.Body)
 			defer resp.Body.Close()
@@ -880,30 +1259,30 @@ func Test_Metrics_splunkhecReceiver_IndexSourceTypePassthrough(t *testing.T) {
 	}
 }
 
-func buildSplunkHecMetricsMsg(time float64, value int64, dimensions uint) *splunk.Event {
-	ev := &splunk.Event{
+func buildSplunkHecMetricsMsg(event any, time float64, value int64, dimensions uint) *translator.Event {
+	ev := &translator.Event{
 		Time:  time,
-		Event: "metric",
+		Event: event,
 		Fields: map[string]any{
 			"metric_name:foo": value,
 		},
 	}
-	for dim := uint(0); dim < dimensions; dim++ {
+	for dim := range dimensions {
 		ev.Fields[fmt.Sprintf("k%d", dim)] = fmt.Sprintf("v%d", dim)
 	}
 
 	return ev
 }
 
-func buildSplunkHecMsg(time float64, dimensions uint) *splunk.Event {
-	ev := &splunk.Event{
+func buildSplunkHecMsg(time float64, dimensions uint) *translator.Event {
+	ev := &translator.Event{
 		Time:       time,
 		Event:      "foo",
 		Fields:     map[string]any{},
 		Index:      "myindex",
 		SourceType: "custom:sourcetype",
 	}
-	for dim := uint(0); dim < dimensions; dim++ {
+	for dim := range dimensions {
 		ev.Fields[fmt.Sprintf("k%d", dim)] = fmt.Sprintf("v%d", dim)
 	}
 
@@ -920,18 +1299,18 @@ type badReqBody struct{}
 
 var _ io.ReadCloser = (*badReqBody)(nil)
 
-func (b badReqBody) Read(_ []byte) (n int, err error) {
+func (badReqBody) Read([]byte) (n int, err error) {
 	return 0, errors.New("badReqBody: can't read it")
 }
 
-func (b badReqBody) Close() error {
+func (badReqBody) Close() error {
 	return nil
 }
 
 func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 	t.Parallel()
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
 	config.RawPath = "/foo"
 
 	currentTime := float64(time.Now().UnixNano()) / 1e6
@@ -944,7 +1323,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 	}{
 		{
 			name: "incorrect_method",
-			req:  httptest.NewRequest("PUT", "http://localhost/foo", nil),
+			req:  httptest.NewRequest(http.MethodPut, "http://localhost/foo", http.NoBody),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
 				status := resp.StatusCode
 				assert.Equal(t, http.StatusBadRequest, status)
@@ -954,7 +1333,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 		{
 			name: "incorrect_content_type",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/foo", strings.NewReader("foo\nbar"))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", strings.NewReader("foo\nbar"))
 				req.Header.Set("Content-Type", "application/not-json")
 				return req
 			}(),
@@ -966,7 +1345,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 		{
 			name: "incorrect_content_encoding",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/foo", nil)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", http.NoBody)
 				req.Header.Set("Content-Encoding", "superzipper")
 				return req
 			}(),
@@ -979,7 +1358,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 		{
 			name: "empty_body",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(nil))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(nil))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -992,7 +1371,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 		{
 			name: "two_logs",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/foo", strings.NewReader("foo\nbar"))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", strings.NewReader("foo\nbar"))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, _ any) {
@@ -1005,7 +1384,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -1024,7 +1403,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, gzipWriter.Close())
 
-				req := httptest.NewRequest("POST", "http://localhost/foo", &buf)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", &buf)
 				req.Header.Set("Content-Encoding", "gzip")
 				return req
 			}(),
@@ -1038,7 +1417,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
 
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("Content-Encoding", "gzip")
 				return req
 			}(),
@@ -1054,7 +1433,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
 
-				req := httptest.NewRequest("POST", "http://localhost/service/collector/raw", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/service/collector/raw", bytes.NewReader(msgBytes))
 
 				q := req.URL.Query()
 				q.Add(queryTime, "-5")
@@ -1074,7 +1453,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
 
-				req := httptest.NewRequest("POST", "http://localhost/service/collector/raw", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/service/collector/raw", bytes.NewReader(msgBytes))
 
 				q := req.URL.Query()
 				q.Add(queryTime, "notANumber")
@@ -1093,17 +1472,16 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
-			r := rcv.(*splunkReceiver)
-
-			assert.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+			assert.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, rcv.Shutdown(t.Context()))
 			}()
 			w := httptest.NewRecorder()
-			r.handleRawReq(w, tt.req)
+			rcv.handleRawReq(w, tt.req)
 
 			resp := w.Result()
 			respBytes, err := io.ReadAll(resp.Body)
@@ -1119,6 +1497,7 @@ func Test_splunkhecReceiver_handleRawReq(t *testing.T) {
 		})
 	}
 }
+
 func Test_splunkhecReceiver_Start(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -1146,23 +1525,41 @@ func Test_splunkhecReceiver_Start(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *tt.getConfig(), sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *tt.getConfig())
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
-			r := rcv.(*splunkReceiver)
 			if tt.errorExpected {
-				assert.Error(t, r.Start(context.Background(), componenttest.NewNopHost()))
+				assert.Error(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
 			} else {
-				assert.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+				assert.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
 			}
-			assert.NoError(t, r.Shutdown(context.Background()))
+			assert.NoError(t, rcv.Shutdown(t.Context()))
 		})
 	}
 }
+
+func Test_splunkhecReceiver_ServerTimeoutsFromConfig(t *testing.T) {
+	config := createDefaultConfig().(*Config)
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0"
+	config.ServerConfig.WriteTimeout = 60 * time.Second
+	config.ServerConfig.ReadHeaderTimeout = 5 * time.Second
+
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
+	require.NoError(t, err)
+	rcv.logsConsumer = new(consumertest.LogsSink)
+
+	require.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, rcv.Shutdown(t.Context())) })
+
+	assert.Equal(t, 60*time.Second, rcv.server.WriteTimeout)
+	assert.Equal(t, 5*time.Second, rcv.server.ReadHeaderTimeout)
+}
+
 func Test_splunkhecReceiver_handleAck(t *testing.T) {
 	t.Parallel()
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
 	config.Ack.Path = "/ack"
 	id := component.MustNewID("ack_extension")
 	config.Ack.Extension = &id
@@ -1175,7 +1572,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 	}{
 		{
 			name: "incorrect_method",
-			req:  httptest.NewRequest("PUT", "http://localhost/ack", nil),
+			req:  httptest.NewRequest(http.MethodPut, "http://localhost/ack", http.NoBody),
 			setupMockAckExtension: func() component.Component {
 				return &mockAckExtension{}
 			},
@@ -1188,7 +1585,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 		{
 			name: "no_channel_header",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/ack", nil)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack", http.NoBody)
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
@@ -1203,7 +1600,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 		{
 			name: "invalid_channel_header",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/ack", nil)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack", http.NoBody)
 				req.Header.Set("X-Splunk-Request-Channel", "invalid-id")
 				return req
 			}(),
@@ -1219,7 +1616,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 		{
 			name: "empty_request_body",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/ack", nil)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack", http.NoBody)
 				req.Header.Set("X-Splunk-Request-Channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
@@ -1237,7 +1634,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(buildSplunkHecAckMsg([]uint64{}))
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/ack", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
@@ -1253,7 +1650,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 		{
 			name: "invalid_request_body",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost/ack", bytes.NewReader([]byte(`hi there`)))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack", bytes.NewReader([]byte(`hi there`)))
 				req.Header.Set("X-Splunk-Request-Channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
@@ -1271,7 +1668,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(buildSplunkHecAckMsg([]uint64{1, 2, 3}))
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/ack", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
@@ -1301,7 +1698,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(buildSplunkHecAckMsg([]uint64{1, 2, 3}))
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/ack", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack", bytes.NewReader(msgBytes))
 				req.Header.Set("x-splunk-request-channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
@@ -1331,7 +1728,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(buildSplunkHecAckMsg([]uint64{1, 2, 3}))
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/ack?channel=fbd3036f-0f1c-4e98-b71c-d4cd61213f90", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/ack?channel=fbd3036f-0f1c-4e98-b71c-d4cd61213f90", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
@@ -1360,20 +1757,20 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
 			mockHost := mockHost{extensions: map[component.ID]component.Component{
 				id: tt.setupMockAckExtension(),
 			}}
 
-			r := rcv.(*splunkReceiver)
-			assert.NoError(t, r.Start(context.Background(), mockHost))
+			assert.NoError(t, rcv.Start(t.Context(), mockHost))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, rcv.Shutdown(t.Context()))
 			}()
 			w := httptest.NewRecorder()
-			r.handleAck(w, tt.req)
+			rcv.handleAck(w, tt.req)
 
 			resp := w.Result()
 			respBytes, err := io.ReadAll(resp.Body)
@@ -1393,7 +1790,7 @@ func Test_splunkhecReceiver_handleAck(t *testing.T) {
 func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 	t.Parallel()
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
 	config.RawPath = "/foo"
 	id := component.MustNewID("ack_extension")
 	config.Ack.Extension = &id
@@ -1411,7 +1808,7 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
@@ -1426,7 +1823,7 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "")
 				return req
 			}(),
@@ -1444,7 +1841,7 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "invalid-id")
 				return req
 			}(),
@@ -1462,17 +1859,17 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
 				return &mockAckExtension{
-					processEvent: func(_ string) (ackID uint64) {
+					processEvent: func(string) (ackID uint64) {
 						currAckID++
 						return currAckID
 					},
-					ack: func(_ string, _ uint64) {},
+					ack: func(string, uint64) {},
 				}
 			},
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -1484,17 +1881,17 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("x-splunk-request-channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
 				return &mockAckExtension{
-					processEvent: func(_ string) (ackID uint64) {
+					processEvent: func(string) (ackID uint64) {
 						currAckID++
 						return currAckID
 					},
-					ack: func(_ string, _ uint64) {},
+					ack: func(string, uint64) {},
 				}
 			},
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -1506,16 +1903,16 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo?Channel=fbd3036f-0f1c-4e98-b71c-d4cd61213f90", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo?Channel=fbd3036f-0f1c-4e98-b71c-d4cd61213f90", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
 				return &mockAckExtension{
-					processEvent: func(_ string) (ackID uint64) {
+					processEvent: func(string) (ackID uint64) {
 						currAckID++
 						return currAckID
 					},
-					ack: func(_ string, _ uint64) {},
+					ack: func(string, uint64) {},
 				}
 			},
 			assertResponse: func(t *testing.T, resp *http.Response, body any) {
@@ -1527,20 +1924,20 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
 			mh := mockHost{extensions: map[component.ID]component.Component{
 				id: tt.setupMockAckExtension(),
 			}}
 
-			r := rcv.(*splunkReceiver)
-			assert.NoError(t, r.Start(context.Background(), mh))
+			assert.NoError(t, rcv.Start(t.Context(), mh))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, rcv.Shutdown(t.Context()))
 			}()
 			w := httptest.NewRecorder()
-			r.handleRawReq(w, tt.req)
+			rcv.handleRawReq(w, tt.req)
 
 			resp := w.Result()
 			respBytes, err := io.ReadAll(resp.Body)
@@ -1559,7 +1956,7 @@ func Test_splunkhecReceiver_handleRawReq_WithAck(t *testing.T) {
 
 func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
 	id := component.MustNewID("ack_extension")
 	config.Ack.Extension = &id
 	currentTime := float64(time.Now().UnixNano()) / 1e6
@@ -1577,7 +1974,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
@@ -1587,7 +1984,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 				assertHecSuccessResponse(t, resp, body)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 1, len(sink.AllLogs()))
+				assert.Len(t, sink.AllLogs(), 1)
 			},
 		},
 		{
@@ -1595,7 +1992,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "")
 				return req
 			}(),
@@ -1608,7 +2005,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 				assert.Equal(t, map[string]any{"code": float64(10), "text": "Data channel is missing"}, body)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 0, len(sink.AllLogs()))
+				assert.Empty(t, sink.AllLogs())
 			},
 		},
 		{
@@ -1616,7 +2013,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "invalid-id")
 				return req
 			}(),
@@ -1629,7 +2026,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 				assert.Equal(t, map[string]any{"text": "Invalid data channel", "code": float64(11)}, body)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 0, len(sink.AllLogs()))
+				assert.Empty(t, sink.AllLogs())
 			},
 		},
 		{
@@ -1637,16 +2034,16 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("X-Splunk-Request-Channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
 				return &mockAckExtension{
-					processEvent: func(_ string) (ackID uint64) {
+					processEvent: func(string) (ackID uint64) {
 						return uint64(1)
 					},
-					ack: func(_ string, _ uint64) {
+					ack: func(string, uint64) {
 					},
 				}
 			},
@@ -1654,7 +2051,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 				assertHecSuccessResponseWithAckID(t, resp, body, 1)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 1, len(sink.AllLogs()))
+				assert.Len(t, sink.AllLogs(), 1)
 			},
 		},
 		{
@@ -1662,16 +2059,16 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(msgBytes))
 				req.Header.Set("x-splunk-request-channel", "fbd3036f-0f1c-4e98-b71c-d4cd61213f90")
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
 				return &mockAckExtension{
-					processEvent: func(_ string) (ackID uint64) {
+					processEvent: func(string) (ackID uint64) {
 						return uint64(1)
 					},
-					ack: func(_ string, _ uint64) {
+					ack: func(string, uint64) {
 					},
 				}
 			},
@@ -1679,7 +2076,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 				assertHecSuccessResponseWithAckID(t, resp, body, 1)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 1, len(sink.AllLogs()))
+				assert.Len(t, sink.AllLogs(), 1)
 			},
 		},
 		{
@@ -1687,15 +2084,15 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST", "http://localhost/foo?channel=fbd3036f-0f1c-4e98-b71c-d4cd61213f90&isCheesy=true", bytes.NewReader(msgBytes))
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/foo?channel=fbd3036f-0f1c-4e98-b71c-d4cd61213f90&isCheesy=true", bytes.NewReader(msgBytes))
 				return req
 			}(),
 			setupMockAckExtension: func() component.Component {
 				return &mockAckExtension{
-					processEvent: func(_ string) (ackID uint64) {
+					processEvent: func(string) (ackID uint64) {
 						return uint64(1)
 					},
-					ack: func(_ string, _ uint64) {
+					ack: func(string, uint64) {
 					},
 				}
 			},
@@ -1703,7 +2100,7 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 				assertHecSuccessResponseWithAckID(t, resp, body, 1)
 			},
 			assertSink: func(t *testing.T, sink *consumertest.LogsSink) {
-				assert.Equal(t, 1, len(sink.AllLogs()))
+				assert.Len(t, sink.AllLogs(), 1)
 			},
 		},
 	}
@@ -1711,21 +2108,21 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
-			r := rcv.(*splunkReceiver)
 			w := httptest.NewRecorder()
 
 			mh := mockHost{extensions: map[component.ID]component.Component{
 				id: tt.setupMockAckExtension(),
 			}}
 
-			assert.NoError(t, r.Start(context.Background(), mh))
+			assert.NoError(t, rcv.Start(t.Context(), mh))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, rcv.Shutdown(t.Context()))
 			}()
-			r.handleReq(w, tt.req)
+			rcv.handleReq(w, tt.req)
 
 			resp := w.Result()
 			defer resp.Body.Close()
@@ -1747,22 +2144,22 @@ func Test_splunkhecReceiver_handleReq_WithAck(t *testing.T) {
 func Test_splunkhecreceiver_handleHealthPath(t *testing.T) {
 	config := createDefaultConfig().(*Config)
 	sink := new(consumertest.LogsSink)
-	rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 	assert.NoError(t, err)
+	rcv.logsConsumer = sink
 
-	r := rcv.(*splunkReceiver)
-	assert.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+	assert.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
 	defer func() {
-		assert.NoError(t, r.Shutdown(context.Background()))
+		assert.NoError(t, rcv.Shutdown(t.Context()))
 	}()
 	w := httptest.NewRecorder()
-	r.handleHealthReq(w, httptest.NewRequest("GET", "http://localhost/services/collector/health", nil))
+	rcv.handleHealthReq(w, httptest.NewRequest(http.MethodGet, "http://localhost/services/collector/health", http.NoBody))
 
 	resp := w.Result()
 	respBytes, err := io.ReadAll(resp.Body)
 	assert.NoError(t, err)
 	defer resp.Body.Close()
-	assert.Equal(t, string(respBytes), responseHecHealthy)
+	assert.JSONEq(t, responseHecHealthy, string(respBytes))
 	assert.Equal(t, 200, resp.StatusCode)
 }
 
@@ -1808,32 +2205,31 @@ func Test_splunkhecreceiver_handle_nested_fields(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			config := createDefaultConfig().(*Config)
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
-			r := rcv.(*splunkReceiver)
-			assert.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+			assert.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, rcv.Shutdown(t.Context()))
 			}()
 			currentTime := float64(time.Now().UnixNano()) / 1e6
 			event := buildSplunkHecMsg(currentTime, 3)
 			event.Fields["nested_map"] = tt.field
-			msgBytes, err := jsoniter.Marshal(event)
+			msgBytes, err := json.Marshal(event)
 			require.NoError(t, err)
-			req := httptest.NewRequest("POST", "http://localhost/services/collector", bytes.NewReader(msgBytes))
+			req := httptest.NewRequest(http.MethodPost, "http://localhost/services/collector", bytes.NewReader(msgBytes))
 
 			w := httptest.NewRecorder()
-			r.handleReq(w, req)
+			rcv.handleReq(w, req)
 
 			if tt.success {
 				assert.Equal(t, http.StatusOK, w.Code)
 				assert.Equal(t, 1, sink.LogRecordCount())
 			} else {
 				assert.Equal(t, http.StatusBadRequest, w.Code)
-				assert.Equal(t, fmt.Sprintf(responseErrHandlingIndexedFields, 0), w.Body.String())
+				assert.JSONEq(t, fmt.Sprintf(responseErrHandlingIndexedFields, 0), w.Body.String())
 			}
-
 		})
 	}
 }
@@ -1841,9 +2237,9 @@ func Test_splunkhecreceiver_handle_nested_fields(t *testing.T) {
 func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 	t.Parallel()
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
 	config.RawPath = "/foo"
-	config.HecToOtelAttrs = splunk.HecToOtelAttrs{
+	config.HecToOtelAttrs = translator.HecToOtelAttrs{
 		Source:     "com.source.foo",
 		SourceType: "com.sourcetype.foo",
 		Index:      "com.index.foo",
@@ -1855,7 +2251,7 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 
 	assertResponse := func(t *testing.T, status int, body string) {
 		assert.Equal(t, http.StatusOK, status)
-		assert.Equal(t, responseOK, body)
+		assert.JSONEq(t, responseOK, body)
 	}
 
 	tests := []struct {
@@ -1868,13 +2264,13 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST",
+				req := httptest.NewRequest(http.MethodPost,
 					"http://localhost/foo?index=bar&source=bar&sourcetype=bar&host=bar",
 					bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResource: func(t *testing.T, got []plog.Logs) {
-				require.Equal(t, 1, len(got))
+				require.Len(t, got, 1)
 				resources := got[0].ResourceLogs()
 				assert.Equal(t, 1, resources.Len())
 				resource := resources.At(0).Resource().Attributes()
@@ -1882,7 +2278,7 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 				for _, k := range []string{config.HecToOtelAttrs.Index, config.HecToOtelAttrs.SourceType, config.HecToOtelAttrs.Source, config.HecToOtelAttrs.Host} {
 					v, ok := resource.Get(k)
 					if !ok {
-						assert.Fail(t, fmt.Sprintf("does not contain query param: %s", k))
+						assert.Fail(t, "does not contain query param: "+k)
 					}
 					assert.Equal(t, "bar", v.AsString())
 				}
@@ -1893,13 +2289,13 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST",
+				req := httptest.NewRequest(http.MethodPost,
 					"http://localhost/foo?index=bar&source=bar",
 					bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResource: func(t *testing.T, got []plog.Logs) {
-				require.Equal(t, 1, len(got))
+				require.Len(t, got, 1)
 				resources := got[0].ResourceLogs()
 				assert.Equal(t, 1, resources.Len())
 				resource := resources.At(0).Resource().Attributes()
@@ -1907,7 +2303,7 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 				for _, k := range [2]string{config.HecToOtelAttrs.Index, config.HecToOtelAttrs.Source} {
 					v, ok := resource.Get(k)
 					if !ok {
-						assert.Fail(t, fmt.Sprintf("does not contain query param: %s", k))
+						assert.Fail(t, "does not contain query param: "+k)
 					}
 					assert.Equal(t, "bar", v.AsString())
 				}
@@ -1918,13 +2314,13 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 			req: func() *http.Request {
 				msgBytes, err := json.Marshal(splunkMsg)
 				require.NoError(t, err)
-				req := httptest.NewRequest("POST",
+				req := httptest.NewRequest(http.MethodPost,
 					"http://localhost/foo?foo=bar",
 					bytes.NewReader(msgBytes))
 				return req
 			}(),
 			assertResource: func(t *testing.T, got []plog.Logs) {
-				require.Equal(t, 1, len(got))
+				require.Len(t, got, 1)
 				resources := got[0].ResourceLogs()
 				assert.Equal(t, 1, resources.Len())
 				resource := resources.At(0).Resource().Attributes()
@@ -1935,16 +2331,16 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
-			r := rcv.(*splunkReceiver)
-			assert.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+			assert.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, rcv.Shutdown(t.Context()))
 			}()
 			w := httptest.NewRecorder()
-			r.handleRawReq(w, tt.req)
+			rcv.handleRawReq(w, tt.req)
 
 			resp := w.Result()
 			assert.NoError(t, err)
@@ -1958,28 +2354,30 @@ func Test_splunkhecReceiver_rawReqHasmetadataInResource(t *testing.T) {
 
 func BenchmarkHandleReq(b *testing.B) {
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0"
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0"
 	sink := new(consumertest.LogsSink)
-	rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+	rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 	assert.NoError(b, err)
+	rcv.logsConsumer = sink
 
-	r := rcv.(*splunkReceiver)
 	w := httptest.NewRecorder()
 	currentTime := float64(time.Now().UnixNano()) / 1e6
 	splunkMsg := buildSplunkHecMsg(currentTime, 2)
 	msgBytes, err := json.Marshal(splunkMsg)
 	require.NoError(b, err)
 	totalMessage := make([]byte, 100*len(msgBytes))
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		offset := len(msgBytes) * i
 		for bi, b := range msgBytes {
 			totalMessage[offset+bi] = b
 		}
 	}
 
-	for n := 0; n < b.N; n++ {
-		req := httptest.NewRequest("POST", "http://localhost/foo", bytes.NewReader(totalMessage))
-		r.handleReq(w, req)
+	b.ReportAllocs()
+
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/foo", bytes.NewReader(totalMessage))
+		rcv.handleReq(w, req)
 
 		resp := w.Result()
 		_, err = io.ReadAll(resp.Body)
@@ -1991,7 +2389,7 @@ func BenchmarkHandleReq(b *testing.B) {
 func Test_splunkhecReceiver_healthCheck_success(t *testing.T) {
 	t.Parallel()
 	config := createDefaultConfig().(*Config)
-	config.Endpoint = "localhost:0" // Actually not creating the endpoint
+	config.ServerConfig.NetAddr.Endpoint = "localhost:0" // Actually not creating the endpoint
 
 	tests := []struct {
 		name           string
@@ -2001,34 +2399,34 @@ func Test_splunkhecReceiver_healthCheck_success(t *testing.T) {
 		{
 			name: "correct_healthcheck",
 			req: func() *http.Request {
-				req := httptest.NewRequest("GET", "http://localhost:0/services/collector/health", nil)
+				req := httptest.NewRequest(http.MethodGet, "http://localhost:0/services/collector/health", http.NoBody)
 				return req
 			}(),
 			assertResponse: func(t *testing.T, status int, body string) {
 				assert.Equal(t, http.StatusOK, status)
-				assert.Equal(t, responseHecHealthy, body)
+				assert.JSONEq(t, responseHecHealthy, body)
 			},
 		},
 		{
 			name: "correct_healthcheck_v1",
 			req: func() *http.Request {
-				req := httptest.NewRequest("GET", "http://localhost:0/services/collector/health/1.0", nil)
+				req := httptest.NewRequest(http.MethodGet, "http://localhost:0/services/collector/health/1.0", http.NoBody)
 				return req
 			}(),
 			assertResponse: func(t *testing.T, status int, body string) {
 				assert.Equal(t, http.StatusOK, status)
-				assert.Equal(t, responseHecHealthy, body)
+				assert.JSONEq(t, responseHecHealthy, body)
 			},
 		},
 		{
 			name: "incorrect_healthcheck_methods_v1",
 			req: func() *http.Request {
-				req := httptest.NewRequest("POST", "http://localhost:0/services/collector/health/1.0", nil)
+				req := httptest.NewRequest(http.MethodPost, "http://localhost:0/services/collector/health/1.0", nil) //nolint:gocritic // use nil body on purpose
 				return req
 			}(),
 			assertResponse: func(t *testing.T, status int, body string) {
 				assert.Equal(t, http.StatusBadRequest, status)
-				assert.Equal(t, responseNoData, body)
+				assert.JSONEq(t, responseNoData, body)
 			},
 		},
 	}
@@ -2036,17 +2434,17 @@ func Test_splunkhecReceiver_healthCheck_success(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := new(consumertest.LogsSink)
-			rcv, err := newLogsReceiver(receivertest.NewNopSettings(), *config, sink)
+			rcv, err := newReceiver(receivertest.NewNopSettings(metadata.Type), *config)
 			assert.NoError(t, err)
+			rcv.logsConsumer = sink
 
-			r := rcv.(*splunkReceiver)
-			assert.NoError(t, r.Start(context.Background(), componenttest.NewNopHost()))
+			assert.NoError(t, rcv.Start(t.Context(), componenttest.NewNopHost()))
 			defer func() {
-				assert.NoError(t, r.Shutdown(context.Background()))
+				assert.NoError(t, rcv.Shutdown(t.Context()))
 			}()
 
 			w := httptest.NewRecorder()
-			r.server.Handler.ServeHTTP(w, tt.req)
+			rcv.server.Handler.ServeHTTP(w, tt.req)
 			resp := w.Result()
 			defer resp.Body.Close()
 			respBytes, err := io.ReadAll(resp.Body)
@@ -2076,11 +2474,11 @@ type mockAckExtension struct {
 	processEvent func(partitionID string) (ackID uint64)
 }
 
-func (ae *mockAckExtension) Start(_ context.Context, _ component.Host) error {
+func (*mockAckExtension) Start(context.Context, component.Host) error {
 	return nil
 }
 
-func (ae *mockAckExtension) Shutdown(_ context.Context) error {
+func (*mockAckExtension) Shutdown(context.Context) error {
 	return nil
 }
 
@@ -2094,4 +2492,18 @@ func (ae *mockAckExtension) Ack(partitionID string, ackID uint64) {
 
 func (ae *mockAckExtension) ProcessEvent(partitionID string) (ackID uint64) {
 	return ae.processEvent(partitionID)
+}
+
+var _ componentstatus.Reporter = (*nopHost)(nil)
+
+type nopHost struct {
+	reportFunc func(event *componentstatus.Event)
+}
+
+func (*nopHost) GetExtensions() map[component.ID]component.Component {
+	return nil
+}
+
+func (nh *nopHost) Report(event *componentstatus.Event) {
+	nh.reportFunc(event)
 }

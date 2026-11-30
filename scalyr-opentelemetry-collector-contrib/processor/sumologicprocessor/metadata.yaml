@@ -1,5 +1,5 @@
+display_name: Sumo Logic Processor
 type: sumologic
-scope_name: otelcol/sumologic
 
 status:
   class: processor
@@ -7,7 +7,8 @@ status:
     beta: [traces, metrics, logs]
   distributions: [contrib]
   codeowners:
-    active: [aboguszewski-sumo, kkujawa-sumo, mat-rumian, rnishtala-sumo, sumo-drosiek]
+    active: [rnishtala-sumo, pankaj101A, jagan2221]
+    emeritus: [aboguszewski-sumo, kasia-kujawa, mat-rumian, sumo-drosiek, echlebek, chan-tim-sumo, amdprophet]
 
 tests:
   config:
