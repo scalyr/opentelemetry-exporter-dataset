@@ -1,12 +1,12 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
    <Product
-      Name="OpenTelemetry Collector ({{ .Version }}) - {{ .Binary }} distribution"
-      Id="B250A214-D463-4E9B-8902-1DE5C19EA951"
-      UpgradeCode="B7C263DD-95A5-436A-A025-DCA5200C2BE3"
-      Version="{{ .Version }}"
+      Name="OpenTelemetry OpAMP Supervisor ({{ .Version }})"
+      Id="*"
+      UpgradeCode="457B2070-3249-4092-A99E-EF8F7D2F5534"
+      Version="{{ if .IsSnapshot }}{{ .RawVersion }}{{ else }}{{ .Version }}{{ end }}"
       Manufacturer="OpenTelemetry"
       Language="1033">
-      
+
       <Package
          InstallerVersion="200"
          Compressed="yes"
@@ -21,53 +21,54 @@
       <Property Id="ARPNOMODIFY" Value="1"/>
 
       <MajorUpgrade
-         DowngradeErrorMessage="A later version of OpenTelemetry Collector already installed. Setup will now exit."/>
+         DowngradeErrorMessage="A later version of the OpenTelemetry OpAMP Supervisor is already installed. Setup will now exit."/>
 
       <Feature Id="Feature" Level="1">
          <ComponentRef Id="ApplicationComponent"/>
+         <ComponentRef Id="ProgramDataOpampSupervisorFolderComponent"/>
+         <ComponentRef Id="ProgramDataLogsFolderComponent"/>
       </Feature>
 
-      <Property Id="COLLECTOR_SVC_ARGS"/>
+      <Property Id="SUPERVISOR_SVC_ARGS"/>
       <CustomAction
-         Id="SetCollectorSvcArgs"
-         Property="COLLECTOR_SVC_ARGS"
+         Id="SetSupervisorSvcArgs"
+         Property="SUPERVISOR_SVC_ARGS"
          Value="--config &quot;[INSTALLDIR]config.yaml&quot;"/>
 
       <InstallExecuteSequence>
-         <Custom Action="SetCollectorSvcArgs" Before="InstallFiles">NOT COLLECTOR_SVC_ARGS</Custom>
+         <Custom Action="SetSupervisorSvcArgs" Before="InstallFiles">NOT SUPERVISOR_SVC_ARGS</Custom>
       </InstallExecuteSequence>
 
       <Directory Id="TARGETDIR" Name="SourceDir">
          <Directory Id="ProgramFiles64Folder">
-            <Directory Id="INSTALLDIR" Name="OpenTelemetry Collector">
-               <Component Id="ApplicationComponent" Guid="1207C3C4-1830-4DC8-8A7B-2BD7DBE45BC3">
+            <Directory Id="INSTALLDIR" Name="OpenTelemetry OpAMP Supervisor">
+               <Component Id="ApplicationComponent" Guid="0FE94277-1637-4469-858C-10795FD73DA8">
                   <!-- Files to include -->
                   <File
-                     Id="{{ .Binary }}.exe"
+                     Id="{{ replace .Binary "-"  "_"}}.exe"
                      Name="{{ .Binary }}.exe"
                      Source="{{ .Binary }}.exe"
                      KeyPath="yes"/>
                   <File
-                     Id="config.yaml"
-                     Name="config.yaml"
-                     Source="config.yaml"/>
+                     Id="config.example.yaml"
+                     Name="config.example.yaml"
+                     Source="config.windows.example.yaml"/>
 
                   <ServiceInstall
                      Id="Sevice"
                      Name="{{ .Binary }}"
-                     DisplayName="OpenTelemetry Collector"
-                     Description="Collects, processes, and exports telemetry from various configurable sources."
+                     DisplayName="OpenTelemetry OpAMP Supervisor"
+                     Description="Supervises an OpenTelemetry Collector and manages its configuration."
                      Type="ownProcess"
                      Vital="yes"
-                     Start="auto"
+                     Start="demand"
                      Account="LocalSystem"
                      ErrorControl="normal"
-                     Arguments="[COLLECTOR_SVC_ARGS]"
+                     Arguments="[SUPERVISOR_SVC_ARGS]"
                      Interactive="no"/>
                   <ServiceControl
-                     Id="StartStopRemoveService"
+                     Id="StopRemoveService"
                      Name="{{ .Binary }}"
-                     Start="install"
                      Stop="both"
                      Remove="uninstall"
                      Wait="yes"/>
@@ -75,12 +76,26 @@
                   <RegistryKey
                      Root="HKLM"
                      Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\{{ .Binary }}">
-                     <RegistryValue 
+                     <RegistryValue
                         Type="expandable"
                         Name="EventMessageFile"
                         Value="%SystemRoot%\System32\EventCreate.exe"/>
                   </RegistryKey>
                </Component>
+            </Directory>
+         </Directory>
+         <Directory Id="CommonAppDataFolder">
+            <Directory Id="ProgramDataOpampSupervisorFolder" Name="opampsupervisor">
+               <Component Id="ProgramDataOpampSupervisorFolderComponent" Guid="19F0A11E-747B-4C63-95CB-58F140150368">
+                  <CreateFolder/>
+                  <RemoveFolder Id="ProgramDataOpampSupervisorFolder" On="uninstall"/>
+               </Component>
+               <Directory Id="ProgramDataLogsFolder" Name="logs">
+                  <Component Id="ProgramDataLogsFolderComponent" Guid="D54D7207-A1C5-42C1-8BF5-A8107734ED28">
+                     <CreateFolder/>
+                     <RemoveFolder Id="ProgramDataLogsFolder" On="uninstall"/>
+                  </Component>
+               </Directory>
             </Directory>
          </Directory>
       </Directory>

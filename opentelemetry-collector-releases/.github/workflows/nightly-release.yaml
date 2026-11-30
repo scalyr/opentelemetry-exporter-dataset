@@ -1,0 +1,57 @@
+name: Nightly Release
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 2 * * *" # release nightly at 2AM
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-release:
+    name: Nightly Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: otelbot-token
+        with:
+          client-id: ${{ vars.OTELBOT_COLLECTOR_RELEASES_CLIENT_ID }}
+          private-key: ${{ secrets.OTELBOT_COLLECTOR_RELEASES_PRIVATE_KEY }}
+          permission-contents: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked] credentials are needed to push the nightly tag
+        with:
+          fetch-depth: 0
+          token: ${{ steps.otelbot-token.outputs.token }}
+
+      - name: 'Push new tag'
+        run: |
+          git config --global user.name "otelbot"
+          git config --global user.email "197425009+otelbot@users.noreply.github.com"
+
+          # A previous release was created using a lightweight tag
+          # git describe by default includes only annotated tags
+          # git describe --tags includes lightweight tags as well
+          DESCRIBE=`git tag -l --sort=-v:refname | grep -v cmd | grep -v nightly | head -n 1` # list tags except the ones containing cmd or nightly and then take the latest one
+          MAJOR_VERSION=`echo $DESCRIBE | awk '{split($0,a,"."); print a[1]}'` # take just the major version digits, e.g. "v0"
+          MINOR_VERSION=`echo $DESCRIBE | awk '{split($0,a,"."); print a[2]}'` # take just the minor version digits, e.g. "130"
+          MINOR_VERSION="$((${MINOR_VERSION} + 1))" # bump minor version
+          TAG="${MAJOR_VERSION}.${MINOR_VERSION}.0-nightly.$(date +'%Y%m%d%H%M')"
+          git tag -a $TAG -m "$TAG: nightly build"
+          git push origin $TAG
+
+  cleanup-nightly:
+    needs: nightly-release
+    uses: $/.github/workflows/cleanup-nightly.yaml
+    secrets:
+      DOCKER_TOKEN_COLLECTOR_RELEASES: ${{ secrets.DOCKER_TOKEN_COLLECTOR_RELEASES }}
+      OTELBOT_COLLECTOR_RELEASES_PRIVATE_KEY: ${{ secrets.OTELBOT_COLLECTOR_RELEASES_PRIVATE_KEY }}
+    # Caps the GITHUB_TOKEN handed to the called workflow. Git tags are deleted with the
+    # otelbot app token, but GHCR package deletion uses GITHUB_TOKEN, so packages: write
+    # has to be granted here as well or it is capped away from the called workflow.
+    permissions:
+      contents: read
+      packages: write
+

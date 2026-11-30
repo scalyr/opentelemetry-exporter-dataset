@@ -1,8 +1,11 @@
-name: Continuous Integration - Core - GoReleaser
+name: CI - Core - GoReleaser
 
 on:
+  merge_group:
   push:
-    branches: [main]
+    branches:
+      - main
+      - release/*
     paths:
       - "distributions/otelcol/**"
       - "cmd/**"
@@ -12,7 +15,9 @@ on:
       - "go.mod"
       - "go.sum"
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - release/*
     paths:
       - "distributions/otelcol/**"
       - "cmd/**"
@@ -22,21 +27,53 @@ on:
       - "go.mod"
       - "go.sum"
 
+permissions:
+  contents: read
 
 jobs:
   check-goreleaser:
-    name: Continuous Integration - Core - GoReleaser
-    uses: ./.github/workflows/base-ci-goreleaser.yaml
+    name: CI - Core - GoReleaser
+    uses: $/.github/workflows/base-ci-goreleaser.yaml
     with:
       distribution: otelcol
-      goos: '[ "linux", "windows", "darwin" ]'
-      goarch: '[ "386", "amd64", "arm64", "ppc64le", "arm", "s390x" ]'
-    secrets: inherit
+      goos: '[ "linux", "darwin" ]'
+      goarch: '[ "386", "amd64", "arm", "arm64", "ppc64le", "riscv64", "s390x" ]'
+    secrets:
+      GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+
+  check-goreleaser-aix:
+    name: CI - Core - GoReleaser
+    uses: $/.github/workflows/base-ci-goreleaser.yaml
+    with:
+      distribution: otelcol
+      goos: '[ "aix" ]'
+      goarch: '[ "ppc64" ]'
+    secrets:
+      GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+
+  check-goreleaser-windows:
+    name: CI - Core - GoReleaser
+    uses: $/.github/workflows/base-ci-goreleaser.yaml
+    with:
+      distribution: otelcol
+      goos: '[ "windows" ]'
+      goarch: '[ "386", "amd64", "arm64" ]'
+      runner_os: 'windows-2022'
+    secrets:
+      GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
 
   package-tests:
-     name: Package tests
-     needs: check-goreleaser
-     uses: ./.github/workflows/package-tests.yaml
-     with:
-       distribution: otelcol
-       type: '[ "deb", "rpm" ]'
+    name: Package tests
+    needs: check-goreleaser
+    uses: $/.github/workflows/base-package-tests.yaml
+    with:
+      distribution: otelcol
+      type: '[ "deb", "rpm" ]'
+
+  msi-tests:
+    name: MSI tests
+    needs: check-goreleaser-windows
+    uses: $/.github/workflows/msi-tests.yaml
+    with:
+      distribution: otelcol
+      type: '[ "msi" ]'
