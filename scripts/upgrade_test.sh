@@ -49,6 +49,7 @@ echo "go $*" >>"${CALLS}"
 EOF
 cat >"${bin}/git" <<EOF
 #!/usr/bin/env bash
+if [[ "\$1" == -c && "\$3" == subtree ]]; then shift 2; fi
 if [[ "\$1" == subtree ]]; then
   echo "git \$*" >>"\${CALLS}"
   if [[ "\$2" == pull && " \${FAKE_SPLIT_MISSING:-} " == *" \$4 "* ]]; then
@@ -106,7 +107,9 @@ run() {
   shift
   CALLS="${work}/calls"
   : >"${CALLS}"
+  # The script commits (subtree re-add); CI runners have no git identity.
   out=$(cd "${repo}" && CALLS="${CALLS}" PATH="${bin}:${PATH}" REPO_ROOT="${repo}" \
+    GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t \
     UPGRADE_SUMMARY="${work}/summary.md" "${script}" "$@" 2>&1)
   rc=$?
 }

@@ -136,7 +136,10 @@ if ! ${skip_subtrees}; then
   while read -r prefix repo ref; do
     log "Pulling subtree ${prefix} from ${repo} ${ref}"
     pull_err=$(mktemp)
-    if git subtree pull --prefix "${prefix}" "${repo}" "${ref}" --squash \
+    # No rename detection: it pairs files across different subtrees (contrib's
+    # .chloggen/x.yaml "renamed to" releases' .chloggen/y.yaml) and turns a
+    # clean squash merge into rename/delete conflicts.
+    if git -c merge.renames=false subtree pull --prefix "${prefix}" "${repo}" "${ref}" --squash \
       -m "Update subtree ${prefix} from ${repo} ${ref}" 2> >(tee "${pull_err}" >&2); then
       rm -f "${pull_err}"
       continue
