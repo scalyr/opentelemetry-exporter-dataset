@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Tests for scripts/go-versions.sh. Runs offline against fixture repos
-# (REPO_ROOT, GO_MOD) and fixture release lists (GO_DL_JSON).
+# (REPO_ROOT, GO_MOD, GO_VERSION_FILE) and fixture release lists (GO_DL_JSON).
 #
 # Usage: scripts/go-versions_test.sh
 
@@ -25,10 +25,12 @@ fail() {
 }
 
 # new_repo NAME GO_MOD_LINE... : creates a fixture repo and prints its path.
+# Its .go-version (the images' Go) is ${GO_VER:-1.27}.
 new_repo() {
   local dir="${work}/$1"
   shift
   mkdir -p "${dir}"
+  echo "${GO_VER:-1.27}" >"${dir}/.go-version"
   {
     echo "module example.com/fixture"
     echo
@@ -48,7 +50,7 @@ releases() {
 run() {
   local repo="$1" dl="$2"
   shift 2
-  out=$(REPO_ROOT="${repo}" GO_MOD="${repo}/go.mod" GO_DL_JSON="${dl}" "${script}" "$@" 2>"${work}/stderr")
+  out=$(REPO_ROOT="${repo}" GO_MOD="${repo}/go.mod" GO_VERSION_FILE="${repo}/.go-version" GO_DL_JSON="${dl}" "${script}" "$@" 2>"${work}/stderr")
   rc=$?
   err=$(cat "${work}/stderr")
 }
@@ -123,11 +125,37 @@ expect_fail "unreachable release URL is rejected" "cannot fetch"
 run "${repo}" "${dl_current}" --bogus
 expect_fail "unknown argument is rejected" "unknown argument"
 
+repo=$(GO_VER=1.25 new_repo images-eol "go 1.21.0")
+run "${repo}" "${dl_current}"
+expect_fail "images' Go older than every supported release is rejected" "Go 1\.25 .*no longer supported.*1\.26,1\.27"
+
+repo=$(GO_VER=1.26 new_repo below-floor "go 1.27.0")
+run "${repo}" "${dl_current}"
+expect_fail "images' Go below the go.mod floor is rejected" "older than the go.mod floor 1\.27"
+
+repo=$(new_repo no-go-version "go 1.26.0")
+rm "${repo}/.go-version"
+run "${repo}" "${dl_current}"
+expect_fail "missing .go-version is rejected" "\.go-version not found"
+
+repo=$(GO_VER=1.27.3 new_repo patch-go-version "go 1.26.0")
+run "${repo}" "${dl_current}"
+expect_fail ".go-version with a patch number is rejected" "must hold <major>.<minor>"
+
 # --- Edge cases --------------------------------------------------------------
 
-repo=$(new_repo floor-above "go 1.28.0")
+repo=$(GO_VER=1.28 new_repo floor-above "go 1.28.0")
 run "${repo}" "${dl_current}"
-expect "floor newer than every supported release gives [floor]" '["1.28"]' "1.28"
+expect "images and floor newer than every supported release give [1.28]" '["1.28"]' "1.28"
+
+repo=$(GO_VER=1.26 new_repo images-behind "go 1.26.0")
+run "${repo}" "${dl_current}"
+expect "a supported Go newer than the images' is not in the matrix" '["1.26"]' "1.26"
+
+repo=$(GO_VER=1.27 new_repo images-top "go 1.24.0")
+releases "${work}/dl-ahead.json" go1.28.1 go1.27.4
+run "${repo}" "${work}/dl-ahead.json"
+expect "primary is the images' Go even when a newer one is released" '["1.24","1.27"]' "1.27"
 
 repo=$(new_repo floor-latest "go 1.27.0")
 run "${repo}" "${dl_current}"
@@ -151,7 +179,7 @@ run "${repo}" "${work}/dl-patches.json"
 expect "several patch releases of one minor are deduplicated" '["1.26","1.27"]' "1.27"
 
 releases "${work}/dl-double-digit.json" go1.100.1 go1.99.2
-repo=$(new_repo double-digit "go 1.99.0")
+repo=$(GO_VER=1.100 new_repo double-digit "go 1.99.0")
 run "${repo}" "${work}/dl-double-digit.json"
 expect "minors are compared numerically, not lexically" '["1.99","1.100"]' "1.100"
 
@@ -201,7 +229,7 @@ repo=$(new_repo default-gomod "go 1.20")
 mkdir -p "${repo}/scalyr-opentelemetry-collector-contrib/exporter/datasetexporter"
 printf 'module example.com/datasetexporter\n\ngo 1.26.0\n' \
   >"${repo}/scalyr-opentelemetry-collector-contrib/exporter/datasetexporter/go.mod"
-out=$(REPO_ROOT="${repo}" GO_DL_JSON="${dl_current}" "${script}" 2>"${work}/stderr")
+out=$(REPO_ROOT="${repo}" GO_DL_JSON="${dl_current}" "${script}" 2>"${work}/stderr")  # default GO_MOD and .go-version
 rc=$?
 err=$(cat "${work}/stderr")
 expect "without GO_MOD the floor is the datasetexporter go.mod's" '["1.26","1.27"]' "1.27"

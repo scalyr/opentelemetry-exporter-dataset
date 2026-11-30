@@ -114,10 +114,20 @@ You need only [uv](https://docs.astral.sh/uv/getting-started/installation/) and 
 * `make pre-commit-install` - install all the pinned tools, both Python apps' environments, and the git pre-commit hook
 * `make lint` - run every pre-commit hook on all files
 * `make dev-tools-update` - upgrade the pinned tools (Dependabot also does this weekly)
-* `make go-versions` / `make python-versions` - the Go and Python versions CI tests with,
-  computed at run time from the `go.mod` / `requires-python` floor up to the latest supported release.
-  One Python version is used everywhere (`requires-python`, `.python-version`, the app images);
-  `make python-versions`, and therefore the nightly CI run, fails once it reaches end of life
+* `make sync-versions` - copy the Python and Go versions of the Docker images everywhere else (see below)
+* `make go-versions` / `make python-versions` - the Go and Python versions CI tests with
+
+#### One Python, one Go
+
+The Docker images are the source of truth: the `python:X.Y` tag in the app Dockerfiles and the `golang:X.Y` tag in
+the collector Dockerfiles. Every base image is pinned by version tag and digest (no Debian codename), and Dependabot
+bumps them in one weekly PR. Dependabot cannot edit anything else, so on its Docker PRs the
+[sync workflow](.github/workflows/dependabot-sync-versions.yaml) runs `scripts/sync-versions.sh`, which writes the
+versions to `.python-version`, `requires-python` (re-locking `uv.lock`) and `.go-version`, pushes, and re-runs the
+required checks. CI's `setup-python`, `setup-go` and uv read those files, and `sync-versions.sh --check` fails a
+build in which anything disagrees. `make python-versions` / `make go-versions` (and so the nightly run) fail once
+that Python or Go is no longer supported, which means a Dependabot update is stuck.
+
 * `make help` - list the documented targets
 
 ### Upgrading and testing

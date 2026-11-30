@@ -289,6 +289,10 @@ dev-tools-update: ## Upgrade the pinned Python and Go dev tools (Dependabot does
 	uv lock --upgrade
 	cd tools && go get -u $(GO_DEV_TOOLS_UPGRADABLE) && go mod tidy
 
+.PHONY: sync-versions
+sync-versions: ## Copy the Docker images' Python and Go versions everywhere else, re-lock
+	./scripts/sync-versions.sh
+
 .PHONY: go-versions
 go-versions: ## Print the Go versions CI tests with (datasetexporter go.mod floor up to latest)
 	./scripts/go-versions.sh --json
@@ -303,3 +307,4 @@ test-scripts: ## Test the dev-tool scripts in scripts/
 	./scripts/go-tool_test.sh
 	./scripts/go-versions_test.sh
 	./scripts/python-versions_test.sh
+	./scripts/sync-versions_test.sh

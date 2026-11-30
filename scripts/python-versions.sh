@@ -1,23 +1,22 @@
 #!/usr/bin/env bash
 #
-# Prints the Python versions CI should use, computed at run time so they
-# cannot go stale; the Python counterpart of scripts/go-versions.sh:
+# Prints the Python version CI should use, and checks it is still supported;
+# the Python counterpart of scripts/go-versions.sh:
 #
 #   floor   = <major>.<minor> of `requires-python = ">=X.Y"`, which every uv
-#             project (PYTHON_PROJECTS) must declare identically; their
-#             .python-version files and Dockerfiles pin the same version
-#             (scripts/install-dev-tools_test.sh checks that)
-#   matrix  = floor + every currently supported Python minor that is >= floor
-#   primary = highest entry of matrix (used by single-version jobs)
+#             project (PYTHON_PROJECTS) must declare identically
+#   primary = floor; matrix = [floor]
+#
+# One Python everywhere: scripts/sync-versions.sh copies the version of the
+# Docker images' python tag (which Dependabot keeps current) into
+# requires-python and .python-version, so floor is the images' Python. There
+# is no wider matrix: CI never tests a Python the images do not run.
 #
 # Supported releases come from https://peps.python.org/api/release-cycle.json,
 # the release-cycle data the Python developer guide publishes: a minor is
-# supported while its status is "bugfix" or "security". A new Python release
-# therefore enters the matrix on the next CI run, nightly at the latest.
-#
-# Unlike Go, an old floor is an error, not just a short matrix: once the floor
-# reaches end of life this script fails (naming the date), so the nightly run
-# turns red until requires-python is raised.
+# supported while its status is "bugfix" or "security". Once the floor reaches
+# end of life this script fails (naming the date), so the nightly run turns
+# red: the images have fallen behind (a stuck Dependabot PR).
 #
 # Usage:
 #   scripts/python-versions.sh         print `primary=...` and `matrix=[...]`
@@ -42,11 +41,6 @@ releases_url=${PY_RELEASES_URL:-https://peps.python.org/api/release-cycle.json}
 die() {
   echo "ERROR: $*" >&2
   exit 1
-}
-
-# version_ge A B: true when version A >= version B (dotted numeric).
-version_ge() {
-  [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" == "$2" ]]
 }
 
 format=output
@@ -90,12 +84,8 @@ if [[ "${floor_status}" == "end-of-life" ]]; then
   die "Python ${floor} (requires-python in ${floor_from}) reached end of life on ${eol}; raise it to a supported version: $(echo "${supported}" | paste -sd, -)"
 fi
 
-versions=("${floor}")
-while read -r v; do
-  if version_ge "${v}" "${floor}"; then versions+=("${v}"); fi
-done <<<"${supported}"
-matrix=$(printf '%s\n' "${versions[@]}" | sort -V -u | jq -R . | jq -sc .)
-primary=$(echo "${matrix}" | jq -r '.[-1]')
+primary=${floor}
+matrix=$(jq -cn --arg v "${floor}" '[$v]')
 
 if [[ "${format}" == "json" ]]; then
   jq -nS --arg p "${primary}" --argjson m "${matrix}" '{primary: $p, matrix: $m}'

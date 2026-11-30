@@ -1,6 +1,8 @@
 name: Benchmarks
 
 on:
+  # Started by dependabot-sync-versions.yaml after it pushes to a Dependabot PR.
+  workflow_dispatch:
   push:
     branches:
       - main

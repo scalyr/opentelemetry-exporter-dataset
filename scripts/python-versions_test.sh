@@ -87,10 +87,10 @@ cycle "${current}" 3.16:feature 3.15:bugfix 3.14:bugfix 3.13:security 3.12:secur
 
 repo=$(new_repo happy '.=requires-python = ">=3.13"' 'app=requires-python = ">=3.13"')
 run "${repo}" ". app" "${current}"
-expect "floor 3.13 gives every supported minor from 3.13 up" '["3.13","3.14","3.15"]' "3.15"
+expect "floor 3.13 gives exactly [3.13], even with newer supported minors" '["3.13"]' "3.13"
 
 run "${repo}" ". app" "${current}" --json
-if [[ "${rc}" == 0 && "$(jq -c . <<<"${out}")" == '{"matrix":["3.13","3.14","3.15"],"primary":"3.15"}' ]]; then
+if [[ "${rc}" == 0 && "$(jq -c . <<<"${out}")" == '{"matrix":["3.13"],"primary":"3.13"}' ]]; then
   pass "--json prints the same values as JSON"
 else
   fail "--json prints the same values as JSON" "rc=${rc} out=${out}"
@@ -154,16 +154,16 @@ expect "floor on a not-yet-released minor gives [floor]" '["3.16"]' "3.16"
 
 repo=$(new_repo patch '.=requires-python = ">=3.14.2"')
 run "${repo}" "." "${current}"
-expect "a patch number in the floor is ignored" '["3.14","3.15"]' "3.15"
+expect "a patch number in the floor is ignored" '["3.14"]' "3.14"
 
 repo=$(new_repo spaces '.=requires-python = ">= 3.14"')
 run "${repo}" "." "${current}"
-expect "a space after >= is accepted" '["3.14","3.15"]' "3.15"
+expect "a space after >= is accepted" '["3.14"]' "3.14"
 
 cycle "${work}/double-digit.json" 3.100:bugfix 3.99:security
 repo=$(new_repo double-digit '.=requires-python = ">=3.99"')
 run "${repo}" "." "${work}/double-digit.json"
-expect "minors are compared numerically, not lexically" '["3.99","3.100"]' "3.100"
+expect "a double-digit minor is kept intact" '["3.99"]' "3.99"
 
 cycle "${work}/odd-keys.json" 3.15:bugfix 2.7:end-of-life "next:bugfix"
 repo=$(new_repo odd-keys '.=requires-python = ">=3.15"')

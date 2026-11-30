@@ -1,6 +1,8 @@
 name: Check code quality
 
 on:
+  # Started by dependabot-sync-versions.yaml after it pushes to a Dependabot PR.
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -49,11 +51,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version-file: tools/go.mod
+          # The images' Go (scripts/sync-versions.sh), not tools/go.mod's floor.
+          go-version-file: .go-version
           cache: true
           cache-dependency-path: tools/go.sum
 
-      - name: Test scripts/install-dev-tools.sh and scripts/go-tool.sh
+      - name: Check Python and Go versions match the Docker images
+        run: ./scripts/sync-versions.sh --check
+
+      - name: Test the scripts in scripts/
         run: make test-scripts
 
       - name: Install pinned dev tools and the git hook

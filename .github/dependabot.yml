@@ -65,13 +65,43 @@ updates:
       all:
         patterns: ["*"]
 
-  # Base images of the collector Dockerfiles (golang builder, debian runtime).
-  # Not dummy-server/ or logs-generator/: their python image must match
-  # .python-version, which scripts/python-versions.sh governs.
+  # Every Docker base image (golang, debian, python, uv), in one grouped PR so
+  # both python images move together. Tags carry no OS codename and are pinned
+  # by digest, so weekly digest updates keep the OS packages current and no
+  # image is left on a retired release. The python and golang tags are the
+  # source of truth for the repo's Python and Go versions:
+  # .github/workflows/dependabot-sync-versions.yaml copies a bump everywhere.
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/dummy-server"
+      - "/logs-generator"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
     cooldown:
       default-days: 7
+    groups:
+      all:
+        patterns: ["*"]
+    ignore:
+      # Go 1.27 rejects crypto.RegisterHash(0), which github.com/SermoDigital/jose
+      # (pulled in by the contrib v0.106.1 components) calls at init, so the
+      # Dockerfile.contrib_datasetexporter_latest image panics on start. Drop this
+      # once otelcol_version moves to a contrib release without that module;
+      # scripts/go-versions.sh fails when Go 1.26 leaves support, forcing it.
+      - dependency-name: "golang"
+        versions: [">= 1.27"]
+
+  # Third-party images in the test stacks (otelcol-dataset and
+  # dataset-dummy-server are built locally, untagged, and so left alone).
+  - package-ecosystem: "docker-compose"
+    directory: "/scripts/reliability"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      all:
+        patterns: ["*"]
