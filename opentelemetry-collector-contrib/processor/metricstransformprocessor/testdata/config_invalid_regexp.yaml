@@ -1,0 +1,5 @@
+metrics_transform:
+  transforms:
+    - include: old[\da
+      match_type: regexp
+      action: update

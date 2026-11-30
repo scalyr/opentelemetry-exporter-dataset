@@ -1,0 +1,26 @@
+type: googlemanagedprometheus
+display_name: Google Cloud Managed Prometheus Exporter
+
+status:
+  class: exporter
+  stability:
+    beta: [metrics]
+  distributions: [contrib]
+  codeowners:
+    active: [aabmass, dashpole, braydonk, jsuereth, psx95, ridwanmsharif]
+
+sending_queue:
+  support: has_overrides
+  overrides:
+    enabled: true
+    batch:
+      enabled: true
+      min_size: 200
+      max_size: 200
+
+tests:
+  goleak:
+    ignore:
+      top:
+        # See https://github.com/census-instrumentation/opencensus-go/issues/1191 for more information.
+        - "go.opencensus.io/stats/view.(*worker).start"
