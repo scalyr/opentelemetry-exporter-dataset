@@ -1,0 +1,12 @@
+# zizmor configuration, picked up from .github/ by the pre-commit hook.
+rules:
+  # Suggests `$/...` for local actions; keep the `./...` form that every
+  # runner and actionlint understand.
+  self-repository:
+    disable: true
+  # Flags `apt-get install jq` / `npm install invert-markdown-table@1.2.0` in
+  # benchmarks.yaml. The npm package is version-pinned and apt comes from the
+  # runner image's own mirrors; moving them into uv.lock-style pinning is not
+  # worth a separate toolchain.
+  adhoc-packages:
+    disable: true

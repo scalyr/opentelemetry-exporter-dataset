@@ -77,3 +77,10 @@ update "${ROOT_DIR}/Dockerfile.contrib_datasetexporter_latest" "${FROM_VERSION}"
 update "${ROOT_DIR}/otelcol-builder.datasetexporter-latest.yaml" "${FROM_VERSION}" "${TO_VERSION}"
 update "${ROOT_DIR}/otelcol-builder.yaml" "${FROM_VERSION}" "${TO_VERSION}"
 update "${ROOT_DIR}/.github/workflows/release-image.yaml" "${FROM_VERSION}" "${TO_VERSION}"
+
+# The OCB builder that `make exporter-normal-build` runs (scripts/go-tool.sh).
+builder_version="v${TO_VERSION//v/}"
+echo "Updating go.opentelemetry.io/collector/cmd/builder in tools/go.mod to ${builder_version}"
+go -C "${ROOT_DIR}/tools" get "go.opentelemetry.io/collector/cmd/builder@${builder_version}"
+go -C "${ROOT_DIR}/tools" mod tidy
+git --no-pager diff "${ROOT_DIR}/tools/go.mod"

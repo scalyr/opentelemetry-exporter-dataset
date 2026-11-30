@@ -1,3 +1,15 @@
+# Every hook is local and runs a pinned tool, so a run is reproducible:
+# - Python tools through `uv run --frozen`, pinned with hashes in uv.lock
+#   (declared in pyproject.toml).
+# - Go tools through scripts/go-tool.sh, pinned in tools/go.mod and
+#   tools/go.sum (the script explains why not `go tool -modfile`).
+# Dependabot bumps both (`uv` and `gomod` ecosystems). Run hooks with
+# `make lint`; `make pre-commit-install` installs the tools and the git hook.
+# scripts/install-dev-tools_test.sh checks that every entry uses a pinned tool.
+minimum_pre_commit_version: "4.3.0"
+
+# Subtrees pulled from upstream (`make subtrees-pull`); they follow their own
+# repositories' rules.
 exclude: >
   (?x)^(
       dataset-go/.*|
@@ -7,36 +19,164 @@ exclude: >
   )$
 
 repos:
-  - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.4.0
+  - repo: local
     hooks:
+      # File hygiene, from the pre-commit-hooks package. `types` and `stages`
+      # copy upstream's .pre-commit-hooks.yaml.
+      # --enforce-all: without it only files added in the commit are checked,
+      # so `pre-commit run -a` in CI would check nothing.
       - id: check-added-large-files
+        name: check for added large files
+        entry: uv run --frozen check-added-large-files --enforce-all
+        language: system
+        stages: [pre-commit, pre-push, manual]
       - id: check-case-conflict
+        name: check for case conflicts
+        entry: uv run --frozen check-case-conflict
+        language: system
       - id: check-json
-        exclude: demo-doordash/charts/fluent-bit/dashboards/fluent-bit.json
+        name: check json
+        entry: uv run --frozen check-json
+        language: system
+        types: [json]
       - id: check-executables-have-shebangs
+        name: check that executables have shebangs
+        entry: uv run --frozen check-executables-have-shebangs
+        language: system
+        types: [text, executable]
+        stages: [pre-commit, pre-push, manual]
       - id: check-merge-conflict
+        name: check for merge conflicts
+        entry: uv run --frozen check-merge-conflict
+        language: system
+        types: [text]
       - id: check-shebang-scripts-are-executable
+        name: check that scripts with shebangs are executable
+        entry: uv run --frozen check-shebang-scripts-are-executable
+        language: system
+        types: [text]
+        stages: [pre-commit, pre-push, manual]
       - id: check-toml
+        name: check toml
+        entry: uv run --frozen check-toml
+        language: system
+        types: [toml]
       - id: check-xml
+        name: check xml
+        entry: uv run --frozen check-xml
+        language: system
+        types: [xml]
       - id: check-yaml
+        name: check yaml
+        entry: uv run --frozen check-yaml
+        language: system
+        types: [yaml]
       - id: detect-private-key
+        name: detect private key
+        entry: uv run --frozen detect-private-key
+        language: system
+        types: [text]
       - id: end-of-file-fixer
+        name: fix end of files
+        entry: uv run --frozen end-of-file-fixer
+        language: system
+        types: [text]
+        stages: [pre-commit, pre-push, manual]
       - id: mixed-line-ending
+        name: mixed line ending
+        entry: uv run --frozen mixed-line-ending
+        language: system
+        types: [text]
       - id: pretty-format-json
-        args: ["--autofix"]
+        name: pretty format json
+        entry: uv run --frozen pretty-format-json --autofix
+        language: system
+        types: [json]
       - id: trailing-whitespace
-  - repo: https://github.com/dnephin/pre-commit-golang
-    rev: v0.5.0
-    hooks:
-      - id: go-fmt
-      - id: go-imports
-      - id: go-cyclo
-      - id: validate-toml
-      - id: no-go-testing
-      - id: go-mod-vendor
-  - repo: https://github.com/koalaman/shellcheck-precommit
-    rev: v0.9.0
-    hooks:
-    -   id: shellcheck
-        args: ["--severity=warning"]  # Optionally only show errors and warnings
+        name: trim trailing whitespace
+        entry: uv run --frozen trailing-whitespace-fixer
+        language: system
+        types: [text]
+        stages: [pre-commit, pre-push, manual]
+      - id: fix-byte-order-marker
+        name: fix utf-8 byte order marker
+        entry: uv run --frozen fix-byte-order-marker
+        language: system
+        types: [text]
+      - id: check-vcs-permalinks
+        name: check vcs permalinks
+        entry: uv run --frozen check-vcs-permalinks
+        language: system
+        types: [text]
+      # Upstream code comes in as git subtrees, never submodules. Like
+      # no-commit-to-branch below, this only sees what a commit adds, so it
+      # guards local commits; `run -a` in CI has nothing to check.
+      - id: forbid-new-submodules
+        name: forbid new submodules
+        entry: uv run --frozen forbid-new-submodules
+        language: system
+        types: [directory]
+      # Only on a real `git commit` (main and master by default). `make lint`
+      # and CI run the manual stage, so they still pass on main.
+      - id: no-commit-to-branch
+        name: don't commit to branch
+        entry: uv run --frozen no-commit-to-branch
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+
+      # Shell scripts and GitHub configuration.
+      - id: shellcheck
+        name: shellcheck
+        entry: uv run --frozen shellcheck --severity=warning
+        language: system
+        types: [shell]
+      # Also shellchecks `run:` blocks, using the shellcheck from uv.lock.
+      - id: actionlint
+        name: actionlint
+        entry: uv run --frozen actionlint
+        language: system
+        files: ^\.github/workflows/.*\.ya?ml$
+      # --fix=safe: zizmor's unsafe fixes (e.g. persist-credentials: false) can
+      # break a workflow that pushes, so they stay a reported finding.
+      # --offline: the same result locally and in CI, without a GitHub token.
+      # The online-only audits (e.g. impostor commits behind a SHA pin) are
+      # therefore off; Dependabot is what moves the pins.
+      - id: zizmor
+        name: zizmor (GitHub Actions security)
+        entry: uv run --frozen zizmor --offline --fix=safe .github
+        language: system
+        files: ^\.github/
+        pass_filenames: false
+      - id: check-github-workflows
+        name: validate GitHub workflows against their schema
+        entry: uv run --frozen check-jsonschema --builtin-schema vendor.github-workflows
+        language: system
+        files: ^\.github/workflows/.*\.ya?ml$
+      - id: check-github-actions
+        name: validate GitHub actions against their schema
+        entry: uv run --frozen check-jsonschema --builtin-schema vendor.github-actions
+        language: system
+        files: ^\.github/actions/.*/action\.ya?ml$
+      - id: check-dependabot
+        name: validate dependabot.yml against its schema
+        entry: uv run --frozen check-jsonschema --builtin-schema vendor.dependabot
+        language: system
+        files: ^\.github/dependabot\.ya?ml$
+
+      # Go. Only the subtrees hold Go code today, so these guard Go files added
+      # to this repo itself. goimports rewrites files in place; pre-commit fails
+      # the run when a hook modifies a file, so locally the fix only needs
+      # staging, and CI still fails on unfixed code.
+      - id: goimports
+        name: goimports
+        entry: scripts/go-tool.sh goimports -w
+        language: system
+        types: [go]
+      # Without -over, gocyclo only prints complexities and always passes.
+      - id: gocyclo
+        name: gocyclo
+        entry: scripts/go-tool.sh gocyclo -over 15
+        language: system
+        types: [go]

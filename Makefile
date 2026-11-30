@@ -69,7 +69,7 @@ exporter-docker-official-run:
 
 .PHONY: exporter-normal-build
 exporter-normal-build:
-	builder --config=otelcol-builder.yaml
+	./scripts/go-tool.sh builder --config=otelcol-builder.yaml
 
 .PHONY: exporter-normal-run
 exporter-normal-run:
@@ -259,3 +259,37 @@ subtrees-pull:
 	git subtree pull --prefix opentelemetry-collector-contrib https://github.com/open-telemetry/opentelemetry-collector-contrib.git main --squash
 	git subtree pull --prefix opentelemetry-collector-releases https://github.com/open-telemetry/opentelemetry-collector-releases.git main --squash
 	git subtree pull --prefix scalyr-opentelemetry-collector-contrib https://github.com/scalyr/opentelemetry-collector-contrib.git datasetexporter-latest --squash
+
+# Dev tools. Python tools are pinned in pyproject.toml/uv.lock, Go tools in
+# tools/go.mod; see the header of .pre-commit-config.yaml.
+
+.PHONY: help
+help: ## List the documented targets
+	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | \
+		awk 'BEGIN {FS = ":.*## "}; {printf "  %-22s %s\n", $$1, $$2}'
+
+.PHONY: pre-commit-install
+pre-commit-install: ## Install the pinned dev tools (needs uv and go) and the git hook
+	./scripts/install-dev-tools.sh
+
+.PHONY: pre-commit-run
+pre-commit-run: ## Run all pre-commit hooks on all files
+	@# manual stage: every hook except no-commit-to-branch, which only guards real commits.
+	uv run --frozen pre-commit run -a --hook-stage manual
+
+.PHONY: lint
+lint: pre-commit-run ## Lint and format checks (alias of pre-commit-run)
+
+# Not `go get -u tool`: that would also move the OCB builder, which must stay
+# on otelcol_version (scripts/update-otel-version.sh bumps it).
+GO_DEV_TOOLS_UPGRADABLE = golang.org/x/tools/cmd/goimports github.com/fzipp/gocyclo/cmd/gocyclo
+
+.PHONY: dev-tools-update
+dev-tools-update: ## Upgrade the pinned Python and Go dev tools (Dependabot does this weekly)
+	uv lock --upgrade
+	cd tools && go get -u $(GO_DEV_TOOLS_UPGRADABLE) && go mod tidy
+
+.PHONY: test-scripts
+test-scripts: ## Test the dev-tool scripts in scripts/
+	./scripts/install-dev-tools_test.sh
+	./scripts/go-tool_test.sh

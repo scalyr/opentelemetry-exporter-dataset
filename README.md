@@ -55,18 +55,14 @@ Official documentation provides instructions how to build your own custom image:
 ### Without Docker
 
 If you want to use build your own collector, you can use following instructions:
-  1. Install builder:
-     * Run `go install go.opentelemetry.io/collector/cmd/builder@latest`
+  1. Install the dev tools:
+     * Run `make pre-commit-install` (see [Development](#development))
+     * The builder is pinned in [tools/go.mod](tools/go.mod) at the same version as `otelcol_version`; nothing needs to be on your `$PATH`
   2. Prepare builder config:
      * Example [otelcol-builder.yaml](otelcol-builder.yaml)
   3. Generate source code:
      * Run `make exporter-normal-build`
-       * which runs `builder --config=otelcol-builder.yaml`
-     * If you receive "command not found" or similar error, this likely indicates `$GOPATH/bin` is not in your search `$PATH`. You can find that by adding contents below to your `~/.bash_profile` or `~/.zshrc` config:
-       * ```bash
-         export GOPATH=/Users/$USER/go
-         export PATH=$GOPATH/bin:$PATH
-         ```
+       * which runs `./scripts/go-tool.sh builder --config=otelcol-builder.yaml`
   4. Prepare config for collector:
      * Example [config.yaml](config.yaml)
      * See [documentation](scalyr-opentelemetry-collector-contrib/exporter/datasetexporter/README.md) for configuration option
@@ -103,6 +99,20 @@ To push some sample data to the collector via OTLP protocol, you may use followi
 For the configuration option you should check [documentation](datasetexporter/README.md).
 
 ## Development
+
+### Dev tools
+
+Every linter and build tool is pinned, so local runs and CI use the same versions:
+Python tools (pre-commit and everything its hooks run) in [pyproject.toml](pyproject.toml) / `uv.lock`,
+Go tools (goimports, gocyclo, the OCB builder) in [tools/go.mod](tools/go.mod).
+You need only [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Go](https://go.dev/doc/install).
+
+* `make pre-commit-install` - install all the pinned tools and the git pre-commit hook
+* `make lint` - run every pre-commit hook on all files
+* `make dev-tools-update` - upgrade the pinned tools (Dependabot also does this weekly)
+* `make help` - list the documented targets
+
+### Upgrading and testing
 
 1. Update all the repository subtrees to the latest version:
    * ```bash

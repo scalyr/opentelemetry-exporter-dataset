@@ -10,21 +10,57 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: "pip"
     directory: "/logs-generator"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: "pip"
     directory: "/dummy-server"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+
+  # The Go dev tools run by pre-commit and the Makefile (scripts/go-tool.sh).
+  - package-ecosystem: "gomod"
+    directory: "/tools/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      all:
+        patterns: ["*"]
+    ignore:
+      # Must match otelcol_version in otelcol-builder.yaml; bumped together by
+      # scripts/update-otel-version.sh.
+      - dependency-name: "go.opentelemetry.io/collector/cmd/builder"
+
+  # pre-commit and the Python tools its hooks run (pyproject.toml, uv.lock).
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      all:
+        patterns: ["*"]
