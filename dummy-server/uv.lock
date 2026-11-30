@@ -90,6 +90,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "ddt" },
+    { name = "httpx" },
     { name = "pytest" },
 ]
 
@@ -103,6 +104,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "ddt", specifier = ">=1.6.0,<2" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "pytest", specifier = ">=8.3.2,<9" },
 ]
 

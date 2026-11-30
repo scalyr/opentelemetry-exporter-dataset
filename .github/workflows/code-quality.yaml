@@ -135,7 +135,7 @@ jobs:
         working-directory: dummy-server
         env:
           PYTHON: ${{ matrix.python }}
-        run: uv run --frozen --python "${PYTHON}" pytest test.py
+        run: uv run --frozen --python "${PYTHON}" pytest test.py test_add_events.py
 
       - name: Run logs-generator
         working-directory: logs-generator

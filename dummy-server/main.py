@@ -189,11 +189,14 @@ class AddEventsResponse(BaseModel):
     bytesCharged: int
 
 
+# Every field the client may omit has a default: pydantic v2 treats
+# `Optional[X]` without one as required, while dataset-go (the collector's
+# client) tags all of them `omitempty` (pkg/api/add_events/add_events.go).
 class Event(BaseModel):
-    sev: Optional[int]
-    ts: Optional[str]
-    log: Optional[str]
-    thread: Optional[str]
+    sev: Optional[int] = None
+    ts: Optional[str] = None
+    log: Optional[str] = None
+    thread: Optional[str] = None
     attrs: Dict[str, Any]
 
 
@@ -207,26 +210,21 @@ class Log(BaseModel):
     attrs: Dict[str, Any]
 
 
+# The collector sends only serverHost; an empty {} is valid too.
 class SessionInfo(BaseModel):
-    serverType: Optional[str]
-    serverId: Optional[str]
-    region: Optional[str]
-
-
-class Empty(BaseModel):
-    class Config:
-        extra = "forbid"
+    serverHost: Optional[str] = None
+    serverType: Optional[str] = None
+    serverId: Optional[str] = None
+    region: Optional[str] = None
 
 
 class AddEventsRequestParams(BaseModel):
     token: str
     session: str
-    # NOTE: sessionInfo being empty dict aka {} is valid and accepted by DataSet API so we also
-    # handle it here
-    sessionInfo: Optional[SessionInfo] | Empty
-    events: Optional[List[Event]]
-    threads: Optional[List[Thread]]
-    logs: Optional[List[Log]]
+    sessionInfo: Optional[SessionInfo] = None
+    events: Optional[List[Event]] = None
+    threads: Optional[List[Thread]] = None
+    logs: Optional[List[Log]] = None
 
 
 @app.get("/")

@@ -61,7 +61,7 @@ stats:
 
 coverage: tests
 tests:
-	uv run --frozen pytest test.py
+	uv run --frozen pytest test.py test_add_events.py
 
 set-state-ok: \
 	reset-api-message \
