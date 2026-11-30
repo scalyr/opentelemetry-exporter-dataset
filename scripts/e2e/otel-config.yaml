@@ -21,7 +21,7 @@ exporters:
       group_by:
         - attributes.log.file.name
         - attributes.log.file.path
-  logging:
+  debug:
     verbosity: detailed
     sampling_thereafter: 2
 
@@ -51,4 +51,4 @@ service:
       processors: [batch, attributes/add_unique_ci_run_id]
       exporters: [dataset/logs]
       # Uncoment for troubleshooting
-      #exporters: [logging, dataset/logs]
+      #exporters: [debug, dataset/logs]

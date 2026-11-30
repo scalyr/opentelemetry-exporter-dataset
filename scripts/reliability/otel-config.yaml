@@ -13,7 +13,7 @@ exporters:
       max_lifetime: 5s
     sending_queue:
       storage: file_storage/otc
-  logging:
+  debug:
 
 extensions:
   file_storage/otc:
