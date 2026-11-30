@@ -1,0 +1,23 @@
+[
+  {
+    "cpu.interrupt": null
+  },
+  {
+    "cpu.nice": null
+  },
+  {
+    "cpu.softirq": null
+  },
+  {
+    "cpu.steal": null
+  },
+  {
+    "cpu.system": null
+  },
+  {
+    "cpu.user": null
+  },
+  {
+    "cpu.wait": null
+  }
+]

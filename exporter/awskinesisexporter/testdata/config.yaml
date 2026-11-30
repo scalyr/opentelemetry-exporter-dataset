@@ -1,0 +1,17 @@
+awskinesis/default:
+awskinesis:
+  max_records_per_batch: 10
+  max_record_size: 1000
+  aws:
+    stream_name: test-stream
+    region: mars-1
+    role: arn:test-role
+    kinesis_endpoint: awskinesis.mars-1.aws.galactic
+  retry_on_failure:
+    enabled: false
+  encoding:
+    name: otlp-proto
+awskinesis/custom_timeout:
+  idle_conn_timeout: 2s
+  aws:
+    stream_name: test-stream

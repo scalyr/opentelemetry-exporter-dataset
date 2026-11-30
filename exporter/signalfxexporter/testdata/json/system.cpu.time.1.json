@@ -1,0 +1,133 @@
+[
+  {
+    "source": "",
+    "metric": "system.cpu.time",
+    "timestamp": 1597439222299,
+    "value": {
+      "doubleValue": 192330.234375
+    },
+    "metricType": 3,
+    "dimensions": [
+      {
+        "key": "host",
+        "value": "test-node"
+      },
+      {
+        "key": "k8s.cluster.name",
+        "value": "test-cluster"
+      },
+      {
+        "key": "k8s.node.name",
+        "value": "test-node"
+      },
+      {
+        "key": "state",
+        "value": "user"
+      }
+    ]
+  },
+  {
+    "source": "",
+    "metric": "system.cpu.time",
+    "timestamp": 1597439222299,
+    "value": {
+      "doubleValue": 404182.7421875
+    },
+    "metricType": 3,
+    "dimensions": [
+      {
+        "key": "host",
+        "value": "test-node"
+      },
+      {
+        "key": "k8s.cluster.name",
+        "value": "test-cluster"
+      },
+      {
+        "key": "k8s.node.name",
+        "value": "test-node"
+      },
+      {
+        "key": "state",
+        "value": "system"
+      }
+    ]
+  },
+  {
+    "source": "",
+    "metric": "system.cpu.time",
+    "timestamp": 1597439222299,
+    "value": {
+      "doubleValue": 6906520.1796875
+    },
+    "metricType": 3,
+    "dimensions": [
+      {
+        "key": "host",
+        "value": "test-node"
+      },
+      {
+        "key": "k8s.cluster.name",
+        "value": "test-cluster"
+      },
+      {
+        "key": "k8s.node.name",
+        "value": "test-node"
+      },
+      {
+        "key": "state",
+        "value": "idle"
+      }
+    ]
+  },
+  {
+    "source": "",
+    "metric": "system.cpu.time",
+    "timestamp": 1597439222299,
+    "value": {
+      "doubleValue": 0
+    },
+    "metricType": 3,
+    "dimensions": [
+      {
+        "key": "host",
+        "value": "test-node"
+      },
+      {
+        "key": "k8s.cluster.name",
+        "value": "test-cluster"
+      },
+      {
+        "key": "k8s.node.name",
+        "value": "test-node"
+      },
+      {
+        "key": "state",
+        "value": "interrupt"
+      }
+    ]
+  },
+  {
+    "source": "",
+    "metric": "system.cpu.logical.count",
+    "timestamp": 1597439222299,
+    "value": {
+      "intValue": 8
+    },
+    "metricType": 0,
+    "dimensions": [
+      {
+        "key": "host",
+        "value": "test-node"
+      },
+      {
+        "key": "k8s.cluster.name",
+        "value": "test-cluster"
+      },
+      {
+        "key": "k8s.node.name",
+        "value": "test-node"
+      }
+    ]
+  }
+]

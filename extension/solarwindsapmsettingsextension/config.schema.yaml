@@ -1,0 +1,9 @@
+type: object
+properties:
+  endpoint:
+    type: string
+  interval:
+    type: string
+    format: duration
+  key:
+    $ref: go.opentelemetry.io/collector/config/configopaque.string
