@@ -114,6 +114,10 @@ You need only [uv](https://docs.astral.sh/uv/getting-started/installation/) and 
 * `make pre-commit-install` - install all the pinned tools, both Python apps' environments, and the git pre-commit hook
 * `make lint` - run every pre-commit hook on all files
 * `make dev-tools-update` - upgrade the pinned tools (Dependabot also does this weekly)
+* `make go-versions` / `make python-versions` - the Go and Python versions CI tests with,
+  computed at run time from the `go.mod` / `requires-python` floor up to the latest supported release.
+  One Python version is used everywhere (`requires-python`, `.python-version`, the app images);
+  `make python-versions`, and therefore the nightly CI run, fails once it reaches end of life
 * `make help` - list the documented targets
 
 ### Upgrading and testing

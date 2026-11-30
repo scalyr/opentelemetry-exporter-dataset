@@ -4,7 +4,7 @@
 [project]
 name = "dummy-server"
 version = "0.0.1"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 dependencies = [
   "fastapi>=0.111.1,<0.112",
   "pyhocon>=0.3.61,<0.4",

@@ -48,8 +48,8 @@ default = true
 # black, flake8 and isort. Their pyproject.toml files have no [tool.ruff], so
 # ruff uses this one.
 [tool.ruff]
-# The apps' requires-python, not this file's (dev tools run on 3.15).
-target-version = "py311"
+# No target-version: ruff takes it from requires-python above, which
+# scripts/python-versions.sh keeps identical across the uv projects.
 # Subtrees follow their upstream rules (see .pre-commit-config.yaml).
 extend-exclude = [
   "dataset-go",

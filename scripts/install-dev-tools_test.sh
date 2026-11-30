@@ -198,17 +198,13 @@ for project in ${uv_projects}; do
   fi
 done
 
-# ruff lints the apps at their Python version, not the dev tools' 3.15.
-ruff_target=$(sed -n 's/^target-version = "py3\([0-9]*\)"$/3.\1/p' "${repo_root}/pyproject.toml")
-for project in ${uv_projects}; do
-  [[ "${project}" == . ]] && continue
-  if [[ "${ruff_target}" == "$(cat "${repo_root}/${project}/.python-version")" ]]; then
-    pass "ruff target-version (${ruff_target}) matches ${project}/.python-version"
-  else
-    fail "ruff target-version matches ${project}/.python-version" \
-      "target ${ruff_target:-?}, ${project}: $(cat "${repo_root}/${project}/.python-version")"
-  fi
-done
+# ruff takes its target from the root requires-python; a pinned target-version
+# would drift from the Python that scripts/python-versions.sh keeps everywhere.
+if grep -qE '^target-version' "${repo_root}/pyproject.toml"; then
+  fail "ruff has no target-version; it follows requires-python"
+else
+  pass "ruff has no target-version; it follows requires-python"
+fi
 
 for project in ${uv_projects}; do
   dir="${repo_root}/${project}"

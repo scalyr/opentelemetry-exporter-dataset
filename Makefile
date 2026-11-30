@@ -289,7 +289,17 @@ dev-tools-update: ## Upgrade the pinned Python and Go dev tools (Dependabot does
 	uv lock --upgrade
 	cd tools && go get -u $(GO_DEV_TOOLS_UPGRADABLE) && go mod tidy
 
+.PHONY: go-versions
+go-versions: ## Print the Go versions CI tests with (datasetexporter go.mod floor up to latest)
+	./scripts/go-versions.sh --json
+
+.PHONY: python-versions
+python-versions: ## Print the Python versions CI tests with; fails if requires-python is end-of-life
+	./scripts/python-versions.sh --json
+
 .PHONY: test-scripts
 test-scripts: ## Test the dev-tool scripts in scripts/
 	./scripts/install-dev-tools_test.sh
 	./scripts/go-tool_test.sh
+	./scripts/go-versions_test.sh
+	./scripts/python-versions_test.sh
