@@ -28,7 +28,9 @@ dev = [
   "check-jsonschema>=0.33",
   "pre-commit>=4.3",
   "pre-commit-hooks>=6.0",
+  "ruff>=0.17",
   "shellcheck-py>=0.11",
+  "ty>=0.0.114",
   "zizmor>=1.16",
 ]
 
@@ -41,3 +43,23 @@ package = false
 name = "pypi"
 url = "https://pypi.org/simple"
 default = true
+
+# Lints and formats the Python apps (dummy-server/, logs-generator/); replaces
+# black, flake8 and isort. Their pyproject.toml files have no [tool.ruff], so
+# ruff uses this one.
+[tool.ruff]
+# The apps' requires-python, not this file's (dev tools run on 3.15).
+target-version = "py311"
+# Subtrees follow their upstream rules (see .pre-commit-config.yaml).
+extend-exclude = [
+  "dataset-go",
+  "opentelemetry-collector-contrib",
+  "opentelemetry-collector-releases",
+  "scalyr-opentelemetry-collector-contrib",
+]
+
+[tool.ruff.lint]
+# Explicit, so a ruff release that widens its defaults cannot fail unchanged
+# code: pyflakes, the pycodestyle errors that do not overlap with the
+# formatter, and import sorting. No E501: `ruff format` owns line length.
+select = ["E4", "E7", "E9", "F", "I"]

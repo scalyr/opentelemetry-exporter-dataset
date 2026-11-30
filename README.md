@@ -107,6 +107,8 @@ Python tools (pre-commit and everything its hooks run) in [pyproject.toml](pypro
 Go tools (goimports, gocyclo, the OCB builder) in [tools/go.mod](tools/go.mod).
 The Python apps [dummy-server](dummy-server) and [logs-generator](logs-generator) are uv projects too,
 each with its own `uv.lock` so its Docker build context stays self-contained.
+Their code is linted and formatted by [ruff](https://docs.astral.sh/ruff/) (configured in the root `pyproject.toml`)
+and type-checked by [ty](https://docs.astral.sh/ty/), both run by pre-commit.
 You need only [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Go](https://go.dev/doc/install).
 
 * `make pre-commit-install` - install all the pinned tools, both Python apps' environments, and the git pre-commit hook

@@ -165,6 +165,35 @@ repos:
         language: system
         files: ^\.github/dependabot\.ya?ml$
 
+      # Python (dummy-server/, logs-generator/). ruff is configured in the root
+      # pyproject.toml; --fix and format rewrite files in place, like goimports.
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --frozen ruff check --fix
+        language: system
+        types_or: [python, pyi]
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --frozen ruff format
+        language: system
+        types_or: [python, pyi]
+      # ty resolves imports from each app's own .venv (synced by
+      # `make pre-commit-install`), so it runs once per app on the whole app.
+      # --python: under `uv run`, VIRTUAL_ENV points at the root dev-tools
+      # .venv, which ty would otherwise prefer.
+      - id: ty-dummy-server
+        name: ty check dummy-server
+        entry: uv run --frozen ty check --project dummy-server --python dummy-server/.venv
+        language: system
+        files: ^dummy-server/(.*\.pyi?|pyproject\.toml|uv\.lock)$
+        pass_filenames: false
+      - id: ty-logs-generator
+        name: ty check logs-generator
+        entry: uv run --frozen ty check --project logs-generator --python logs-generator/.venv
+        language: system
+        files: ^logs-generator/(.*\.pyi?|pyproject\.toml|uv\.lock)$
+        pass_filenames: false
+
       # Go. Only the subtrees hold Go code today, so these guard Go files added
       # to this repo itself. goimports rewrites files in place; pre-commit fails
       # the run when a hook modifies a file, so locally the fix only needs

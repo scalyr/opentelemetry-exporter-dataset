@@ -1,19 +1,11 @@
 # Generates mock log lines for the e2e tests. Managed by uv like the repo's dev
 # tools (see the root pyproject.toml); no runtime dependencies, run it with
-# `uv run python generate.py`.
+# `uv run python generate.py`. Linted by the root ruff and ty hooks.
 [project]
 name = "logs-generator"
 version = "0.0.1"
 requires-python = ">=3.11"
 dependencies = []
-
-[dependency-groups]
-dev = [
-  "black>=24.8.0,<25",
-  "flake8>=7.1.1,<8",
-  "isort>=5.12.0,<6",
-  "mypy>=1.11.1,<2",
-]
 
 [tool.uv]
 package = false

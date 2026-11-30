@@ -177,6 +177,39 @@ else
   fail "no Poetry left in the uv projects" "${leftovers}"
 fi
 
+# ruff and ty (root dev tools) replaced black, flake8, isort and mypy.
+old_linters=$(cd "${repo_root}" &&
+  grep -nE '"(black|flake8|isort|mypy)[<>=~! ]' -- */pyproject.toml pyproject.toml || true)
+if [[ -z "${old_linters}" ]]; then
+  pass "no black/flake8/isort/mypy left; ruff and ty replace them"
+else
+  fail "no black/flake8/isort/mypy left; ruff and ty replace them" "${old_linters}"
+fi
+
+# Each Python app gets its own ty hook, run against its own .venv: the root
+# .venv lacks the app's dependencies, so ty would report unresolved imports.
+for project in ${uv_projects}; do
+  [[ "${project}" == . ]] && continue
+  if grep -qE "^ *entry: uv run --frozen ty check --project ${project} --python ${project}/\\.venv$" \
+    "${repo_root}/.pre-commit-config.yaml"; then
+    pass "ty checks ${project} against ${project}/.venv"
+  else
+    fail "ty checks ${project} against ${project}/.venv"
+  fi
+done
+
+# ruff lints the apps at their Python version, not the dev tools' 3.15.
+ruff_target=$(sed -n 's/^target-version = "py3\([0-9]*\)"$/3.\1/p' "${repo_root}/pyproject.toml")
+for project in ${uv_projects}; do
+  [[ "${project}" == . ]] && continue
+  if [[ "${ruff_target}" == "$(cat "${repo_root}/${project}/.python-version")" ]]; then
+    pass "ruff target-version (${ruff_target}) matches ${project}/.python-version"
+  else
+    fail "ruff target-version matches ${project}/.python-version" \
+      "target ${ruff_target:-?}, ${project}: $(cat "${repo_root}/${project}/.python-version")"
+  fi
+done
+
 for project in ${uv_projects}; do
   dir="${repo_root}/${project}"
   label="${project}/uv.lock"

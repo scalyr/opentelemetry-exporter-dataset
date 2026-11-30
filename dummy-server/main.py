@@ -1,20 +1,16 @@
 import asyncio
-from collections import defaultdict
 import copy
 import gzip
 import json
 import logging
 import random
-from struct import unpack
 import time
-from typing import Any, Callable, Dict, List, Optional, Union, Literal
 import zlib
+from collections import defaultdict
+from struct import unpack
+from typing import Any, Callable, Dict, List, Optional, Union
 
-from fastapi import FastAPI
-from fastapi import Header
-from fastapi import Request
-from fastapi import Response
-from fastapi import status
+from fastapi import FastAPI, Header, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -28,9 +24,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
-requests_stats = defaultdict(
-    lambda: defaultdict(int)
-)  # type: Dict[str, Dict[str, int]]
+requests_stats = defaultdict(lambda: defaultdict(int))  # type: Dict[str, Dict[str, int]]
 events_stats = defaultdict(lambda: defaultdict(int))  # type: Dict[str, Dict[str, int]]
 
 events_stats["total"]["total"] = 0
@@ -217,6 +211,7 @@ class SessionInfo(BaseModel):
     serverType: Optional[str]
     serverId: Optional[str]
     region: Optional[str]
+
 
 class Empty(BaseModel):
     class Config:
