@@ -1,230 +1,118 @@
-# DataSet OpenTelemetry Collector Exporter Build Infrastructure
+# OpenTelemetry Collector distributions
 
-[![Check code quality](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/code-quality.yaml/badge.svg)](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/code-quality.yaml)
-[![TruffleHog Secrets Scan](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/secrets-scanner.yaml/badge.svg)](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/secrets-scanner.yaml)
-[![E2E Test - Reliability](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/e2e-test.yaml/badge.svg)](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/e2e-test.yaml)
-[![Benchmarks](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/benchmarks.yaml/badge.svg)](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/benchmarks.yaml)
-[![Release Image](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/release-image.yaml/badge.svg)](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/workflows/release-image.yaml)
-[![codecov](https://codecov.io/github/scalyr/opentelemetry-exporter-dataset/graph/badge.svg?token=EB9MPROGBO)](https://codecov.io/github/scalyr/opentelemetry-exporter-dataset)
-[![Docker Pulls](https://img.shields.io/docker/pulls/scalyr/opentelemetry-collector-contrib)](https://hub.docker.com/r/scalyr/opentelemetry-collector-contrib/tags)
+> :warning: **Important note:** Git tags in this repository may change at any time to fix any issues found during a release. They are only meant to trigger Github releases and should not be relied upon.
 
-Main purpose of this repository is to allow testing of changes in the [dataset-go](./dataset-go) library or
-[open-telemetry-contrib](./scalyr-opentelemetry-collector-contrib) exporter before we publish them.
-This testing is usually done by either running existing "benchmarks" from the [scripts](scripts) folder or
-using them as inspiration for ad hoc testing.
+This repository assembles OpenTelemetry Collector distributions, such as the "core" distribution, or "contrib".
 
-## Dependencies
+Each distribution contains:
 
-If you are running targets below on OS X you also need GNU commands aka coreutils package installed
-and in your $PATH. See https://formulae.brew.sh/formula/coreutils for more info.
+- Binaries for a multitude of platforms and architectures
+- Multi-arch container images
+- Packages to be used with Linux distributions (RPM, deb), Mac OS (brew) for the above-mentioned architectures
 
-## Prebuilt Docker Images
+More details about each individual distribution can be seen in its own readme files.
 
-This repository contains 2 sets of pre-built Docker images for ``amd64`` and ``arm64`` architectures:
+Current list of distributions:
 
-1. Pre-built image with the latest version of the dataset exporter plugin and some other basic otel
-   components - [GitHub](https://github.com/scalyr/opentelemetry-exporter-dataset/pkgs/container/opentelemetry-exporter-dataset).
-2. Pre-built image with the latest development version of the dataset exporter plugin
-   (`datasetexporter-latest` branch from [our fork](https://github.com/scalyr/opentelemetry-collector-contrib/))
-   with all other upstream otel contrib components - [Docker Hub](https://hub.docker.com/r/scalyr/opentelemetry-collector-contrib/tags).
+- [OpenTelemetry Collector (also known as "otelcol")](./distributions/otelcol)
+- [OpenTelemetry Collector Contrib (also known as "otelcol-contrib")](./distributions/otelcol-contrib)
+- [OpenTelemetry Collector for Kubernetes (also known as "otelcol-k8s")](./distributions/otelcol-k8s)
+- [OpenTelemetry Collector OTLP (also known as "otelcol-otlp")](./distributions/otelcol-otlp)
+- [OpenTelemetry Collector Prometheus (also known as "otelcol-prometheus")](./distributions/otelcol-prometheus)
+- [OpenTelemetry Collector eBPF Profiler (also known as "otelcol-ebpf-profiler")](./distributions/otelcol-ebpf-profiler)
 
-Second image can act as a direct drop-in replacement for the upstream
-`otel/opentelemetry-collector-contrib` image (e.g. in an upstream otel collector helm chart or
-similar).
+## Linux systemd services
 
-## Official Docker Image
+The packaged `otelcol`, `otelcol-contrib`, `otelcol-otlp` and
+`otelcol-prometheus` services enable these protections by default:
 
-You can use the latest official docker image as well:
-1. Prepare config for collector:
-    * Update [config.yaml](config.yaml)
-    * See [documentation](scalyr-opentelemetry-collector-contrib/exporter/datasetexporter/README.md) for configuration option
-2. Run image:
-   * Run: `DATASET_URL=https://app.scalyr.com/ DATASET_API_KEY=FOO make exporter-docker-official-run`
-3. Verify it:
-    * Run: `make push-logs MSG="nejneobhospodarovavatelnejsi"`
-    * Search for the word "nejneobhospodarovavatelnejsi" in [DataSet](https://app.scalyr.com/events?filter=nejneobhospodarovavatelnejsi)
+- `NoNewPrivileges=true` prevents the process and its children from gaining
+  privileges through setuid/setgid programs or file capabilities.
+- `LockPersonality=true`, `RestrictRealtime=true` and `RestrictSUIDSGID=true`
+  prevent ABI personality changes, realtime scheduling and creation of
+  setuid/setgid files.
+- `ProtectControlGroups=true`, `ProtectKernelModules=true`,
+  `ProtectKernelTunables=true` and `ProtectHostname=true` prevent changes to
+  the host's cgroups, kernel modules, kernel tunables and hostname.
 
-## Build Collector
+The complete set requires systemd 242 or newer. Older systemd releases ignore
+unknown directives, so some protections will not apply. Availability also depends
+on kernel support and the service manager's ability to create namespaces and apply
+seccomp filters.
 
-If you do not want to use prebuilt image, you can build your custom image.
+These settings preserve access to application logs, devices and networking for
+receivers, and allow writes to configured storage directories. Stronger
+restrictions depend on the components and paths used by each deployment. For
+example, hiding devices can break hardware monitoring, and making the entire
+filesystem read-only can prevent persistent queues from writing their state.
 
-Official documentation provides instructions how to build your own custom image:
-  * https://opentelemetry.io/docs/collector/custom-collector/ - official documentation
-  * https://github.com/open-telemetry/opentelemetry-collector/tree/main/cmd/builder - builder
+Use a systemd drop-in to customize the service instead of editing the packaged
+unit. If a receiver needs a privileged port, grant the capability through systemd
+rather than relying on a file capability, which `NoNewPrivileges` prevents from
+adding privileges at execution:
 
-### Without Docker
+```sh
+sudo systemctl edit otelcol-contrib
+```
 
-If you want to use build your own collector, you can use following instructions:
-  1. Install builder:
-     * Run `go install go.opentelemetry.io/collector/cmd/builder@latest`
-  2. Prepare builder config:
-     * Example [otelcol-builder.yaml](otelcol-builder.yaml)
-  3. Generate source code:
-     * Run `make exporter-normal-build`
-       * which runs `builder --config=otelcol-builder.yaml`
-     * If you receive "command not found" or similar error, this likely indicates `$GOPATH/bin` is not in your search `$PATH`. You can find that by adding contents below to your `~/.bash_profile` or `~/.zshrc` config:
-       * ```bash
-         export GOPATH=/Users/$USER/go
-         export PATH=$GOPATH/bin:$PATH
-         ```
-  4. Prepare config for collector:
-     * Example [config.yaml](config.yaml)
-     * See [documentation](scalyr-opentelemetry-collector-contrib/exporter/datasetexporter/README.md) for configuration option
-  5. Execute collector:
-     * Run: `DATASET_URL=https://app.scalyr.com/ DATASET_API_KEY=FOO otelcol-dataset/otelcol-dataset --config config.yaml`
-  6. Verify it:
-     * Run: `make push-logs MSG="nejneobhospodarovavatelnejsi"`
-     * Search for the word "nejneobhospodarovavatelnejsi" in [DataSet](https://app.scalyr.com/events?filter=nejneobhospodarovavatelnejsi)
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+```
 
-Alternatively instead of steps 5 and 6, you may execute `make exporter-normal-run`.
+After saving, restart the service with `sudo systemctl restart otelcol-contrib`.
+Other workloads that require a restricted operation can override the relevant
+setting in a drop-in after assessing the required permissions. The OpAMP
+Supervisor and distributions without a packaged systemd service are outside
+this change.
 
-### With Docker
+## Community
 
-You can use prepared make targets:
-  1. Build image using [Dockerfile](Dockerfile):
-     * Run: `make exporter-docker-build`
-  2. Prepare config for collector:
-     * Update [config.yaml](config.yaml)
-     * See [documentation](scalyr-opentelemetry-collector-contrib/exporter/datasetexporter/README.md) for configuration option
-  3. Run image:
-     * Run: `DATASET_URL=https://app.scalyr.com/ DATASET_API_KEY=FOO make exporter-docker-run`
-  4. Verify it:
-     * Run: `make push-logs MSG="nejneobhospodarovavatelnejsi"`
-     * Search for the word "nejneobhospodarovavatelnejsi" in [DataSet](https://app.scalyr.com/events?filter=nejneobhospodarovavatelnejsi)
+This repository is part of the Collector SIG. Check out the [Community section](https://github.com/open-telemetry/opentelemetry-collector?tab=readme-ov-file#community) on the main Collector repository to see how to get involved.
 
-## Sample Data
+## Contributing
 
-To push some sample data to the collector via OTLP protocol, you may use following tasks:
-  * `make push-logs` - to push logs with specified message
-  * `make push-linked-trace-with-logs` - to push traces that are linked with logs
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Configure
+### Maintainers
 
-For the configuration option you should check [documentation](datasetexporter/README.md).
+- [Alex Boten](https://github.com/codeboten), Grafana Labs
+- [Andrzej Stencel](https://github.com/andrzej-stencel), Elastic
+- [Antoine Toulme](https://github.com/atoulme), Splunk
+- [Bogdan Drutu](https://github.com/bogdandrutu), Snowflake
+- [Damien Mathieu](https://github.com/dmathieu), Elastic
+- [Dmitrii Anoshin](https://github.com/dmitryax), Splunk
+- [Evan Bradley](https://github.com/evan-bradley), Dynatrace
+- [Moritz Wiesinger](https://github.com/mowies), Dynatrace
+- [Pablo Baeyens](https://github.com/mx-psi), DataDog
+- [Sean Marciniak](https://github.com/MovieStoreGuy), Splunk
+- [Tyler Helmuth](https://github.com/TylerHelmuth), Grafana Labs
+- [Yang Song](https://github.com/songy23), DataDog
 
-## Development
+For more information about the maintainer role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#maintainer).
 
-1. Update all the repository subtrees to the latest version:
-   * ```bash
-     make subtrees-pull
-     ```
-3. Build all images:
-   * ```bash
-     make docker-build
-     ```
-4. Run e2e test:
-   * ```bash
-     make test-e2e
-     ```
+### Approvers
 
-## How To Upgrade
+- [Christos Markou](https://github.com/ChrsMark), Elastic
+- [Curtis Robert](https://github.com/crobert-1), Splunk
+- [Douglas Camata](https://github.com/douglascamata), Coralogix
+- [Sam DeHaan](https://github.com/dehaansa), Grafana Labs
 
-1. Update https://github.com/scalyr/opentelemetry-collector-contrib
-   1. ```bash
-      cd ../opentelemetry-collector-contrib
-      # checkout main branch
-      git checkout main
-      # sync with upstream
-      gh repo sync scalyr/opentelemetry-collector-contrib -b main
-      # pull changes
-      git pull
-      # update dataset-latest branch
-      git checkout dataset-latest
-      # merge main
-      git pull
-      git merge main
-      # push changes
-      git push
-      ```
-   * Check in the UI, that the branches are not behind
-     * https://github.com/scalyr/opentelemetry-collector-contrib/tree/main
-     * https://github.com/scalyr/opentelemetry-collector-contrib/tree/datasetexporter-latest
-   * If they are behind use `Sync fork` button in the UI to sync them
-2. Create new branch for the new version
-   ```bash
-   git checkout -b DPDV-6415-update-packages
-   ```
-3. Pull all subtress
-   ```bash
-   make subtrees-pull
-   ```
-4. Push changes
-   ```bash
-   git push
-    ```
-5. Update builder config
-    ```bash
-    ./scripts/update-builder-config.sh
-    ```
-6. Update docker files and configurations to use the new version of the collector
-   * old version is from here - [otelcol-builder.yaml](https://github.com/scalyr/opentelemetry-exporter-dataset/blob/main/otelcol-builder.yaml)
-   * new version is from the [opentelemetry-collector-contrib](https://github.com/open-telemetry/opentelemetry-collector-contrib/releases)
-   ```bash
-   ./scripts/update-otel-version.sh -f v0.101.0 -t v0.104.0
-   ```
-7. Update collector configuration to use the new version of dataset-go
-   * old version is from here - [otelcol-builder.yaml](https://github.com/scalyr/opentelemetry-exporter-dataset/blob/main/otelcol-builder.yaml)
-   * new version is from the [dataset-go](https://github.com/scalyr/dataset-go/releases)
-   ```bash
-   ./scripts/update-dataset-go-version.sh -f v0.18.0 -t v0.20.0
-   ```
-8. Build all docker images
-   ```bash
-   make docker-build
-   ```
-9. Run e2e tests
-   * Set environment variables for the tests
-     ```bash
-     export TEST_RUN_SERVERHOST=`date +"%s"`
-     export DATASET_URL=https://app.scalyr.com/
-     export DATASET_API_KEY=FOO
-     ```
-   * Run the tests
-     ```bash
-     make test-e2e
-     ```
+For more information about the approver role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
 
-## Testing Changes Locally
+### Emeritus
 
-Once you are familiar with building collectors binary, docker image, and executing e2e
-tests from the [scripts](scripts) folder you can use this repository to test changes
-from your development branches in the [dataset-go](./dataset-go) library or
-[open-telemetry-contrib](./scalyr-opentelemetry-collector-contrib) exporter.
+- [Anthony Mirabella](https://github.com/Aneurysm9), Approver
+- [Bryan Aguilar](https://github.com/bryan-aguilar), Approver
+- [David Ashpole](https://github.com/dashpole), Approver
+- [Daniel Jaglowski](https://github.com/djaglowski), Maintainer
+- [Edmo Vamerlatti Costa](https://github.com/edmocosta), Maintainer
+- [John L. Peterson (Jack)](https://github.com/jackgopack4), Approver
+- [Juraci Paixão Kröhling](https://github.com/jpkrohling), Maintainer
+- [Matt Wear](https://github.com/mwear), Approver
+- [Przemek Maciolek](https://github.com/pmm-sumo), Approver
+- [Ruslan Kovalov](https://github.com/kovrus), Approver
+- [Tigran Najaryan](https://github.com/tigrannajaryan), Maintainer
+- [Ziqi Zhao](https://github.com/fatsheep9146), Approver
 
-Workflow is:
-1. Checkout your development branch in a subtree (e.g. `./dataset-go` or `./scalyr-opentelemetry-collector-contrib` directory)
-2. Build collector
-3. Run collector with your changes
-
-## Continous Integration and Delivery (CI/CD)
-
-### Benchmarks
-
-We run benchmarks as part of every pull request and main branch run. Results are available in a
-pretty formatted Markdown format as part of a job summary - [example run](https://github.com/scalyr/opentelemetry-exporter-dataset/actions/runs/5550337166).
-
-Documentation for the meaning of the columns is in the [documentation](scripts/e2e/README.md).
-
-
-In addition to that, we also run benchmarks on every main branch push / merge and store those
-results in a dedicated [benchmark-results-dont-push-manually](https://github.com/scalyr/opentelemetry-exporter-dataset/blob/benchmark-results-dont-push-manually/benchmark-results.json) branch. This branch is an orphan an
-only meant to store benchmark results (only CI/CD should push to this branch).
-
-Results are stored in a line break delimited JSON format (serialized JSON string per line).
-
-## Security
-
-For information on how to report security vulnerabilities, please see [SECURITY.md](SECURITY.md).
-
-## Copyright, License, and Contributors Agreement
-
-Copyright 2023 SentinelOne, Inc.
-
-Licensed under the Apache License, Version 2.0 (the "License"); you may not use this work except in
-compliance with the License. You may obtain a copy of the License in the [LICENSE](LICENSE.txt) file, or at:
-
-[http://www.apache.org/licenses/LICENSE-2.0](http://www.apache.org/licenses/LICENSE-2.0)
-
-By contributing you agree that these contributions are your own (or approved by your employer) and you
-grant a full, complete, irrevocable copyright license to all users and developers of the project,
-present and future, pursuant to the license of the project.
+For more information about the emeritus role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#emeritus-maintainerapprovertriager).

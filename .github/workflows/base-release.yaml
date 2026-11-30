@@ -1,0 +1,407 @@
+name: Reusable release workflow
+
+on:
+  workflow_call:
+    inputs:
+      distribution:
+        required: true
+        type: string
+      goos:
+        required: true
+        type: string
+      goarch:
+        required: true
+        type: string
+      runner_os:
+        required: false
+        type: string
+        default: ubuntu-24.04
+      nightly:
+        required: false
+        type: string
+        default: false
+      owns_docker_manifests:
+        required: false
+        type: boolean
+        default: false
+        description: >-
+          Set this on the single invocation whose prepare jobs push the linux
+          per-arch container images. That invocation creates the multi-arch docker
+          manifests; every other invocation skips them, because the images the
+          manifests reference do not exist yet from its point of view. Enforced by
+          scripts/validate-manifest-ownership.sh.
+    secrets:
+      DOCKER_TOKEN_COLLECTOR_RELEASES:
+        required: true
+      GORELEASER_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  # renovate: datasource=github-releases packageName=goreleaser/goreleaser-pro
+  GORELEASER_PRO_VERSION: v2.20.3
+
+jobs:
+  prev-tag:
+    outputs:
+      PREVIOUS_RELEASE_TAG: ${{ steps.prev-tag.outputs.PREVIOUS_RELEASE_TAG }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set goreleaser last tag reference in case of non-nightly release
+        id: prev-tag
+        if: inputs.nightly != 'true'
+        # find previous tag by filtering out nightly tags and binary release (OCB, OpAMP) tags and then choosing the
+        # second to last tag (last one is the current release)
+        run: |
+          prev_tag=$(git tag | grep -v "cmd" | grep -v "nightly" | sort -r --version-sort | head -n 2 | tail -n 1)
+          echo "PREVIOUS_RELEASE_TAG=$prev_tag" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    strategy:
+      fail-fast: false
+      matrix:
+        GOOS: ${{ fromJSON(inputs.goos) }}
+        GOARCH: ${{ fromJSON(inputs.goarch) }}
+        exclude:
+          - GOOS: darwin
+            GOARCH: "386"
+          - GOOS: darwin
+            GOARCH: s390x
+          - GOOS: darwin
+            GOARCH: ppc64le
+          - GOOS: darwin
+            GOARCH: arm
+          - GOOS: darwin
+            GOARCH: riscv64
+    runs-on: ${{ inputs.runner_os }}
+    permissions:
+      packages: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Start Docker daemon (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: Start-Service docker
+
+      - run: ./.github/workflows/scripts/free-disk-space.sh
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: runner.os != 'Windows'
+        with:
+          platforms: arm64,ppc64le,linux/arm/v7,s390x,riscv64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: runner.os != 'Windows'
+
+        # Fix slow Go compile and cache restore
+        # See https://github.com/actions/setup-go/pull/515
+      - name: Fix slow setup-go cache restore in Windows
+        if: runner.os == 'Windows'
+        run: |
+          echo "GOCACHE=D:\gocache" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "GOMODCACHE=D:\gomodcache" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "GOTMPDIR=D:\gotmp" | Out-File -FilePath $env:GITHUB_ENV -Append
+          mkdir D:\gotmp
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0 # zizmor: ignore[cache-poisoning] Go caches are content-addressed and dependencies are verified by go.sum
+        with:
+          go-version: "~1.27.0"
+          check-latest: true
+
+      - name: Set nightly enabled
+        id: nightly-check
+        if: inputs.nightly == 'true'
+        run: |
+          echo "NIGHTLY_FLAG=--nightly" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch OBI source
+        if: inputs.distribution == 'otelcol-contrib'
+        uses: $/.github/actions/fetch-obi
+
+      - name: Generate distribution sources
+        run: make generate-sources
+        env:
+          DISTRIBUTIONS: ${{ inputs.distribution }}
+
+      - name: Log into Docker.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN_COLLECTOR_RELEASES }}
+
+      - name: Login to GitHub Package Registry
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          timeout_minutes: 2
+          max_attempts: 5
+          retry_wait_seconds: 15
+          shell: bash
+          command: echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+
+      - name: Create artifacts directory to store build artifacts
+        if: inputs.distribution == 'otelcol-contrib'
+        shell: bash
+        run: mkdir -p distributions/otelcol-contrib/artifacts
+
+        # otelcol-contrib is built in a separate stage
+      - name: Build ${{ inputs.distribution }}
+        if: inputs.distribution == 'otelcol-contrib'
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser-pro
+          version: ${{ env.GORELEASER_PRO_VERSION }}
+          workdir: distributions/${{ inputs.distribution }}
+          args: release --clean --split --timeout 2h --config .goreleaser-build.yaml --release-header-tmpl=../../.github/release-template.md ${{ steps.nightly-check.outputs.NIGHTLY_FLAG }}
+        env:
+          GOOS: ${{ matrix.GOOS }}
+          GOARCH: ${{ matrix.GOARCH }}
+          GOARM: "7" # Default is 6
+          GOAMD64: v1
+          GOPPC64: power8
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COSIGN_YES: true
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+
+      - name: Move built artifacts
+        if: inputs.distribution == 'otelcol-contrib'
+        shell: bash
+        run: mv distributions/otelcol-contrib/dist/**/* distributions/otelcol-contrib/artifacts/
+
+      - name: Show built or downloaded content
+        if: inputs.distribution == 'otelcol-contrib'
+        shell: bash
+        run: ls -laR distributions/otelcol-contrib/artifacts
+
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser-pro
+          version: ${{ env.GORELEASER_PRO_VERSION }}
+          workdir: distributions/${{ inputs.distribution }}
+          args: release --clean --split --timeout 2h --release-header-tmpl=../../.github/release-template.md ${{ steps.nightly-check.outputs.NIGHTLY_FLAG }}
+        env:
+          GOOS: ${{ matrix.GOOS }}
+          GOARCH: ${{ matrix.GOARCH }}
+          GOARM: 7 # Default is 6
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COSIGN_YES: true
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artifacts-${{ inputs.distribution }}-${{ matrix.GOOS }}-${{ matrix.GOARCH }}
+          path: distributions/${{ inputs.distribution }}/dist/**/*
+          if-no-files-found: error
+
+      - if: always()
+        run: ./.github/workflows/scripts/check-disk-space.sh
+
+  release:
+    name: Release
+    runs-on: ${{ inputs.runner_os }}
+    needs:
+      - prepare
+      - prev-tag
+
+    permissions:
+      id-token: write
+      packages: write
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Start Docker daemon (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: Start-Service docker
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.6"
+
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: runner.os != 'Windows'
+        with:
+          platforms: arm64,ppc64le,s390x,riscv64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: runner.os != 'Windows'
+
+        # Fix slow Go compile and cache restore
+        # See https://github.com/actions/setup-go/pull/515
+      - name: Fix slow setup-go cache restore in Windows
+        if: runner.os == 'Windows'
+        run: |
+          echo "GOCACHE=D:\gocache" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "GOMODCACHE=D:\gomodcache" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "GOTMPDIR=D:\gotmp" | Out-File -FilePath $env:GITHUB_ENV -Append
+          mkdir D:\gotmp
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0 # zizmor: ignore[cache-poisoning] Go caches are content-addressed and dependencies are verified by go.sum
+        with:
+          go-version: "~1.27.0"
+          check-latest: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: runner.os == 'Windows'
+        with:
+          pattern: artifacts-${{ inputs.distribution }}-windows-*
+          path: distributions/${{ inputs.distribution }}/dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: runner.os != 'Windows'
+        with:
+          pattern: artifacts-${{ inputs.distribution }}-darwin-*
+          path: distributions/${{ inputs.distribution }}/dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: runner.os != 'Windows'
+        with:
+          pattern: artifacts-${{ inputs.distribution }}-linux-*
+          path: distributions/${{ inputs.distribution }}/dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: runner.os != 'Windows'
+        with:
+          pattern: artifacts-${{ inputs.distribution }}-aix-*
+          path: distributions/${{ inputs.distribution }}/dist
+          merge-multiple: true
+
+      - name: Display structure of downloaded files
+        shell: bash
+        run: ls -R distributions/${INPUTS_DISTRIBUTION}/dist
+        env:
+          INPUTS_DISTRIBUTION: ${{ inputs.distribution }}
+
+      - name: Log into Docker.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN_COLLECTOR_RELEASES }}
+
+      - name: Login to GitHub Package Registry
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          timeout_minutes: 2
+          max_attempts: 5
+          retry_wait_seconds: 15
+          shell: bash
+          command: echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser-pro
+          version: ${{ env.GORELEASER_PRO_VERSION }}
+          workdir: distributions/${{ inputs.distribution }}
+          args: continue --merge --timeout 2h
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COSIGN_YES: true
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          GORELEASER_PREVIOUS_TAG: ${{ needs.prev-tag.outputs.PREVIOUS_RELEASE_TAG }}
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+          OWNS_DOCKER_MANIFESTS: ${{ inputs.owns_docker_manifests }}
+
+      - if: always()
+        run: ./.github/workflows/scripts/check-disk-space.sh
+
+  create-issue:
+    name: Create GitHub issue on failed nightly release
+    runs-on: ubuntu-latest
+    needs: [release]
+    if: failure() && inputs.nightly == 'true'
+    permissions:
+      actions: read
+      issues: write
+    env:
+      issue-file: "nightly-release-failure.md"
+    steps:
+      - name: Formulate issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISTRIBUTION: ${{ inputs.distribution }}
+        run: |
+          # create a markdown file that contains details about the failure
+          failed_jobs=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion == "failure") | "* " + .name] | join("\n")' \
+            2>/dev/null || echo "* (could not determine)")
+
+          echo "---" > ${{ env.issue-file }}
+          echo "title: Nightly Release Failed" >> ${{ env.issue-file }}
+          echo "labels: release:blocker" >> ${{ env.issue-file }}
+          echo "---" >> ${{ env.issue-file }}
+          echo "The nightly release failed in the following GitHub Actions run." >> ${{ env.issue-file }}
+          echo "" >> ${{ env.issue-file }}
+          echo "## Build Information" >> ${{ env.issue-file }}
+          echo "* **Distribution:** $DISTRIBUTION" >> ${{ env.issue-file }}
+          echo "* **Ref:** $GITHUB_REF_NAME" >> ${{ env.issue-file }}
+          echo "* **Commit:** $GITHUB_SHA" >> ${{ env.issue-file }}
+          echo "* **Run attempt:** $GITHUB_RUN_ATTEMPT" >> ${{ env.issue-file }}
+          echo "" >> ${{ env.issue-file }}
+          echo "## Failed Jobs" >> ${{ env.issue-file }}
+          echo "$failed_jobs" >> ${{ env.issue-file }}
+          echo "" >> ${{ env.issue-file }}
+          echo "## Links" >> ${{ env.issue-file }}
+          echo "* **Link to run:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> ${{ env.issue-file }}
+          echo "* Please also check the other distro release runs related to this nightly release" >> ${{ env.issue-file }}
+          echo "* **Triggered by:** Nightly scheduled release" >> ${{ env.issue-file }}
+          echo "" >> ${{ env.issue-file }}
+          echo "Note: This issue was auto-generated from [base-release.yaml](https://github.com/open-telemetry/opentelemetry-collector-releases/blob/main/.github/workflows/base-release.yaml)" >> ${{ env.issue-file }}
+
+      - name: Find existing open issue
+        id: find-issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          issue_number=$(gh issue list \
+            --repo "$GITHUB_REPOSITORY" \
+            --state open \
+            --label "release:blocker" \
+            --search "Nightly Release Failed in:title" \
+            --json number \
+            --jq '.[0].number // empty')
+          echo "issue_number=$issue_number" >> $GITHUB_OUTPUT
+
+      - name: Post comment on existing issue
+        if: steps.find-issue.outputs.issue_number != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ steps.find-issue.outputs.issue_number }}
+        run: |
+          gh issue comment "$ISSUE_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --body "$(tail -n +4 ${{ env.issue-file }})"
+
+      - name: Create new issue
+        if: steps.find-issue.outputs.issue_number == ''
+        uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          filename: ${{ env.issue-file }}

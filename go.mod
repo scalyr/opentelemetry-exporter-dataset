@@ -1,9 +1,8 @@
-module github.com/scalyr/opentelemetry-exporter-dataset
+module github.com/open-telemetry/opentelemetry-collector-releases
 
-replace (
-	github.com/open-telemetry/opentelemetry-collector-contrib => ./opentelemetry-collector-contrib/
-	github.com/open-telemetry/opentelemetry-collector-contrib/exporter/datasetexporter => ./datasetexporter
-	github.com/scalyr/dataset-go => ./dataset-go
+go 1.26.0
+
+require (
+	github.com/goreleaser/goreleaser-pro/v2 v2.20.3
+	go.yaml.in/yaml/v4 v4.0.0
 )
-
-go 1.21
