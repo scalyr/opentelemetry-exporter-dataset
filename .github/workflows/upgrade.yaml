@@ -1,0 +1,117 @@
+name: Upgrade OpenTelemetry and dataset-go
+
+# Runs scripts/upgrade.sh (the README's "How To Upgrade" steps) on a fresh
+# branch and opens a PR with the result, whose CI builds the images and runs
+# the e2e tests. Not auto-merged: an upgrade can need code changes.
+#
+# The PR is opened with GITHUB_TOKEN, which triggers no workflows, so the
+# workflows that hold the required checks are started with workflow_dispatch
+# on the branch, as dependabot-sync-versions.yaml does.
+#
+# Syncing the scalyr/opentelemetry-collector-contrib fork needs write access to
+# it, which GITHUB_TOKEN lacks: it happens only when the CONTRIB_FORK_TOKEN
+# secret is set (see scripts/upgrade.sh for what is done without it).
+
+on:
+  schedule:
+    - cron: '0 5 * * 1'  # Mondays
+  workflow_dispatch:
+    inputs:
+      otel-version:
+        description: 'OpenTelemetry Collector Contrib version (vX.Y.Z; default: latest release)'
+        required: false
+      dataset-go-version:
+        description: 'dataset-go version (vX.Y.Z; default: latest release)'
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write  # push the upgrade branch
+      pull-requests: write  # open the PR
+      actions: write  # dispatch the workflows with the required checks
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0  # git subtree needs the history
+          # The last step pushes the upgrade branch with these credentials.
+          persist-credentials: true  # zizmor: ignore[artipacked]
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: .go-version
+          cache: true
+          cache-dependency-path: tools/go.sum
+
+      - name: Run scripts/upgrade.sh on a new branch
+        id: upgrade
+        env:
+          GH_TOKEN: ${{ secrets.CONTRIB_FORK_TOKEN || github.token }}
+          SYNC_FORK: ${{ secrets.CONTRIB_FORK_TOKEN != '' }}
+          OTEL_VERSION: ${{ inputs.otel-version }}
+          DATASET_GO_VERSION: ${{ inputs.dataset-go-version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          args=()
+          [[ "${SYNC_FORK}" == true ]] && args+=(--sync-fork)
+          [[ -n "${OTEL_VERSION}" ]] && args+=(--otel-version "${OTEL_VERSION}")
+          [[ -n "${DATASET_GO_VERSION}" ]] && args+=(--dataset-go-version "${DATASET_GO_VERSION}")
+
+          git checkout -b upgrade-in-progress
+          export UPGRADE_SUMMARY="${RUNNER_TEMP}/summary.md"
+          ./scripts/upgrade.sh "${args[@]}"
+
+          git add -A
+          if git diff --cached --quiet && [[ "$(git rev-list --count origin/main..HEAD)" == 0 ]]; then
+            echo "Nothing to upgrade."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          otel=$(sed -nE 's/^ *otelcol_version: *([0-9.]+) *$/\1/p' otelcol-builder.yaml)
+          dataset_go=$(sed -nE 's#^ *- github.com/scalyr/dataset-go (v[0-9.]+) =>.*#\1#p' otelcol-builder.yaml)
+          git commit -q -m "Upgrade to OpenTelemetry v${otel} and dataset-go ${dataset_go}" || true
+          branch="upgrade/otel-v${otel}-dataset-go-${dataset_go}-$(date -u +%Y%m%d)"
+          git branch -m "${branch}"
+          {
+            echo "changed=true"
+            echo "branch=${branch}"
+            echo "title=Upgrade to OpenTelemetry v${otel} and dataset-go ${dataset_go}"
+          } >> "$GITHUB_OUTPUT"
+          cat "${UPGRADE_SUMMARY}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push, open the PR and run the required checks
+        if: steps.upgrade.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.upgrade.outputs.branch }}
+          TITLE: ${{ steps.upgrade.outputs.title }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if gh pr list --state open --search "in:title \"${TITLE}\"" --json number --jq '.[].number' | grep -q .; then
+            echo "An open PR for '${TITLE}' exists already."
+            exit 0
+          fi
+          git push origin "HEAD:refs/heads/${BRANCH}"
+          {
+            echo "Automated upgrade by [scripts/upgrade.sh](scripts/upgrade.sh) ([run](${RUN_URL}))."
+            echo
+            cat "${RUNNER_TEMP}/summary.md"
+            echo
+            echo "CI builds the images and runs the e2e tests; a newer release can need code or"
+            echo "configuration changes, so review before merging."
+          } > "${RUNNER_TEMP}/body.md"
+          gh pr create --base main --head "${BRANCH}" --title "${TITLE}" --body-file "${RUNNER_TEMP}/body.md"
+          for workflow in code-quality.yaml e2e-test.yaml benchmarks.yaml release-image.yaml; do
+            gh workflow run "${workflow}" --ref "${BRANCH}"
+          done

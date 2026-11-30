@@ -147,70 +147,34 @@ that Python or Go is no longer supported, which means a Dependabot update is stu
 
 ## How To Upgrade
 
-1. Update https://github.com/scalyr/opentelemetry-collector-contrib
-   1. ```bash
-      cd ../opentelemetry-collector-contrib
-      # checkout main branch
-      git checkout main
-      # sync with upstream
-      gh repo sync scalyr/opentelemetry-collector-contrib -b main
-      # pull changes
-      git pull
-      # update dataset-latest branch
-      git checkout dataset-latest
-      # merge main
-      git pull
-      git merge main
-      # push changes
-      git push
-      ```
-   * Check in the UI, that the branches are not behind
-     * https://github.com/scalyr/opentelemetry-collector-contrib/tree/main
-     * https://github.com/scalyr/opentelemetry-collector-contrib/tree/datasetexporter-latest
-   * If they are behind use `Sync fork` button in the UI to sync them
-2. Create new branch for the new version
-   ```bash
-   git checkout -b DPDV-6415-update-packages
-   ```
-3. Pull all subtress
-   ```bash
-   make subtrees-pull
-   ```
-4. Push changes
-   ```bash
-   git push
-    ```
-5. Update builder config
-    ```bash
-    ./scripts/update-builder-config.sh
-    ```
-6. Update docker files and configurations to use the new version of the collector
-   * old version is from here - [otelcol-builder.yaml](https://github.com/scalyr/opentelemetry-exporter-dataset/blob/main/otelcol-builder.yaml)
-   * new version is from the [opentelemetry-collector-contrib](https://github.com/open-telemetry/opentelemetry-collector-contrib/releases)
-   ```bash
-   ./scripts/update-otel-version.sh -f v0.101.0 -t v0.104.0
-   ```
-7. Update collector configuration to use the new version of dataset-go
-   * old version is from here - [otelcol-builder.yaml](https://github.com/scalyr/opentelemetry-exporter-dataset/blob/main/otelcol-builder.yaml)
-   * new version is from the [dataset-go](https://github.com/scalyr/dataset-go/releases)
-   ```bash
-   ./scripts/update-dataset-go-version.sh -f v0.18.0 -t v0.20.0
-   ```
-8. Build all docker images
-   ```bash
-   make docker-build
-   ```
-9. Run e2e tests
-   * Set environment variables for the tests
-     ```bash
-     export TEST_RUN_SERVERHOST=`date +"%s"`
-     export DATASET_URL=https://app.scalyr.com/
-     export DATASET_API_KEY=FOO
-     ```
-   * Run the tests
-     ```bash
-     make test-e2e
-     ```
+[scripts/upgrade.sh](scripts/upgrade.sh) does the whole upgrade, and the
+[Upgrade workflow](.github/workflows/upgrade.yaml) runs it every Monday: it opens a PR
+"Upgrade to OpenTelemetry vX and dataset-go vY" whose CI builds the images and runs the e2e tests.
+Review it before merging; a newer release can need code or configuration changes.
+To run it now, start the workflow by hand (Actions → Upgrade OpenTelemetry and dataset-go → Run workflow;
+the versions default to the latest releases), or locally on a fresh branch:
+
+```bash
+git checkout -b upgrade-otel
+make upgrade      # or: ./scripts/upgrade.sh --otel-version v0.166.0 --dataset-go-version v0.21.0
+make docker-build
+make test-e2e     # with TEST_RUN_SERVERHOST, DATASET_URL and DATASET_API_KEY set
+```
+
+What it does:
+
+1. **The [scalyr/opentelemetry-collector-contrib](https://github.com/scalyr/opentelemetry-collector-contrib) fork.**
+   Its `datasetexporter-latest` branch is what the `scalyr-opentelemetry-collector-contrib` subtree tracks.
+   With `--sync-fork` (needs write access to the fork; in CI the `CONTRIB_FORK_TOKEN` secret), the fork's
+   `main` is synced with upstream and `datasetexporter-latest` fast-forwarded to it. Without it, if that
+   branch carries no commits of its own, the subtree is pulled from upstream `main`, which is the same
+   content. If it does carry commits, merge `main` into it by hand first, as before.
+2. **Pulls every subtree** (`git subtree pull --squash`; see `make subtrees-pull`).
+3. **Regenerates** [otelcol-builder.datasetexporter-latest.yaml](otelcol-builder.datasetexporter-latest.yaml)
+   (`scripts/update-builder-config.sh`).
+4. **Bumps the OTel version** (`scripts/update-otel-version.sh`): the builder configs, the Dockerfiles and the
+   OCB builder in `tools/go.mod`.
+5. **Bumps the dataset-go version** (`scripts/update-dataset-go-version.sh`).
 
 ## Testing Changes Locally
 

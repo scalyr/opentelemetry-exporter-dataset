@@ -1,7 +1,8 @@
 name: E2E Test - Reliability
 
 on:
-  # Started by dependabot-sync-versions.yaml after it pushes to a Dependabot PR.
+  # Started by dependabot-sync-versions.yaml and upgrade.yaml, whose GITHUB_TOKEN
+  # pushes and PRs trigger no workflows.
   workflow_dispatch:
   push:
     branches:

@@ -253,6 +253,11 @@ test-e2e:
 	cd scripts/e2e; \
 	./test.sh
 
+.PHONY: upgrade
+upgrade: ## Upgrade subtrees, OTel and dataset-go to the latest releases (scripts/upgrade.sh)
+	./scripts/upgrade.sh
+
+# The subtrees as they are; scripts/upgrade.sh pulls the same list.
 .PHONY: subtrees-pull
 subtrees-pull:
 	git subtree pull --prefix dataset-go https://github.com/scalyr/dataset-go.git main --squash
@@ -308,3 +313,4 @@ test-scripts: ## Test the dev-tool scripts in scripts/
 	./scripts/go-versions_test.sh
 	./scripts/python-versions_test.sh
 	./scripts/sync-versions_test.sh
+	./scripts/upgrade_test.sh

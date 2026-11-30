@@ -1,6 +1,8 @@
 name: Create and publish a Docker image
 
 on:
+  # Started by upgrade.yaml on the branches it opens PRs from.
+  workflow_dispatch:
   push:
     branches:
       - "main"
@@ -23,8 +25,6 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  # TODO: Add some check and fail if this version doesn't match in ./Dockerfile and otelcol-builder.yaml
-  OTEL_VERSION: v0.106.1
 
 jobs:
   build-and-push-image:
@@ -92,6 +92,15 @@ jobs:
         run: |
           echo "date=$(date +'%Y%m%dT%H%M%S')" >> "$GITHUB_OUTPUT"
 
+      # Read, not hard-coded: scripts/upgrade.sh bumps otelcol-builder.yaml, and a
+      # push made with GITHUB_TOKEN may not edit files in .github/workflows/.
+      - name: Read the OTel version
+        id: otel
+        run: |
+          version=$(sed -nE 's/^ *otelcol_version: *([0-9.]+) *$/\1/p' otelcol-builder.yaml)
+          [[ -n "${version}" ]] || { echo "no otelcol_version in otelcol-builder.yaml" >&2; exit 1; }
+          echo "version=v${version}" >> "$GITHUB_OUTPUT"
+
       # This image contains only DataSet exporter and minimum needed contrib components
       - name: Build and Push Image To GHCR
         if: ${{ github.event_name != 'schedule' && github.ref_name == 'main' }}
@@ -103,7 +112,7 @@ jobs:
             ${{ env.REGISTRY }}/${{ github.repository }}:latest
             ${{ steps.meta.outputs.tags }}
             ${{ env.REGISTRY }}/${{ github.repository }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ github.repository }}:${{env.OTEL_VERSION}}
+            ${{ env.REGISTRY }}/${{ github.repository }}:${{ steps.otel.outputs.version }}
             ${{ env.REGISTRY }}/${{ github.repository }}:${{steps.current-time.outputs.date}}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
