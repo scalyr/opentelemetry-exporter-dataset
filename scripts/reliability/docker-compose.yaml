@@ -67,7 +67,9 @@ services:
       resources:
         limits:
           memory: 500M
-    restart: unless-stopped
+    # No restart policy: this one-shot script ends the run (test.sh uses
+    # --abort-on-container-exit), and a restarting container keeps
+    # `docker compose up` from returning, so the CI step timed out.
     depends_on:
       - dataset-dummy-server-rel
     volumes:
