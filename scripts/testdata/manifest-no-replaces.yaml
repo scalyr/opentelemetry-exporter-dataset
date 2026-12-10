@@ -1,0 +1,7 @@
+dist:
+  name: otelcol-contrib
+  version: 0.166.0
+  output_path: ./_build
+
+exporters:
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/datasetexporter v0.166.0

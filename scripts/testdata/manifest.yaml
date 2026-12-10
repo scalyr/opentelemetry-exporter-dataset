@@ -1,0 +1,19 @@
+dist:
+  module: github.com/open-telemetry/opentelemetry-collector-releases/contrib
+  name: otelcol-contrib
+  description: OpenTelemetry Collector Contrib
+  version: 0.166.0
+  output_path: ./_build
+  build_tags: "grpcnotrace"
+
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.166.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/datasetexporter v0.166.0
+
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.166.0
+
+replaces:
+  # Prepared by scripts/prepare-obi.sh from a tagged upstream source archive.
+  - go.opentelemetry.io/obi => ../../../internal/obi-src
+  - github.com/hamba/avro/v2 => github.com/iskorotkov/avro/v2 v2.33.0

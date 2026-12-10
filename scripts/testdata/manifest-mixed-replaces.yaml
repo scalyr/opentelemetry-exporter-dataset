@@ -1,0 +1,15 @@
+dist:
+  name: otelcol-contrib
+  version: 0.166.0
+  output_path: ./_build
+
+exporters:
+  - import: example.com/no/gomod
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/datasetexporter v0.166.0
+
+replaces:
+  - example.com/a => example.com/a v1.0.0
+  - github.com/scalyr/dataset-go => github.com/scalyr/dataset-go v0.20.0
+  - example.com/b => example.com/b v1.0.0
+  - github.com/scalyr/dataset-go => ../local-dataset-go
+  - github.com/scalyr/dataset-go-other => example.com/c v1.0.0
