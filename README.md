@@ -47,7 +47,8 @@ When you bump `CONTRIB_FORK_SHA`, the collector version that the fork's
 `exporter/datasetexporter/go.mod` requires must match the one pinned here (the
 `otelcol-builder*.yaml` files, the builder in the Dockerfiles, and `OTEL_VERSION` in the release
 workflow). Only the exporter comes from the fork: Go ignores the replaces in its `go.mod`, so fork
-changes to other contrib modules need their own entry under `replaces:` in the builder config. For a one-off build pass `--build-arg`, e.g.
+changes to other contrib modules need their own entry under `replaces:` in the builder config
+and the path in the `git sparse-checkout set` list of both Dockerfiles. For a one-off build pass `--build-arg`, e.g.
 `docker build --build-arg DATASET_GO_SHA=<full sha> .`.
 
 ## Run
