@@ -69,7 +69,7 @@ jobs:
           endpoint: builder
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
