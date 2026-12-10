@@ -1,11 +1,3 @@
-exclude: >
-  (?x)^(
-      dataset-go/.*|
-      opentelemetry-collector-contrib/.*|
-      opentelemetry-collector-releases/.*|
-      scalyr-opentelemetry-collector-contrib/.*
-  )$
-
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.4.0
@@ -26,17 +18,3 @@ repos:
       - id: pretty-format-json
         args: ["--autofix"]
       - id: trailing-whitespace
-  - repo: https://github.com/dnephin/pre-commit-golang
-    rev: v0.5.0
-    hooks:
-      - id: go-fmt
-      - id: go-imports
-      - id: go-cyclo
-      - id: validate-toml
-      - id: no-go-testing
-      - id: go-mod-vendor
-  - repo: https://github.com/koalaman/shellcheck-precommit
-    rev: v0.9.0
-    hooks:
-    -   id: shellcheck
-        args: ["--severity=warning"]  # Optionally only show errors and warnings

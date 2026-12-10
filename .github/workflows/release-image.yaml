@@ -39,8 +39,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: 'true'
-          token: ${{ github.token }}
+          persist-credentials: false
 
       - name: Log in to the Container registry - GitHub
         uses: docker/login-action@v3

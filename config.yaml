@@ -7,7 +7,7 @@ receivers:
         endpoint: 0.0.0.0:4318
   # https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/receiver/filelogreceiver/README.md
   filelog/flog:
-    include: [ ./scripts/e2e/log.log.used.* ]
+    include: [ ./logs/*.log ]
     start_at: beginning
     include_file_path: true
     retry_on_failure:
