@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Conformance checks for the repository's build and CI configuration: the
-# rules in docs/specs/2026-12-10-dependabot-image-versions.md and the decision
-# log docs/adr/dependabot-image-versions.md that nothing else would catch.
+# rules in README.md ("Image") and the decision log
+# docs/adr/dependabot-image-versions.md that nothing else would catch.
 # yq comes from $YQ (a binary path), as in scripts/render-manifest.sh.
 #
 # Usage: scripts/repo-config_test.sh

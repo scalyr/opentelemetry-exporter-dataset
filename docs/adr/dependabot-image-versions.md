@@ -1,6 +1,6 @@
 # Decision log: Dependabot-managed versions for the contrib image
 
-Spec: [docs/specs/2026-12-10-dependabot-image-versions.md](../specs/2026-12-10-dependabot-image-versions.md)
+Ticket: [DPDV-20059](https://sentinelone.atlassian.net/browse/DPDV-20059) (related). The setup itself is described in [README.md](../../README.md#image).
 
 ## D1 — 2026-12-10 — Task 2: Build the contrib image from upstream releases and the versions module
 
