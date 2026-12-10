@@ -18,7 +18,7 @@ Testing moved elsewhere:
 
 ## Image
 
-[Dockerfile.contrib_datasetexporter_latest](Dockerfile.contrib_datasetexporter_latest) builds upstream's
+The [Dockerfile](Dockerfile) builds upstream's
 [otelcol-contrib distribution](https://github.com/open-telemetry/opentelemetry-collector-releases/tree/main/distributions/otelcol-contrib)
 with the latest [dataset-go](https://github.com/scalyr/dataset-go) release swapped in, and publishes it to
 [Docker Hub](https://hub.docker.com/r/scalyr/opentelemetry-collector-contrib/tags) as

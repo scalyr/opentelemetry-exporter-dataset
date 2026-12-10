@@ -11,7 +11,7 @@
 version: 2
 updates:
   # The OTel collector release (the builder's version), yq and dataset-go the
-  # contrib image is built from; see Dockerfile.contrib_datasetexporter_latest.
+  # contrib image is built from; see Dockerfile.
   - package-ecosystem: "gomod"
     directory: "/versions/"
     schedule:
@@ -22,8 +22,7 @@ updates:
       all:
         patterns: ["*"]
 
-  # The golang base image of Dockerfile.contrib_datasetexporter_latest (found
-  # by name: Dependabot matches any file name containing "dockerfile").
+  # The golang base image of the Dockerfile.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

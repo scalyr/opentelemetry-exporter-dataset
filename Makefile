@@ -27,7 +27,7 @@ docker-build: exporter-docker-build
 
 .PHONY: exporter-docker-build
 exporter-docker-build:
-	docker build -t otelcol-dataset -f Dockerfile.contrib_datasetexporter_latest .
+	docker build -t otelcol-dataset .
 
 .PHONY: exporter-docker-run
 exporter-docker-run:

@@ -99,7 +99,7 @@ jobs:
       - name: Build Image For Tests
         uses: docker/build-push-action@v6
         with:
-          file: Dockerfile.contrib_datasetexporter_latest
+          file: Dockerfile
           context: .
           push: false
           load: true
@@ -144,7 +144,7 @@ jobs:
       - name: Build Multi-Platform Image And Push From Main
         uses: docker/build-push-action@v6
         with:
-          file: Dockerfile.contrib_datasetexporter_latest
+          file: Dockerfile
           context: .
           push: ${{ env.PUBLISH == 'true' }}
           tags: |

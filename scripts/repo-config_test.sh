@@ -10,7 +10,7 @@
 set -uo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-dockerfile="${repo}/Dockerfile.contrib_datasetexporter_latest"
+dockerfile="${repo}/Dockerfile"
 release="${repo}/.github/workflows/release-image.yaml"
 
 # Every input must exist: a missing file would otherwise read as "no match".
@@ -158,7 +158,7 @@ else
 fi
 
 # --- removed inputs stay removed (spec AC 12) ---------------------------------
-for f in Dockerfile otelcol-builder.yaml otelcol-builder.datasetexporter-latest.yaml; do
+for f in Dockerfile.contrib_datasetexporter_latest otelcol-builder.yaml otelcol-builder.datasetexporter-latest.yaml; do
   if [[ -e "${repo}/${f}" ]]; then fail "${f} is gone" "it exists again"; else pass "${f} is gone"; fi
 done
 leftovers=$(grep -rnE 'DATASET_GO_SHA|CONTRIB_FORK_SHA|RELEASES_SHA|otelcol-builder' \
