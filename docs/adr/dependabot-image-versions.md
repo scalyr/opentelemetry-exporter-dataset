@@ -39,7 +39,7 @@ Ticket: [DPDV-20059](https://sentinelone.atlassian.net/browse/DPDV-20059) (relat
 
 ## D6 — 2026-12-10 — Task 4: Group Dependabot updates and auto-merge them
 
-**Status**: Accepted
+**Status**: Superseded by D9
 **Decision**: Run the three Dependabot entries on different weekdays (gomod Monday, docker Tuesday, github-actions Wednesday).
 **Reason**: Branch protection requires branches to be up to date and auto-merge does not update them, so of three group PRs opened together only the first would merge; a day apart, each opens on top of the previous merge.
 **Alternatives considered**: Turning off "require branches to be up to date" (a repository-settings change for the owner), or a workflow that updates the branches (GITHUB_TOKEN updates trigger no CI, so it would need an App token).
@@ -57,3 +57,10 @@ Ticket: [DPDV-20059](https://sentinelone.atlassian.net/browse/DPDV-20059) (relat
 **Decision**: Approve and enable auto-merge only when `github.triggering_actor` is also `dependabot[bot]`, and pin both to the event's head commit (`commit_id`, `--match-head-commit`).
 **Reason**: Security review of D7: re-running an old Dependabot run keeps `github.actor` as Dependabot, and a run in flight during a human push acts on the live PR, so either could approve the human's commits.
 **Alternatives considered**: Requiring every commit on the PR to be a verified Dependabot commit (also sound, more code).
+
+## D9 — 2026-12-10 — Task 4: Group Dependabot updates and auto-merge them
+
+**Status**: Accepted (supersedes D6)
+**Decision**: Run all Dependabot entries on the default weekly schedule, and rely on main's merge queue instead of "Require branches to be up to date", which is now off in this repository and in dataset-go.
+**Reason**: D6 missed that main has a merge queue: auto-merge enqueues the PR and the queue tests it on top of main and the PRs ahead of it, so PRs opened together need no rebasing and the staggering solved nothing.
+**Alternatives considered**: Keeping the staggered days (harmless, but it documented a stall that does not happen).

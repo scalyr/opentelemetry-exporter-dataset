@@ -67,6 +67,12 @@ expect_eq "no other build step pushes" \
 expect_eq "release workflow still runs on schedule" \
   "$("${yq_cmd[@]}" '.on.schedule | length' "${release}")" '1'
 
+# --- merge queue: required workflows must report on merge_group ------------
+for wf in release-image pre-commit; do
+  expect_eq "${wf}.yaml runs in the merge queue" \
+    "$("${yq_cmd[@]}" '.on | has("merge_group")' "${repo}/.github/workflows/${wf}.yaml")" 'true'
+done
+
 # --- Dockerfile: compiler and module integrity (ADR D2, D4) ------------------
 if grep -qx 'ENV GOTOOLCHAIN=local' "${dockerfile}"; then
   pass "Dockerfile builds with GOTOOLCHAIN=local"
@@ -93,9 +99,6 @@ dependabot_problems() {
 dependabot="${repo}/.github/dependabot.yml"
 expect_eq "every Dependabot entry is weekly, grouped and has a 7-day cooldown" \
   "$(dependabot_problems "${dependabot}")" ''
-expect_eq "each Dependabot entry runs on its own weekday" \
-  "$("${yq_cmd[@]}" '[.updates[].schedule.day] | unique | length' "${dependabot}")" \
-  "$("${yq_cmd[@]}" '.updates | length' "${dependabot}")"
 expect_eq "Dependabot covers versions/, the Dockerfile and the workflows" \
   "$("${yq_cmd[@]}" '[.updates[] | .["package-ecosystem"] + " " + .directory] | sort | join(",")' "${dependabot}")" \
   'docker /,github-actions /,gomod /versions/'

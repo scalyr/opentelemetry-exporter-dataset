@@ -35,17 +35,18 @@ and pushes the multi-platform image from `main` (on push, nightly, or when run b
 Nothing in the image is pinned by hand. It comes from `versions/go.mod` and the `golang` base image,
 both bumped by [Dependabot](.github/dependabot.yml), which also bumps the CI's GitHub Actions:
 
-| What | Where | Dependabot PR |
-| --- | --- | --- |
-| OTel collector release (the version of `go.opentelemetry.io/collector/cmd/builder`, which is also the [releases](https://github.com/open-telemetry/opentelemetry-collector-releases) tag that is built) | [versions/go.mod](versions/go.mod) | Monday |
-| dataset-go | [versions/go.mod](versions/go.mod) | Monday |
-| yq (renders the build manifest; not in the image) | [versions/go.mod](versions/go.mod) | Monday |
-| Go | the `golang` image in the Dockerfile | Tuesday |
-| GitHub Actions (CI only) | `.github/workflows/` | Wednesday |
+| What | Where |
+| --- | --- |
+| OTel collector release (the version of `go.opentelemetry.io/collector/cmd/builder`, which is also the [releases](https://github.com/open-telemetry/opentelemetry-collector-releases) tag that is built) | [versions/go.mod](versions/go.mod) |
+| dataset-go | [versions/go.mod](versions/go.mod) |
+| yq (renders the build manifest; not in the image) | [versions/go.mod](versions/go.mod) |
+| Go | the `golang` image in the Dockerfile |
+| GitHub Actions (CI only) | `.github/workflows/` |
 
-Dependabot opens one grouped PR for each day in the table, weekly, once a release is 7 days
-old, and [auto-merge](.github/workflows/auto-merge.yaml) merges it when the required checks pass; the
-nightly run then publishes it. The build uses only the Go in the base image (`GOTOOLCHAIN=local`), so a
+Each week Dependabot opens one grouped PR for `versions/go.mod`, one for the Dockerfile and one for the
+workflows, once a release is 7 days old. [Auto-merge](.github/workflows/auto-merge.yaml) puts each PR
+in the merge queue, which merges it when the required checks pass on top of `main`; the nightly run then
+publishes it. The build uses only the Go in the base image (`GOTOOLCHAIN=local`), so a
 collector release that needs a newer Go fails until the `golang` bump lands. Decisions and accepted risks
 are in [docs/adr/dependabot-image-versions.md](docs/adr/dependabot-image-versions.md).
 
@@ -56,18 +57,15 @@ Auto-merge relies on these settings:
     [release-image.yaml](.github/workflows/release-image.yaml) and
     [pre-commit.yaml](.github/workflows/pre-commit.yaml) (without a required check, a PR merges as soon as
     it is approved),
-  * "Require branches to be up to date before merging", which is why the Dependabot PRs open on
-    different days: auto-merge does not update a branch, so PRs opened together would wait behind each
-    other,
-  * one required approval, ideally with stale approvals dismissed when new commits are pushed (the
-    workflow already withdraws its approval and auto-merge when anyone but Dependabot pushes to the PR).
+  * a merge queue, which tests each PR on the latest `main` (so "Require branches to be up to date" is
+    not needed, and is off); the required workflows therefore also run on `merge_group`,
+  * one required approval, with stale approvals dismissed when new commits are pushed (the workflow
+    also withdraws its own approval and auto-merge when anyone but Dependabot pushes to the PR).
 * Repository settings: "Allow auto-merge", "Allow squash merging", and "Allow GitHub Actions to create
   and approve pull requests".
 
-If a Dependabot PR falls behind `main` (for example when an earlier one merged late), comment
-`@dependabot rebase` on it, or wait for Dependabot's next update of it. If the PR is then not approved
-automatically, or after "Update branch" (which counts as someone else's push), approve and merge it by
-hand.
+A Dependabot PR that someone else pushes to, including with "Update branch", is not auto-merged;
+approve and merge it by hand.
 
 To try other versions, change them in `versions/go.mod`, then run `make exporter-docker-build`:
 

@@ -4,11 +4,9 @@
 # The same setup as scalyr/dataset-go: each entry's updates are grouped into one
 # weekly PR, which .github/workflows/auto-merge.yaml merges once the required
 # checks pass. The cooldown leaves a week for a compromised or broken release
-# to be pulled before it is auto-merged.
-#
-# Each entry runs on its own day: main requires branches to be up to date, and
-# auto-merge does not update them, so PRs opened together would all but one
-# wait behind main. A day apart, each opens on top of the previous merge.
+# to be pulled before it is auto-merged. Auto-merge puts it in main's merge
+# queue, which tests it on top of main and the PRs ahead of it, so PRs opened
+# the same day do not need rebasing.
 
 version: 2
 updates:
@@ -18,7 +16,6 @@ updates:
     directory: "/versions/"
     schedule:
       interval: "weekly"
-      day: "monday"
     cooldown:
       default-days: 7
     groups:
@@ -31,7 +28,6 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-      day: "tuesday"
     cooldown:
       default-days: 7
     groups:
@@ -42,7 +38,6 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-      day: "wednesday"
     cooldown:
       default-days: 7
     groups:
