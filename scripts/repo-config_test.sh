@@ -14,7 +14,7 @@ dockerfile="${repo}/Dockerfile.contrib_datasetexporter_latest"
 release="${repo}/.github/workflows/release-image.yaml"
 
 # Every input must exist: a missing file would otherwise read as "no match".
-for f in "${dockerfile}" "${release}" "${repo}/Makefile" \
+for f in "${dockerfile}" "${release}" "${repo}/Makefile" "${repo}/README.md" \
   "${repo}/.github/dependabot.yml" "${repo}/.github/workflows/auto-merge.yaml"; do
   [[ -f "${f}" ]] || { echo "FAIL - ${f} does not exist" >&2; exit 1; }
 done
@@ -159,7 +159,7 @@ for f in Dockerfile otelcol-builder.yaml otelcol-builder.datasetexporter-latest.
   if [[ -e "${repo}/${f}" ]]; then fail "${f} is gone" "it exists again"; else pass "${f} is gone"; fi
 done
 leftovers=$(grep -rnE 'DATASET_GO_SHA|CONTRIB_FORK_SHA|RELEASES_SHA|otelcol-builder' \
-  "${dockerfile}" "${repo}/Makefile" "${repo}/.github")
+  "${dockerfile}" "${repo}/Makefile" "${repo}/.github" "${repo}/README.md")
 [[ $? -le 1 ]] || leftovers="grep failed"
 expect_eq "no references to the removed SHA build args or builder configs" "${leftovers}" ''
 
