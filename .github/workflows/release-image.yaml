@@ -86,7 +86,7 @@ jobs:
       # It is built on every run but not pushed: this step has had no `push:` (default false)
       # since 2023, and publishing it again would replace an image nobody has updated since.
       - name: Build Image For GHCR
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           push: false
           file: Dockerfile
@@ -109,7 +109,7 @@ jobs:
       # NOTE: We need to run this action twice since we can't load image into Docker + push at the same
       # time if arm is used. See https://github.com/docker/buildx/issues/59 or details.
       - name: Build Dev Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           file: Dockerfile.contrib_datasetexporter_latest
           context: .
@@ -143,7 +143,7 @@ jobs:
 
       - name: Push Dev Image To Docker Hub Account
         if: ${{ github.event_name != 'schedule' && github.ref_name == 'main' }}
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           file: Dockerfile.contrib_datasetexporter_latest
           context: .
