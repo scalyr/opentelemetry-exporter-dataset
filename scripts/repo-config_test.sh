@@ -73,6 +73,12 @@ for wf in release-image pre-commit; do
     "$("${yq_cmd[@]}" '.on | has("merge_group")' "${repo}/.github/workflows/${wf}.yaml")" 'true'
 done
 
+# --- actions pinned by full commit SHA, with the version for Dependabot ------
+unpinned=$(grep -rnE '^\s*(-\s+)?uses:' "${repo}/.github/workflows" \
+  | grep -vE 'uses: \./|uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*$')
+[[ $? -le 1 ]] || unpinned="grep failed"
+expect_eq "every action is pinned to a commit SHA with a version comment" "${unpinned}" ''
+
 # --- Dockerfile: compiler and module integrity (ADR D2, D4) ------------------
 if grep -qx 'ENV GOTOOLCHAIN=local' "${dockerfile}"; then
   pass "Dockerfile builds with GOTOOLCHAIN=local"
