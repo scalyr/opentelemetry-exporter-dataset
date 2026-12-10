@@ -90,11 +90,12 @@ jobs:
         run: |
           echo "date=$(date +'%Y%m%dT%H%M%S')" >> $GITHUB_OUTPUT
 
-      # This image contains only DataSet exporter and minimum needed contrib components
+      # This image contains only DataSet exporter and minimum needed contrib components.
+      # Built on every run, pushed only from main.
       - name: Build and Push Image To GHCR
-        if: ${{ github.event_name != 'schedule' && github.ref_name == 'main' }}
         uses: docker/build-push-action@v6
         with:
+          push: ${{ github.event_name != 'schedule' && github.ref_name == 'main' }}
           file: Dockerfile
           context: .
           tags: |

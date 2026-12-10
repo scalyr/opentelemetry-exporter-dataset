@@ -38,9 +38,12 @@ The sources are fetched at build time at the commits given by build arguments:
 | `CONTRIB_FORK_SHA` | [scalyr/opentelemetry-collector-contrib](https://github.com/scalyr/opentelemetry-collector-contrib) |
 | `RELEASES_SHA`     | the default collector config from [opentelemetry-collector-releases](https://github.com/open-telemetry/opentelemetry-collector-releases) (second image only) |
 
-To build from other commits, change the defaults in the Dockerfile or pass `--build-arg`, e.g.
-`docker build --build-arg DATASET_GO_SHA=<full sha> .`. The collector version is pinned in the
-`otelcol-builder*.yaml` files and the Dockerfiles.
+Nothing bumps these SHAs automatically: the images keep these commits until someone changes the
+defaults in both Dockerfiles (use full 40-character SHAs, e.g. the tip of `datasetexporter-latest`
+from `git ls-remote https://github.com/scalyr/opentelemetry-collector-contrib datasetexporter-latest`).
+For a one-off build pass `--build-arg`, e.g. `docker build --build-arg DATASET_GO_SHA=<full sha> .`.
+The collector version is pinned in the `otelcol-builder*.yaml` files, the Dockerfiles and
+`OTEL_VERSION` in the release workflow.
 
 ## Run
 
