@@ -33,21 +33,12 @@ jobs:
 
     permissions:
       contents: read
-      packages: write  # Needed so image can be uploaded to GHCR
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: 'true'
-          token: ${{ github.token }}
-
-      - name: Log in to the Container registry - GitHub
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
       # We don't give dependabot access to secrets needed to push to the registry, but we still
       # want dependabot PRs to run rest of the checks (minus docker login + push)
@@ -91,11 +82,13 @@ jobs:
         run: |
           echo "date=$(date +'%Y%m%dT%H%M%S')" >> $GITHUB_OUTPUT
 
-      # This image contains only DataSet exporter and minimum needed contrib components
-      - name: Build and Push Image To GHCR
-        if: ${{ github.event_name != 'schedule' && github.ref_name == 'main' }}
+      # This image contains only DataSet exporter and minimum needed contrib components.
+      # It is built on every run but not pushed: this step has had no `push:` (default false)
+      # since 2023, and publishing it again would replace an image nobody has updated since.
+      - name: Build Image For GHCR
         uses: docker/build-push-action@v6
         with:
+          push: false
           file: Dockerfile
           context: .
           tags: |
