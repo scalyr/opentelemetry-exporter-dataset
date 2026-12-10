@@ -2,7 +2,7 @@
 
 Jira: [DPDV-20059](https://sentinelone.atlassian.net/browse/DPDV-20059) (related, not fixed by this change)
 Date: 2026-12-10
-Status: Draft
+Status: Approved
 Last reviewed: 2026-12-10
 
 ## Problem
