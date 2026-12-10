@@ -1,6 +1,6 @@
 # TODO: We should eventually switch to the same multi stage + cross compilation build as in the other
 # Dockerfile since it means much faster build times and much smaller Docker image
-FROM --platform=$BUILDPLATFORM golang:1.21 as builder
+FROM --platform=$BUILDPLATFORM golang:1.25 as builder
 
 ARG TARGETARCH
 
