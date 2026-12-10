@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+#
+# Conformance checks for the repository's build and CI configuration: the
+# rules in docs/specs/2026-12-10-dependabot-image-versions.md and the decision
+# log docs/adr/dependabot-image-versions.md that nothing else would catch.
+# yq comes from $YQ (a binary path), as in scripts/render-manifest.sh.
+#
+# Usage: scripts/repo-config_test.sh
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+dockerfile="${repo}/Dockerfile.contrib_datasetexporter_latest"
+release="${repo}/.github/workflows/release-image.yaml"
+
+# Every input must exist: a missing file would otherwise read as "no match".
+for f in "${dockerfile}" "${release}" "${repo}/Makefile"; do
+  [[ -f "${f}" ]] || { echo "FAIL - ${f} does not exist" >&2; exit 1; }
+done
+
+if [[ -n "${YQ:-}" ]]; then
+  yq_cmd=("${YQ}")
+else
+  yq_cmd=(go -C "${repo}/versions" tool yq)
+fi
+
+passed=0
+failed=0
+
+pass() {
+  passed=$((passed + 1))
+  echo "ok   - $1"
+}
+fail() {
+  failed=$((failed + 1))
+  echo "FAIL - $1" >&2
+  if [[ -n "${2:-}" ]]; then echo "       $2" >&2; fi
+}
+
+# expect_eq NAME GOT WANT
+expect_eq() {
+  if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1" "want '$3', got '$2'"; fi
+}
+
+# --- release workflow: log in and publish only from main ---------------------
+expect_eq "PUBLISH is true only on main for push, schedule or manual runs" \
+  "$("${yq_cmd[@]}" '.env.PUBLISH' "${release}")" \
+  "\${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
+expect_eq "concurrency groups by the full ref only" \
+  "$("${yq_cmd[@]}" '.concurrency.group' "${release}")" "\${{ github.workflow }}-\${{ github.ref }}"
+push_step='.jobs.build-and-push-image.steps[] | select(.with.push != null and .with.platforms != null)'
+expect_eq "the multi-platform build pushes only when PUBLISH" \
+  "$("${yq_cmd[@]}" "${push_step} | .with.push" "${release}")" "\${{ env.PUBLISH == 'true' }}"
+expect_eq "Docker Hub login happens only when PUBLISH" \
+  "$("${yq_cmd[@]}" '.jobs[].steps[] | select(.uses == "docker/login-action*") | .if' "${release}")" \
+  "\${{ env.PUBLISH == 'true' }}"
+expect_eq "secrets reach only the login and Slack steps" \
+  "$("${yq_cmd[@]}" '[.jobs[].steps[] | select(to_yaml | test("secrets\\.")) | .uses | sub("@.*", "")] | join(",")' "${release}")" \
+  'docker/login-action,act10ns/slack'
+expect_eq "multi-platform build covers amd64 and arm64" \
+  "$("${yq_cmd[@]}" "${push_step} | .with.platforms" "${release}")" 'linux/amd64,linux/arm64'
+expect_eq "the workflow has exactly two build steps (so the next check is not vacuous)" \
+  "$("${yq_cmd[@]}" '[.jobs[].steps[] | select(.uses == "docker/build-push-action*")] | length' "${release}")" '2'
+expect_eq "no other build step pushes" \
+  "$("${yq_cmd[@]}" '[.jobs[].steps[] | select(.uses == "docker/build-push-action*" and .with.push != false and .with.platforms == null)] | length' "${release}")" '0'
+expect_eq "release workflow still runs on schedule" \
+  "$("${yq_cmd[@]}" '.on.schedule | length' "${release}")" '1'
+
+# --- Dockerfile: compiler and module integrity (ADR D2, D4) ------------------
+if grep -qx 'ENV GOTOOLCHAIN=local' "${dockerfile}"; then
+  pass "Dockerfile builds with GOTOOLCHAIN=local"
+else
+  fail "Dockerfile builds with GOTOOLCHAIN=local"
+fi
+overrides=$(grep -nE '\b(GOFLAGS|GONOSUMDB|GONOSUMCHECK|GOSUMDB|GOPROXY|GOINSECURE|GOPRIVATE|GONOPROXY)\b' "${dockerfile}")
+[[ $? -le 1 ]] || overrides="grep failed"
+expect_eq "Dockerfile does not override Go module integrity settings" "${overrides}" ''
+
+# --- removed inputs stay removed (spec AC 12) ---------------------------------
+for f in Dockerfile otelcol-builder.yaml otelcol-builder.datasetexporter-latest.yaml; do
+  if [[ -e "${repo}/${f}" ]]; then fail "${f} is gone" "it exists again"; else pass "${f} is gone"; fi
+done
+leftovers=$(grep -rnE 'DATASET_GO_SHA|CONTRIB_FORK_SHA|RELEASES_SHA|otelcol-builder' \
+  "${dockerfile}" "${repo}/Makefile" "${repo}/.github")
+[[ $? -le 1 ]] || leftovers="grep failed"
+expect_eq "no references to the removed SHA build args or builder configs" "${leftovers}" ''
+
+echo "${passed} passed, ${failed} failed"
+[[ "${failed}" == 0 ]]

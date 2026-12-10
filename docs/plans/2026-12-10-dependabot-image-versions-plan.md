@@ -7,7 +7,7 @@ Jira: DPDV-20059
 ## Progress
 
 - [x] Task 1: Render the builder manifest from Dependabot-managed versions — `96e0273`
-- [ ] Task 2: Build the contrib image from upstream releases and the versions module
+- [x] Task 2: Build the contrib image from upstream releases and the versions module — `aa6bf22`
 - [ ] Task 3: Test and publish the new image in the release workflow
 - [ ] Task 4: Group Dependabot updates and auto-merge them
 - [ ] Task 5: Document the single image and how its versions move
