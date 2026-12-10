@@ -19,11 +19,12 @@ Testing moved elsewhere:
 ## Images
 
 Both images are built for `amd64` and `arm64` by the [Release Image](.github/workflows/release-image.yaml)
-workflow, nightly and on every pull request. They are pushed only from `main`.
+workflow, nightly and on every pull request. Only the second one is pushed, from `main`.
 
 1. [Dockerfile](Dockerfile): the DataSet exporter and a few basic components
-   ([otelcol-builder.yaml](otelcol-builder.yaml)), published to
-   [GitHub](https://github.com/scalyr/opentelemetry-exporter-dataset/pkgs/container/opentelemetry-exporter-dataset).
+   ([otelcol-builder.yaml](otelcol-builder.yaml)). It used to be published to
+   [GitHub](https://github.com/scalyr/opentelemetry-exporter-dataset/pkgs/container/opentelemetry-exporter-dataset),
+   but has not been pushed since 2023; the workflow only checks that it builds.
 2. [Dockerfile.contrib_datasetexporter_latest](Dockerfile.contrib_datasetexporter_latest): the
    `datasetexporter-latest` branch of [our fork](https://github.com/scalyr/opentelemetry-collector-contrib/)
    with all upstream contrib components ([otelcol-builder.datasetexporter-latest.yaml](otelcol-builder.datasetexporter-latest.yaml)),
@@ -41,9 +42,12 @@ The sources are fetched at build time at the commits given by build arguments:
 Nothing bumps these SHAs automatically: the images keep these commits until someone changes the
 defaults in both Dockerfiles (use full 40-character SHAs, e.g. the tip of `datasetexporter-latest`
 from `git ls-remote https://github.com/scalyr/opentelemetry-collector-contrib datasetexporter-latest`).
-For a one-off build pass `--build-arg`, e.g. `docker build --build-arg DATASET_GO_SHA=<full sha> .`.
-The collector version is pinned in the `otelcol-builder*.yaml` files, the Dockerfiles and
-`OTEL_VERSION` in the release workflow.
+When you bump `CONTRIB_FORK_SHA`, check the fork's `exporter/datasetexporter/go.mod` at the new
+commit: every local `replace` there must be in the `git sparse-checkout set` list of both
+Dockerfiles, and the collector version it requires must match the one pinned here (the
+`otelcol-builder*.yaml` files, the builder in the Dockerfiles, and `OTEL_VERSION` in the release
+workflow). For a one-off build pass `--build-arg`, e.g.
+`docker build --build-arg DATASET_GO_SHA=<full sha> .`.
 
 ## Run
 
@@ -59,8 +63,10 @@ The collector version is pinned in the `otelcol-builder*.yaml` files, the Docker
      [DataSet](https://app.scalyr.com/events?filter=nejneobhospodarovavatelnejsi),
    * `make push-linked-trace-with-logs` for a trace with linked logs.
 
-See [docs/INSTRUCTIONS.md](docs/INSTRUCTIONS.md) for building a collector without Docker, and
-[playbooks-runbooks](playbooks-runbooks) for troubleshooting.
+To build a collector without Docker, run the [builder](https://opentelemetry.io/docs/collector/custom-collector/)
+on [otelcol-builder.yaml](otelcol-builder.yaml) (its `replaces` expect `dataset-go/` and
+`scalyr-opentelemetry-collector-contrib/` checked out at the repository root, as the Dockerfile does). [docs/INSTRUCTIONS.md](docs/INSTRUCTIONS.md) is a general,
+older guide. See [playbooks-runbooks](playbooks-runbooks) for troubleshooting.
 
 ## Security
 
