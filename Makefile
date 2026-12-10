@@ -45,7 +45,7 @@ exporter-docker-run:
 
 .PHONY: exporter-docker-official-run
 exporter-docker-official-run:
-	VERSION=latest; \
+	VERSION=0.106.1; \
 	docker pull otel/opentelemetry-collector-contrib:$${VERSION}; \
 	docker run \
       -v $$( pwd )/config.yaml:/config.yaml \

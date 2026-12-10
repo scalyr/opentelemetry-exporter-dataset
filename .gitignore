@@ -4,6 +4,10 @@
 # ignore generated collector
 otelcol-dataset
 
+# sources for building without Docker (see README)
+/dataset-go/
+/scalyr-opentelemetry-collector-contrib/
+
 # temporary files
 /traces.json
 /logs.json

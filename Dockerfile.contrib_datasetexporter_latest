@@ -25,10 +25,11 @@ ARG CONTRIB_FORK_SHA=5f4d1981242dc4a2888fa8d6f9a9da700bd01357
 RUN git init -q dataset-go \
  && git -C dataset-go fetch -q --depth 1 https://github.com/scalyr/dataset-go.git "${DATASET_GO_SHA}" \
  && git -C dataset-go checkout -q FETCH_HEAD
-# Only the exporter and the contrib modules its go.mod replaces with local paths.
+# Only the exporter: Go ignores the replaces in its go.mod, so the other contrib
+# modules come from the module proxy at the versions the builder config pins.
 RUN git init -q scalyr-opentelemetry-collector-contrib \
  && cd scalyr-opentelemetry-collector-contrib \
- && git sparse-checkout set exporter/datasetexporter internal/coreinternal pkg/pdatatest pkg/pdatautil pkg/golden \
+ && git sparse-checkout set exporter/datasetexporter \
  && git fetch -q --depth 1 --filter=blob:none https://github.com/scalyr/opentelemetry-collector-contrib.git "${CONTRIB_FORK_SHA}" \
  && git checkout -q FETCH_HEAD
 # The collector's default config, from opentelemetry-collector-releases.

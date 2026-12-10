@@ -18,13 +18,14 @@ Testing moved elsewhere:
 
 ## Images
 
-Both images are built for `amd64` and `arm64` by the [Release Image](.github/workflows/release-image.yaml)
-workflow, nightly and on every pull request. Only the second one is pushed, from `main`.
+The [Release Image](.github/workflows/release-image.yaml) workflow builds both images nightly and on
+every pull request: the first for `amd64` and `arm64`, the second for `amd64`, which it also smoke-tests.
+On `main` it builds the second image for both platforms and pushes it to Docker Hub.
 
 1. [Dockerfile](Dockerfile): the DataSet exporter and a few basic components
    ([otelcol-builder.yaml](otelcol-builder.yaml)). It used to be published to
    [GitHub](https://github.com/scalyr/opentelemetry-exporter-dataset/pkgs/container/opentelemetry-exporter-dataset),
-   but has not been pushed since 2023; the workflow only checks that it builds.
+   but has not been pushed since 2023.
 2. [Dockerfile.contrib_datasetexporter_latest](Dockerfile.contrib_datasetexporter_latest): the
    `datasetexporter-latest` branch of [our fork](https://github.com/scalyr/opentelemetry-collector-contrib/)
    with all upstream contrib components ([otelcol-builder.datasetexporter-latest.yaml](otelcol-builder.datasetexporter-latest.yaml)),
@@ -42,11 +43,11 @@ The sources are fetched at build time at the commits given by build arguments:
 Nothing bumps these SHAs automatically: the images keep these commits until someone changes the
 defaults in both Dockerfiles (use full 40-character SHAs, e.g. the tip of `datasetexporter-latest`
 from `git ls-remote https://github.com/scalyr/opentelemetry-collector-contrib datasetexporter-latest`).
-When you bump `CONTRIB_FORK_SHA`, check the fork's `exporter/datasetexporter/go.mod` at the new
-commit: every local `replace` there must be in the `git sparse-checkout set` list of both
-Dockerfiles, and the collector version it requires must match the one pinned here (the
+When you bump `CONTRIB_FORK_SHA`, the collector version that the fork's
+`exporter/datasetexporter/go.mod` requires must match the one pinned here (the
 `otelcol-builder*.yaml` files, the builder in the Dockerfiles, and `OTEL_VERSION` in the release
-workflow). For a one-off build pass `--build-arg`, e.g.
+workflow). Only the exporter comes from the fork: Go ignores the replaces in its `go.mod`, so fork
+changes to other contrib modules need their own entry under `replaces:` in the builder config. For a one-off build pass `--build-arg`, e.g.
 `docker build --build-arg DATASET_GO_SHA=<full sha> .`.
 
 ## Run
@@ -57,7 +58,7 @@ workflow). For a one-off build pass `--build-arg`, e.g.
    * `make exporter-docker-build` and `DATASET_URL=https://app.scalyr.com/ DATASET_API_KEY=FOO make exporter-docker-run`
      for the image built from this repository,
    * `DATASET_URL=https://app.scalyr.com/ DATASET_API_KEY=FOO make exporter-docker-official-run` for the
-     official `otel/opentelemetry-collector-contrib` image.
+     official `otel/opentelemetry-collector-contrib` image at 0.106.1, the version `config.yaml` is written for.
 3. Send sample data over OTLP (needs `curl`, and GNU `date` on macOS: `brew install coreutils`):
    * `make push-logs MSG="nejneobhospodarovavatelnejsi"`, then search for that word in
      [DataSet](https://app.scalyr.com/events?filter=nejneobhospodarovavatelnejsi),
