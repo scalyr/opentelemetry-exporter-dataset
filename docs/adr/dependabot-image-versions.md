@@ -29,3 +29,31 @@ Spec: [docs/specs/2026-12-10-dependabot-image-versions.md](../specs/2026-12-10-d
 **Decision**: Accept that the generated collector module has no committed go.sum and that the obi tarball is checked only against the SHA256SUMS of the same GitHub release.
 **Reason**: Both are how upstream builds the official otelcol-contrib image; integrity of Go modules rests on sum.golang.org, so `GOFLAGS`, `GONOSUMDB`, `GOSUMDB` and `GOPROXY` must stay unset in the Dockerfile.
 **Alternatives considered**: Committing a go.sum for the generated module or pinning the obi tarball hash in-repo, both of which Dependabot cannot keep current.
+
+## D5 — 2026-12-10 — Task 4: Group Dependabot updates and auto-merge them
+
+**Status**: Accepted
+**Decision**: Auto-merge only when both the PR author and the event actor are `dependabot[bot]`, unlike the dataset-go workflow this was copied from.
+**Reason**: Security review: the author stays `dependabot[bot]` when a human with write access pushes to the Dependabot branch, so an author-only check auto-approves and merges that human's commits without review.
+**Alternatives considered**: Checking that every commit is a verified Dependabot commit (stronger, but more code than the actor check needs).
+
+## D6 — 2026-12-10 — Task 4: Group Dependabot updates and auto-merge them
+
+**Status**: Accepted
+**Decision**: Run the three Dependabot entries on different weekdays (gomod Monday, docker Tuesday, github-actions Wednesday).
+**Reason**: Branch protection requires branches to be up to date and auto-merge does not update them, so of three group PRs opened together only the first would merge; a day apart, each opens on top of the previous merge.
+**Alternatives considered**: Turning off "require branches to be up to date" (a repository-settings change for the owner), or a workflow that updates the branches (GITHUB_TOKEN updates trigger no CI, so it would need an App token).
+
+## D7 — 2026-12-10 — Task 4: Group Dependabot updates and auto-merge them
+
+**Status**: Accepted
+**Decision**: When anyone other than Dependabot pushes to a Dependabot PR, the workflow disables auto-merge and dismisses its own earlier approval.
+**Reason**: Review of D5: skipping the job does not undo an approval and armed auto-merge from an earlier run, and main does not dismiss stale approvals, so the human's commits would still merge unreviewed.
+**Alternatives considered**: Relying only on the branch-protection setting "Dismiss stale pull request approvals" (recommended in the README as well, but a setting can be turned off without a code change).
+
+## D8 — 2026-12-10 — Task 4: Group Dependabot updates and auto-merge them
+
+**Status**: Accepted
+**Decision**: Approve and enable auto-merge only when `github.triggering_actor` is also `dependabot[bot]`, and pin both to the event's head commit (`commit_id`, `--match-head-commit`).
+**Reason**: Security review of D7: re-running an old Dependabot run keeps `github.actor` as Dependabot, and a run in flight during a human push acts on the live PR, so either could approve the human's commits.
+**Alternatives considered**: Requiring every commit on the PR to be a verified Dependabot commit (also sound, more code).
