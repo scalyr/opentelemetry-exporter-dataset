@@ -108,6 +108,10 @@ expect_eq "every Dependabot entry is weekly, grouped and has a 7-day cooldown" \
 expect_eq "Dependabot covers versions/, the Dockerfile and the workflows" \
   "$("${yq_cmd[@]}" '[.updates[] | .["package-ecosystem"] + " " + .directory] | sort | join(",")' "${dependabot}")" \
   'docker /,github-actions /,gomod /versions/'
+# TEMPORARY (DPDV-20517): remove together with the ignore in dependabot.yml.
+expect_eq "versions/ holds hashicorp modules and the OTel release (DPDV-20517)" \
+  "$("${yq_cmd[@]}" '.updates[] | select(.directory == "/versions/") | [.ignore[].dependency-name] | join(",")' "${dependabot}")" \
+  'github.com/hashicorp/*,go.opentelemetry.io/collector/cmd/builder'
 # The check above must notice a broken entry, not just pass on a good file.
 mutated="$(mktemp)"
 trap 'rm -f "${mutated}"' EXIT
