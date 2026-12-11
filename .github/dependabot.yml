@@ -21,6 +21,14 @@ updates:
     groups:
       all:
         patterns: ["*"]
+    # TEMPORARY (DPDV-20517): hold these while HashiCorp investigates its CI
+    # compromise (HCSEC-2026-64). hashicorp/* are only indirect, via yq. The
+    # builder pins the OTel release and so the whole image, whose 16 hashicorp
+    # modules come from upstream contrib. Ignored names get no security PRs
+    # either. Revert this commit once HashiCorp closes the investigation.
+    ignore:
+      - dependency-name: "github.com/hashicorp/*"
+      - dependency-name: "go.opentelemetry.io/collector/cmd/builder"
 
   # The golang base image of the Dockerfile.
   - package-ecosystem: "docker"

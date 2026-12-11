@@ -67,6 +67,13 @@ Auto-merge relies on these settings:
 A Dependabot PR that someone else pushes to, including with "Update branch", is not auto-merged;
 approve and merge it by hand.
 
+**Temporarily frozen ([DPDV-20517](https://sentinelone.atlassian.net/browse/DPDV-20517)):** while HashiCorp
+investigates its CI compromise
+([HCSEC-2026-64](https://discuss.hashicorp.com/t/hcsec-2026-64-security-update-regarding-hashicorp-ci-systems-updated-december-9-2026/78844)),
+Dependabot does not update the OTel collector release or any `github.com/hashicorp/*` module in
+`versions/go.mod`, so the image stays at collector 0.166.0. dataset-go, Go and the GitHub Actions are still
+updated. Revert the commit that added this once the investigation is closed.
+
 To try other versions, change them in `versions/go.mod`, then run `make exporter-docker-build`:
 
 ```bash
