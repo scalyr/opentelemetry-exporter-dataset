@@ -10,21 +10,24 @@ on:
       - main
   schedule:
     - cron: '0 4 * * *'
+  # Publishes main by hand, e.g. after GitHub disabled the schedule for inactivity.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# We don't want to cancel any redundant runs on main so we use run_id when head_ref is
-# not available
+# github.ref, not head_ref: a fork branch name cannot land a PR in main's group.
+# PR runs cancel older runs of the same PR. Runs on main are queued, never cancelled,
+# so an older run cannot finish last and push an older datasetexporter-latest.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-  # TODO: Add some check and fail if this version doesn't match in ./Dockerfile and otelcol-builder.yaml
-  OTEL_VERSION: v0.106.1
+  IMAGE: scalyr/opentelemetry-collector-contrib
+  # Only these runs log in to Docker Hub and push: Dependabot, fork and same-repo
+  # PRs and the merge queue build and test the image without the credentials.
+  PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
 
 jobs:
   build-and-push-image:
@@ -36,24 +39,34 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      # We don't give dependabot access to secrets needed to push to the registry, but we still
-      # want dependabot PRs to run rest of the checks (minus docker login + push)
-      - name: Check for Secrets Availability
-        id: secrets-check
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: versions/go.mod
+          cache-dependency-path: versions/go.sum
+
+      - name: Test scripts
         run: |
-          if [ "${{ secrets.DOCKER_HUB_USERNAME_PROD_ACCOUNT }}" != "" ]; then
-            echo "available=true" >> $GITHUB_OUTPUT;
-          else
-            echo "available=false" >> $GITHUB_OUTPUT;
-          fi
+          scripts/render-manifest_test.sh
+          scripts/repo-config_test.sh
+
+      - name: Read versions
+        id: versions
+        run: |
+          otel=$(go -C versions list -m -f '{{.Version}}' go.opentelemetry.io/collector/cmd/builder)
+          dataset_go=$(go -C versions list -m -f '{{.Version}}' github.com/scalyr/dataset-go)
+          {
+            echo "otel=${otel#v}"
+            echo "dataset_go=${dataset_go}"
+          } >>"${GITHUB_OUTPUT}"
 
       - name: Log in to the Container registry - DockerHub
-        if: ${{ steps.secrets-check.outputs.available == 'true' }}
-        uses: docker/login-action@v3
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME_PROD_ACCOUNT }}
           password: ${{ secrets.DOCKER_HUB_PASSWORD_PROD_ACCOUNT }}
@@ -64,94 +77,80 @@ jobs:
 
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           endpoint: builder
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Extract metadata (tags, labels) for Docker
+      - name: Extract metadata (labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.IMAGE }}
 
       - name: Get current time
         id: current-time
         run: |
-          echo "date=$(date +'%Y%m%dT%H%M%S')" >> $GITHUB_OUTPUT
+          echo "date=$(date +'%Y%m%dT%H%M%S')" >> "${GITHUB_OUTPUT}"
 
-      # This image contains only DataSet exporter and minimum needed contrib components.
-      # It is built on every run but not pushed: this step has had no `push:` (default false)
-      # since 2023, and publishing it again would replace an image nobody has updated since.
-      - name: Build Image For GHCR
-        uses: docker/build-push-action@v6
-        with:
-          push: false
-          file: Dockerfile
-          context: .
-          tags: |
-            ${{ env.REGISTRY }}/${{ github.repository }}:latest
-            ${{ steps.meta.outputs.tags }}
-            ${{ env.REGISTRY }}/${{ github.repository }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ github.repository }}:${{env.OTEL_VERSION}}
-            ${{ env.REGISTRY }}/${{ github.repository }}:${{steps.current-time.outputs.date}}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
-          cache-from: |
-            type=gha,scope=main-otel-dev
-            type=gha,scope=${{ github.ref_name }}-otel-dev
-          cache-to: type=gha,mode=max,scope=${{ github.ref_name }}-otel-dev
-
-      # This image contains latest version of DataSet exporter + all other otel contrib components
-      # which means it can act as a drop in replacement for upstream otel contrib image
+      # The image contains the latest dataset-go + all other otel contrib components
+      # which means it can act as a drop in replacement for upstream otel contrib image.
       # NOTE: We need to run this action twice since we can't load image into Docker + push at the same
       # time if arm is used. See https://github.com/docker/buildx/issues/59 or details.
-      - name: Build Dev Image
-        uses: docker/build-push-action@v6
+      - name: Build Image For Tests
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
-          file: Dockerfile.contrib_datasetexporter_latest
+          file: Dockerfile
           context: .
           push: false
           load: true
-          tags: |
-            scalyr/opentelemetry-collector-contrib:${{ github.sha }}
-            scalyr/opentelemetry-collector-contrib:${{steps.current-time.outputs.date}}
-            scalyr/opentelemetry-collector-contrib:datasetexporter-latest
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: |
             type=gha,scope=main-otel-dev-upstream-compat
             type=gha,scope=${{ github.ref_name }}-otel-dev-upstream-compat
           cache-to: type=gha,mode=max,scope=${{ github.ref_name }}-otel-dev-upstream-compat
 
-      # TODO: Run more complete sanity checks before pushing to confirm that image works
       - name: Test Image
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}:${{ github.sha }}
+          EXPECTED_VERSION: ${{ steps.versions.outputs.otel }}-dev-datasetexporter-latest
+          DATASET_GO_VERSION: ${{ steps.versions.outputs.dataset_go }}
         run: |
-          # Needs to match version defined in otelcol-builder.datasetexporter-latest.yaml
-          expected_version=$(cat otelcol-builder.datasetexporter-latest.yaml |grep "version:" | head -1 | awk '{print $2}')
-          echo "Expected version: ${expected_version}"
+          components=$(docker run --rm "${IMAGE_REF}" components)
+          echo "${components}" | head -n 8
 
-          echo "Check for components"
-          docker run scalyr/opentelemetry-collector-contrib:${{ github.sha }} "components"
-
-          echo "Check for expected version: ${expected_version}"
-          docker run scalyr/opentelemetry-collector-contrib:${{ github.sha }} "components" | grep "version: ${expected_version}"
+          echo "Check for expected version: ${EXPECTED_VERSION}"
+          echo "${components}" | grep -qx "    version: ${EXPECTED_VERSION}"
 
           echo "Check for dataset"
-          docker run scalyr/opentelemetry-collector-contrib:${{ github.sha }} "components" | grep "name: dataset"
+          echo "${components}" | grep -qx "    - name: dataset"
 
-      - name: Push Dev Image To Docker Hub Account
-        if: ${{ github.event_name != 'schedule' && github.ref_name == 'main' }}
-        uses: docker/build-push-action@v6
+          echo "Check that dataset-go is ${DATASET_GO_VERSION}"
+          id=$(docker create "${IMAGE_REF}")
+          docker cp "${id}:/otelcol-contrib" "${RUNNER_TEMP}/otelcol-contrib"
+          docker rm "${id}"
+          go version -m "${RUNNER_TEMP}/otelcol-contrib" \
+            | grep -E $'^\t=>\tgithub.com/scalyr/dataset-go\t'"${DATASET_GO_VERSION}"$'\t'
+
+          echo "Check that config.yaml and the image's default config are valid"
+          docker run --rm -v "${PWD}/config.yaml:/config.yaml:ro" \
+            -e DATASET_URL=https://app.scalyr.com -e DATASET_API_KEY=dummy \
+            "${IMAGE_REF}" validate --config /config.yaml
+          docker run --rm "${IMAGE_REF}" validate --config /etc/otelcol-contrib/config.yaml
+
+      # Builds both platforms on every run, so a PR also checks arm64; pushes only when PUBLISH.
+      # Auto-merged Dependabot PRs are merged with GITHUB_TOKEN, which fires no `push` event,
+      # so the nightly `schedule` run is what publishes them.
+      - name: Build Multi-Platform Image And Push From Main
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
-          file: Dockerfile.contrib_datasetexporter_latest
+          file: Dockerfile
           context: .
-          push: ${{ github.ref_name == 'main' }}
+          push: ${{ env.PUBLISH == 'true' }}
           tags: |
-            scalyr/opentelemetry-collector-contrib:${{ github.sha }}
-            scalyr/opentelemetry-collector-contrib:${{steps.current-time.outputs.date}}
-            scalyr/opentelemetry-collector-contrib:datasetexporter-latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ steps.current-time.outputs.date }}
+            ${{ env.IMAGE }}:datasetexporter-latest
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
           cache-from: |
@@ -160,7 +159,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ github.ref_name }}-otel-dev-upstream-compat
 
       - name: Notify Slack on Failure
-        if: ${{ failure() && github.ref_name == 'main' }}
+        if: ${{ failure() && github.ref == 'refs/heads/main' }}
         uses: act10ns/slack@44541246747a30eb3102d87f7a4cc5471b0ffb7d # v2.1.0
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

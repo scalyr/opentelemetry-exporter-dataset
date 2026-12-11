@@ -1,0 +1,77 @@
+name: Auto-merge Dependabot PRs
+
+# Approves and enables auto-merge on Dependabot PRs. GitHub then merges them
+# only once the required status checks on main pass, so branch protection MUST
+# list required checks (see README "Versions"); otherwise a PR merges
+# as soon as it is approved.
+#
+# Uses GITHUB_TOKEN only. Consequence: the merge commit does not trigger the
+# `push` workflows on main (GitHub suppresses events caused by GITHUB_TOKEN);
+# the nightly scheduled run of release-image.yaml publishes the image instead.
+#
+# Runs on `pull_request`, not `pull_request_target`: GitHub's documented
+# Dependabot auto-merge pattern, and no PR code is checked out.
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_API: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      # The author stays dependabot[bot] when someone else pushes to its branch
+      # (including "Update branch"), so the actor decides. github.actor alone is
+      # not enough: re-running an old Dependabot run keeps it, and only
+      # triggering_actor names who re-ran it. Someone else's commits get no
+      # automated approval, and an earlier one is withdrawn, so such a PR needs
+      # a human approval and merge.
+      - name: Withdraw approval and auto-merge after a push or re-run by someone else
+        if: github.actor != 'dependabot[bot]' || github.triggering_actor != 'dependabot[bot]'
+        run: |
+          rc=0
+          armed=$(gh pr view "${PR_URL}" --json autoMergeRequest --jq '.autoMergeRequest != null') || rc=1
+          if [[ "${armed}" != "false" ]]; then
+            gh pr merge "${PR_URL}" --disable-auto || rc=1
+          fi
+          ids=$(gh api "${PR_API}/reviews" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .id') || rc=1
+          for id in ${ids}; do
+            gh api --method PUT "${PR_API}/reviews/${id}/dismissals" -f event=DISMISS \
+              -f message="Commits were pushed by someone other than Dependabot; this needs a human review." || rc=1
+          done
+          exit "${rc}"
+
+      # main requires one approving review. Needs the repo/org setting "Allow
+      # GitHub Actions to create and approve pull requests". Approval and merge
+      # are pinned to the commit this event is about, so a later push by someone
+      # else (or a race with one) is not approved or merged by this run.
+      - name: Approve
+        if: github.actor == 'dependabot[bot]' && github.triggering_actor == 'dependabot[bot]'
+        run: |
+          head=$(gh pr view "${PR_URL}" --json headRefOid --jq .headRefOid)
+          if [[ "${head}" != "${HEAD_SHA}" ]]; then
+            echo "PR head ${head} is not ${HEAD_SHA}, which this run is for; not approving." >&2
+            exit 1
+          fi
+          if [[ "$(gh pr view "${PR_URL}" --json reviewDecision --jq .reviewDecision)" != "APPROVED" ]]; then
+            gh api --method POST "${PR_API}/reviews" -f event=APPROVE -f commit_id="${HEAD_SHA}" \
+              -f body="Automated approval: Dependabot update; merges only after required checks pass."
+          fi
+
+      - name: Enable auto-merge
+        if: github.actor == 'dependabot[bot]' && github.triggering_actor == 'dependabot[bot]'
+        run: gh pr merge "${PR_URL}" --auto --squash --match-head-commit "${HEAD_SHA}"

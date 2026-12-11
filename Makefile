@@ -28,8 +28,6 @@ docker-build: exporter-docker-build
 .PHONY: exporter-docker-build
 exporter-docker-build:
 	docker build -t otelcol-dataset .
-	# when you are modifying the source code you should build it without cache
-	# docker build --no-cache -t otelcol-dataset .
 
 .PHONY: exporter-docker-run
 exporter-docker-run:
@@ -45,7 +43,8 @@ exporter-docker-run:
 
 .PHONY: exporter-docker-official-run
 exporter-docker-official-run:
-	VERSION=0.106.1; \
+	VERSION=$$(go -C versions list -m -f '{{.Version}}' go.opentelemetry.io/collector/cmd/builder | cut -c2-); \
+	test -n "$${VERSION}" || { echo "cannot read the OTel version from versions/go.mod"; exit 1; }; \
 	docker pull otel/opentelemetry-collector-contrib:$${VERSION}; \
 	docker run \
       -v $$( pwd )/config.yaml:/config.yaml \

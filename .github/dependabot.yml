@@ -1,16 +1,44 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
 # Please see the documentation for all configuration options:
 # https://docs.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
 
+# The same setup as scalyr/dataset-go: each entry's updates are grouped into one
+# weekly PR, which .github/workflows/auto-merge.yaml merges once the required
+# checks pass. The cooldown leaves a week for a compromised or broken release
+# to be pulled before it is auto-merged. Auto-merge puts it in main's merge
+# queue, which tests it on top of main and the PRs ahead of it, so PRs opened
+# the same day do not need rebasing.
+
 version: 2
 updates:
-  - package-ecosystem: "github-actions"
-    directory: "/"
+  # The OTel collector release (the builder's version), yq and dataset-go the
+  # contrib image is built from; see Dockerfile.
+  - package-ecosystem: "gomod"
+    directory: "/versions/"
     schedule:
       interval: "weekly"
-  # The golang and debian base images of the Dockerfiles.
+    cooldown:
+      default-days: 7
+    groups:
+      all:
+        patterns: ["*"]
+
+  # The golang base image of the Dockerfile.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      all:
+        patterns: ["*"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      all:
+        patterns: ["*"]
