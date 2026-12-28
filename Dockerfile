@@ -10,7 +10,7 @@
 # GOTOOLCHAIN=local: the published binary is compiled by this digest-pinned Go
 # only. A collector release that needs a newer Go fails here until Dependabot
 # bumps the image, instead of silently downloading another toolchain.
-FROM --platform=$BUILDPLATFORM golang:1.27@sha256:a9a48511c94092783cd3f8021dc1588e1a8c38c7a1a1365dc14014785c9da7bc AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS builder
 ENV GOTOOLCHAIN=local
 
 ARG TARGETARCH
